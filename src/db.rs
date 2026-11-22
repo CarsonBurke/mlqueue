@@ -872,6 +872,16 @@ pub fn set_attempt_usage(
          ON CONFLICT(attempt_id) DO NOTHING",
         params![attempt, job],
     )?;
+    // Waiting for a CPU on a cpuset another attempt shared says nothing
+    // about the grant: the neighbour took it. Such a run keeps its grant,
+    // neither doubled as starved nor shrunk to the peak it was squeezed to.
+    let contended = usage.cpu_starved() && cpus_shared(conn, attempt, now)?;
+    let starved = usage.cpu_starved() && !contended;
+    let cpu_peak = if contended {
+        usage.cpu_peak_millis.max(usage.cpu_granted_millis)
+    } else {
+        usage.cpu_peak_millis
+    };
     conn.execute(
         "UPDATE attempt_resources SET usage = ?2, oom = ?3, resident_peak = ?4, vram_peak = ?5, \
          cpu_peak_millis = ?6, cpu_granted_millis = ?7, cpu_saturated = ?8, wall_ms = ?9, \
@@ -882,9 +892,9 @@ pub fn set_attempt_usage(
             oom,
             learnable.then(|| i64::try_from(usage.resident_peak).unwrap_or(i64::MAX)),
             vram_peak.filter(|_| learnable).map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-            learnable.then_some(usage.cpu_peak_millis),
+            learnable.then_some(cpu_peak),
             usage.cpu_granted_millis,
-            usage.cpu_starved(),
+            starved,
             // Only a finished run says how long the command takes: a cancel
             // at 20 minutes would let a 10-hour job backfill as a short one.
             succeeded.then(|| i64::try_from(usage.wall_ms).unwrap_or(i64::MAX)),
@@ -892,6 +902,68 @@ pub fn set_attempt_usage(
         ],
     )?;
     Ok(())
+}
+
+/// Recompute every job's similar key under the current masking, so runs
+/// recorded before a masking change still teach their successors. Exact
+/// keys never change. Returns how many changed.
+pub fn rekey_similar(conn: &mut Connection) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let rows: Vec<(JobId, String, String, Option<String>)> = {
+        let mut stmt = tx.prepare("SELECT id, args, cwd, similar_key FROM jobs")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut changed = 0;
+    {
+        let mut update = tx.prepare("UPDATE jobs SET similar_key = ?2 WHERE id = ?1")?;
+        for (id, args, cwd, stored) in rows {
+            let Ok(args) = serde_json::from_str::<Vec<String>>(&args) else {
+                continue;
+            };
+            let (_, similar) = crate::resources::command_keys(&args, &cwd);
+            if stored.as_deref() != Some(similar.as_str()) {
+                update.execute(params![id, similar])?;
+                changed += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// Whether another attempt's cpuset overlapped this one's while both ran.
+fn cpus_shared(conn: &Connection, attempt: AttemptId, now: i64) -> Result<bool> {
+    let own: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT r.cpus, a.command_started_at FROM attempt_resources r \
+             JOIN attempts a ON a.id = r.attempt_id WHERE r.attempt_id = ?1",
+            [attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(cpus), Some(started))) = own else {
+        return Ok(false);
+    };
+    let Some(own) = crate::process::cgroup::parse_cpu_list(&cpus) else {
+        return Ok(false);
+    };
+    let own: BTreeSet<u32> = own.into_iter().collect();
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.cpus FROM attempt_resources r JOIN attempts a ON a.id = r.attempt_id \
+         WHERE r.attempt_id != ?1 AND r.cpus IS NOT NULL AND a.command_started_at IS NOT NULL \
+           AND a.command_started_at < ?2 AND COALESCE(a.finished_at, ?2) > ?3",
+    )?;
+    let others = stmt.query_map(params![attempt, now, started], |row| row.get::<_, String>(0))?;
+    for other in others {
+        let other = other?;
+        if crate::process::cgroup::parse_cpu_list(&other)
+            .is_some_and(|cpus| cpus.iter().any(|cpu| own.contains(cpu)))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Forget samples the learning rule refuses (see `admission::learnable`
@@ -1910,6 +1982,55 @@ mod tests {
     use super::*;
     use crate::protocol::DependencySpec;
     use std::collections::BTreeMap;
+
+    /// With grants overcommitted, cpusets overlap and a job waits for CPUs
+    /// its neighbour holds. Learned as starved, its grant would double, and
+    /// overlap more. Such a run keeps its grant instead.
+    #[test]
+    fn a_run_starved_on_a_shared_cpuset_keeps_its_grant() {
+        let conn = open_in_memory().unwrap();
+        let start = |name: &str, cpus: &str| {
+            let job = insert_job(&conn, &submit_params(name, 1), 10).unwrap();
+            let row = job_row(&conn, job).unwrap().unwrap();
+            let attempt = create_attempt_with_lease(&conn, &row, name, 10).unwrap();
+            insert_attempt_resources(&conn, attempt.id, job, &Forecast { cpu_millis: 4000, ..resources_forecast() }, Some(cpus), None).unwrap();
+            conn.execute("UPDATE attempts SET command_started_at = 100 WHERE id = ?1", [attempt.id]).unwrap();
+            (job, attempt.id)
+        };
+        let (job, attempt) = start("a", "0-3");
+        let (_, _) = start("b", "2-5");
+        let (alone_job, alone) = start("c", "8-11");
+        let starved = Usage {
+            cpu_peak_millis: 2500,
+            cpu_granted_millis: 4000,
+            cpu_wait_usec: Some(30_000_000),
+            cpu_usage_usec: 100_000_000,
+            wall_ms: 100_000,
+            ..Usage::default()
+        };
+        assert!(starved.cpu_starved());
+        let stored = |attempt: AttemptId| -> (bool, i64) {
+            conn.query_row(
+                "SELECT cpu_saturated, cpu_peak_millis FROM attempt_resources WHERE attempt_id = ?1",
+                [attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        set_attempt_usage(&conn, attempt, job, &starved, None, None, true, true, 200_000).unwrap();
+        assert_eq!(stored(attempt), (false, 4000), "shared: neither starved nor shrunk");
+        set_attempt_usage(&conn, alone, alone_job, &starved, None, None, true, true, 200_000).unwrap();
+        assert_eq!(stored(alone), (true, 2500), "alone: starved by its grant");
+    }
+
+    fn resources_forecast() -> Forecast {
+        crate::resources::forecast(
+            &Declared::default(),
+            &[],
+            &[],
+            &crate::resources::ForecastPolicy::default(),
+        )
+    }
 
     #[test]
     fn context_survives_checkout_removal_and_legacy_backfill_is_idempotent() {

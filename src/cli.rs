@@ -1339,15 +1339,24 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
             .vram_free
             .map(|free| format!(", VRAM free {}", format_bytes(free)))
             .unwrap_or_default();
+        let cpus = if c.cpu_grant_cap_millis == 0 {
+            format!("{}/{}", format_cpus(c.cpu_granted_millis), format_cpus(c.cpu_budget_millis))
+        } else {
+            format!(
+                "{}/{} in use (granted {}/{})",
+                format_cpus(c.cpu_charged_millis),
+                format_cpus(c.cpu_budget_millis),
+                format_cpus(c.cpu_granted_millis),
+                format_cpus(c.cpu_grant_cap_millis),
+            )
+        };
         writeln!(
             output,
-            "controller: memory headroom {} (available {}, reserve {}), CPUs {}/{}{vram}, \
+            "controller: memory headroom {} (available {}, reserve {}), CPUs {cpus}{vram}, \
              window {} ({} ramping){}",
             format_bytes(c.memory_headroom.max(0) as u64),
             format_bytes(c.mem_available),
             format_bytes(c.memory_reserve),
-            format_cpus(c.cpu_granted_millis),
-            format_cpus(c.cpu_budget_millis),
             c.window,
             c.ramping,
             c.gate

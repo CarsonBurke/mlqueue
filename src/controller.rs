@@ -61,6 +61,9 @@ pub struct Running {
     pub ramping: bool,
     /// When it is forecast to finish: start plus forecast wall time.
     pub ends_at: Option<i64>,
+    /// CPU charged against the budget: its measured recent use once past
+    /// its ramp, else its grant (`forecast.cpu_millis`, its cpuset).
+    pub cpu_charge: u32,
 }
 
 /// One reading of the host.
@@ -90,6 +93,9 @@ pub struct Host {
 pub struct Limits {
     pub memory_reserve: u64,
     pub cpu_budget_millis: u32,
+    /// What all running attempts' grants (cpusets) may add up to: past the
+    /// host's CPUs they overlap.
+    pub cpu_grant_cap_millis: u32,
     pub vram_reserve: u64,
     pub desktop_memory_some: u32,
     pub desktop_cpu_some: u32,
@@ -282,7 +288,10 @@ impl Window {
 pub struct ResourceFit<'a> {
     demands: &'a BTreeMap<JobId, Demand>,
     memory: i128,
+    /// CPU budget left: running attempts are charged their measured use.
     cpu: i64,
+    /// Grants left under the overcommit cap: what cpusets may add up to.
+    grants: i64,
     vram: Option<i128>,
     /// Nothing of ours runs and nothing was admitted yet.
     idle: bool,
@@ -318,6 +327,7 @@ struct Release {
     ends_at: i64,
     memory: i128,
     cpu: i64,
+    grants: i64,
     vram: i128,
 }
 
@@ -332,6 +342,7 @@ struct Shadow {
     start: Option<i64>,
     memory: i128,
     cpu: i64,
+    grants: i64,
     /// `None`: no fresh probe; VRAM jobs wait on the probe anyway.
     vram: Option<i128>,
 }
@@ -364,10 +375,9 @@ impl<'a> ResourceFit<'a> {
             .vram_free
             .map(|free| i128::from(free) - i128::from(limits.vram_reserve) - vram_growth);
         let cpu = i64::from(limits.cpu_budget_millis)
-            - running
-                .iter()
-                .map(|a| i64::from(a.forecast.cpu_millis))
-                .sum::<i64>();
+            - running.iter().map(|a| i64::from(a.cpu_charge)).sum::<i64>();
+        let grants = i64::from(limits.cpu_grant_cap_millis)
+            - running.iter().map(|a| i64::from(a.forecast.cpu_millis)).sum::<i64>();
         let held: i128 = running.iter().map(|a| i128::from(a.resident)).sum();
         let held_vram: i128 = running.iter().map(|a| i128::from(a.vram.unwrap_or(0))).sum();
         // An attempt frees what it holds and what it was still forecast to
@@ -377,7 +387,8 @@ impl<'a> ResourceFit<'a> {
             .map(|a| Release {
                 ends_at: a.ends_at.unwrap_or(i64::MAX),
                 memory: i128::from(a.forecast.memory.max(a.resident)),
-                cpu: i64::from(a.forecast.cpu_millis),
+                cpu: i64::from(a.cpu_charge),
+                grants: i64::from(a.forecast.cpu_millis),
                 vram: i128::from(a.forecast.vram.max(a.vram.unwrap_or(0))),
             })
             .collect();
@@ -391,6 +402,7 @@ impl<'a> ResourceFit<'a> {
             reserved: None,
             memory: memory - growth,
             cpu,
+            grants,
             vram,
             idle: running.is_empty(),
             memory_ceiling: host.mem_total.saturating_sub(limits.memory_reserve) / 4 * 3,
@@ -417,7 +429,7 @@ impl<'a> ResourceFit<'a> {
         if i128::from(demand.memory) > self.memory {
             return Some(Blocker::WaitingForMemory);
         }
-        if i64::from(demand.cpu_millis) > self.cpu {
+        if i64::from(demand.cpu_millis) > self.cpu.min(self.grants) {
             return Some(Blocker::WaitingForCpus);
         }
         if demand.vram > 0 && self.vram_probed {
@@ -468,7 +480,7 @@ impl ResourceFit<'_> {
         if i128::from(demand.memory) > shadow.memory {
             return Some(Blocker::WaitingForMemory);
         }
-        if i64::from(demand.cpu_millis) > shadow.cpu {
+        if i64::from(demand.cpu_millis) > shadow.cpu.min(shadow.grants) {
             return Some(Blocker::WaitingForCpus);
         }
         if demand.vram > 0 && shadow.vram.is_some_and(|free| i128::from(demand.vram) > free) {
@@ -513,12 +525,14 @@ impl Fit for ResourceFit<'_> {
             let shadow = self.reserved.as_mut().expect("checked above");
             shadow.memory -= i128::from(demand.memory);
             shadow.cpu -= i64::from(demand.cpu_millis);
+            shadow.grants -= i64::from(demand.cpu_millis);
             if let Some(vram) = &mut shadow.vram {
                 *vram -= i128::from(demand.vram);
             }
         }
         self.memory -= i128::from(demand.memory);
         self.cpu -= i64::from(demand.cpu_millis);
+        self.grants -= i64::from(demand.cpu_millis);
         if let Some(vram) = &mut self.vram {
             *vram -= i128::from(demand.vram);
         }
@@ -561,16 +575,16 @@ impl Fit for ResourceFit<'_> {
         let mut head = self.charged(candidate.job_id, false);
         // It is admitted at its idle charge at the latest, once all drains.
         head.memory = head.memory.min(self.charged(candidate.job_id, true).memory);
-        let fits = |memory: i128, cpu: i64, vram: Option<i128>| {
+        let fits = |memory: i128, cpu: i64, grants: i64, vram: Option<i128>| {
             i128::from(head.memory) <= memory
-                && i64::from(head.cpu_millis) <= cpu
+                && i64::from(head.cpu_millis) <= cpu.min(grants)
                 && (head.vram == 0 || vram.is_none_or(|free| i128::from(head.vram) <= free))
         };
-        let (mut memory, mut cpu, mut vram) = (self.memory, self.cpu, self.vram);
+        let (mut memory, mut cpu, mut grants, mut vram) = (self.memory, self.cpu, self.grants, self.vram);
         // Already free enough: something other than resources holds it (a
         // count cap), so no end time bounds its start.
         let mut start = None;
-        if !fits(memory, cpu, vram) {
+        if !fits(memory, cpu, grants, vram) {
             let (known, unknown) = self.releases.split_at(
                 self.releases.partition_point(|release| release.ends_at != i64::MAX),
             );
@@ -578,10 +592,11 @@ impl Fit for ResourceFit<'_> {
             for release in known {
                 memory += release.memory;
                 cpu += release.cpu;
+                grants += release.grants;
                 if let Some(free) = &mut vram {
                     *free += release.vram;
                 }
-                if fits(memory, cpu, vram) {
+                if fits(memory, cpu, grants, vram) {
                     start = Some(release.ends_at);
                     fitted = true;
                     break;
@@ -599,14 +614,16 @@ impl Fit for ResourceFit<'_> {
                 };
                 let memories = ascending(unknown.iter().map(|r| r.memory).collect());
                 let cpus = ascending(unknown.iter().map(|r| i128::from(r.cpu)).collect());
+                let granted = ascending(unknown.iter().map(|r| i128::from(r.grants)).collect());
                 let vrams = ascending(unknown.iter().map(|r| r.vram).collect());
                 for k in 0..unknown.len() {
                     memory += memories[k];
                     cpu += i64::try_from(cpus[k]).unwrap_or(i64::MAX);
+                    grants += i64::try_from(granted[k]).unwrap_or(i64::MAX);
                     if let Some(free) = &mut vram {
                         *free += vrams[k];
                     }
-                    if fits(memory, cpu, vram) {
+                    if fits(memory, cpu, grants, vram) {
                         break;
                     }
                 }
@@ -617,6 +634,7 @@ impl Fit for ResourceFit<'_> {
             start,
             memory: memory - i128::from(head.memory),
             cpu: cpu - i64::from(head.cpu_millis),
+            grants: grants - i64::from(head.cpu_millis),
             vram: vram.map(|free| if head.vram > 0 { free - i128::from(head.vram) } else { free }),
         });
     }
@@ -636,6 +654,7 @@ mod tests {
         Limits {
             memory_reserve: 8 * GIB,
             cpu_budget_millis: 20_000,
+            cpu_grant_cap_millis: 40_000,
             vram_reserve: 3 * GIB,
             desktop_memory_some: 200,
             desktop_cpu_some: 2000,
@@ -671,6 +690,7 @@ mod tests {
             vram: None,
             ramping: false,
             ends_at: None,
+            cpu_charge: forecast.cpu_millis,
         }
     }
 
@@ -974,6 +994,28 @@ mod tests {
         assert!(outcome.create_reservation.is_none());
     }
 
+    /// Running jobs are charged their measured use, so a 4-CPU job runs
+    /// beside four that use one CPU each though their grants fill the
+    /// budget; the grants' own cap still holds.
+    #[test]
+    fn cpu_is_admitted_on_measured_use_under_a_grant_cap() {
+        let quiet = |attempt| Running { cpu_charge: 1000, ..running(attempt, demand(1, 4), 1) };
+        let ours = [quiet(100), quiet(101), quiet(102), quiet(103), quiet(104)];
+        let demands = BTreeMap::from([(1, demand(1, 4))]);
+        // 20 granted of a 20 budget, 5 in use: the job starts.
+        let mut fit = ResourceFit::new(&host(40), &limits(), &ours, &demands, 8);
+        assert!(fit.fits(&[u32::MAX; 5], &cand(1, u32::MAX)));
+        // Grants at the cap (here 22): it waits, whatever is in use.
+        let capped = Limits { cpu_grant_cap_millis: 22_000, ..limits() };
+        let mut fit = ResourceFit::new(&host(40), &capped, &ours, &demands, 8);
+        assert!(!fit.fits(&[u32::MAX; 5], &cand(1, u32::MAX)));
+        assert_eq!(fit.waits[&1], Blocker::WaitingForCpus);
+        // Charged their grants (ramping, or no rate yet): it waits too.
+        let busy: Vec<_> = (100..105).map(|attempt| running(attempt, demand(1, 4), 1)).collect();
+        let mut fit = ResourceFit::new(&host(40), &limits(), &busy, &demands, 8);
+        assert!(!fit.fits(&[u32::MAX; 5], &cand(1, u32::MAX)));
+    }
+
     /// Tiny jobs are exempt from the ramp window: they do not spend the
     /// start budget, but still need their resources to fit.
     #[test]
@@ -1271,6 +1313,7 @@ mod redteam {
         Limits {
             memory_reserve: 8 * GIB,
             cpu_budget_millis: 22_000,
+            cpu_grant_cap_millis: 48_000,
             vram_reserve: 3 * GIB,
             desktop_memory_some: 200,
             desktop_cpu_some: 2500,
@@ -1295,7 +1338,7 @@ mod redteam {
     }
 
     fn run(attempt_id: AttemptId, forecast: Demand, resident: u64, vram: Option<u64>) -> Running {
-        Running { attempt_id, forecast, resident, vram, ramping: false, ends_at: None }
+        Running { attempt_id, forecast, resident, vram, ramping: false, ends_at: None, cpu_charge: forecast.cpu_millis }
     }
 
     fn starts(outcome: &PassOutcome) -> Vec<JobId> {

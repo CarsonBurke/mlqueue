@@ -1968,6 +1968,7 @@ impl Coordinator {
                 continue;
             };
             let usage = admission::usage(paths, *attempt_id);
+            let cpu_rate = usage.as_ref().and_then(|usage| adm.cpu_rate(*attempt_id, usage));
             // An attempt the probe could not have seen yet holds its whole
             // VRAM forecast.
             let vram = row
@@ -1986,10 +1987,13 @@ impl Coordinator {
                 usage.as_ref(),
                 vram,
                 admission::bounded_wall(time_limit, config.cancel_grace_ms),
+                cpu_rate,
                 config.admission.ramp_ms,
                 now,
             ));
         }
+        let leased: HashSet<AttemptId> = leases.iter().map(|(attempt, _)| *attempt).collect();
+        adm.retain_cpu_samples(&leased);
         let ramping: Vec<AttemptId> = running
             .iter()
             .filter(|attempt| attempt.ramping)
@@ -2021,6 +2025,8 @@ impl Coordinator {
                 .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
             cpu_budget_millis: limits.cpu_budget_millis,
             cpu_granted_millis: running.iter().map(|a| a.forecast.cpu_millis).sum(),
+            cpu_charged_millis: running.iter().map(|a| a.cpu_charge).sum(),
+            cpu_grant_cap_millis: limits.cpu_grant_cap_millis,
             vram_free: host.vram_free,
             window: adm.window.size,
             ramping: ramping.len() as u32,

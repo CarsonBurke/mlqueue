@@ -87,11 +87,19 @@ pub struct Admission {
     pub mode: AdmissionMode,
     /// MemAvailable kept free for the desktop.
     pub memory_reserve: Size,
-    /// CPUs the summed grants of running attempts may reach. Default: the
-    /// online CPUs less two.
+    /// CPUs running attempts may use together: each is charged its grant
+    /// while it ramps, then its measured recent use. Default: the online
+    /// CPUs less two.
     pub cpu_budget: Option<f64>,
+    /// What the grants (cpusets, which size thread pools) may add up to, as
+    /// a multiple of the online CPUs. Past 1 they overlap, and a job's burst
+    /// above its measured use competes with its neighbours'.
+    pub cpu_overcommit: f64,
     /// Grant for a command with no history and no `--cpus`.
     pub default_cpus: f64,
+    /// The same, for a job that declares VRAM: GPU jobs mostly wait on the
+    /// card. At most `default_cpus`.
+    pub default_gpu_cpus: f64,
     /// Largest grant learning may reach.
     pub max_job_cpus: f64,
     /// Forecast for a command with no history.
@@ -122,7 +130,9 @@ impl Default for Admission {
             mode: AdmissionMode::Count,
             memory_reserve: Size(8 * resources::GIB),
             cpu_budget: None,
+            cpu_overcommit: 2.0,
             default_cpus: 4.0,
+            default_gpu_cpus: 2.0,
             max_job_cpus: 16.0,
             default_memory: Size(2 * resources::GIB),
             vram_probe: None,
@@ -151,6 +161,7 @@ impl Admission {
         resources::ForecastPolicy {
             default_memory: self.default_memory.0,
             default_cpu_millis: (self.default_cpus * 1000.0).round() as u32,
+            default_gpu_cpu_millis: (self.default_gpu_cpus * 1000.0).round() as u32,
             max_cpu_millis: (self.max_job_cpus * 1000.0).round() as u32,
             default_vram: if self.vram_probe.is_some() {
                 self.default_vram.0
@@ -163,9 +174,11 @@ impl Admission {
 
     pub fn limits(&self) -> controller::Limits {
         let hundredths = |percent: f64| (percent * 100.0).round() as u32;
+        let online = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         controller::Limits {
             memory_reserve: self.memory_reserve.0,
             cpu_budget_millis: self.cpu_budget_millis(),
+            cpu_grant_cap_millis: (online * self.cpu_overcommit * 1000.0).round() as u32,
             vram_reserve: self.vram_reserve.0,
             desktop_memory_some: hundredths(self.pressure.desktop_memory_some),
             desktop_cpu_some: hundredths(self.pressure.desktop_cpu_some),
@@ -313,11 +326,14 @@ impl Config {
             );
         }
         let a = &config.admission;
-        if !(a.default_cpus > 0.0 && a.max_job_cpus >= a.default_cpus) {
+        if !(a.default_cpus > 0.0 && a.max_job_cpus >= a.default_cpus && a.default_gpu_cpus > 0.0) {
             bail!(
                 "admission.default_cpus must be positive and at most max_job_cpus in {}",
                 path.display()
             );
+        }
+        if a.cpu_overcommit.is_nan() || a.cpu_overcommit < 1.0 {
+            bail!("admission.cpu_overcommit must be at least 1 in {}", path.display());
         }
         if a.initial_window == 0 || a.max_window < a.initial_window {
             bail!(

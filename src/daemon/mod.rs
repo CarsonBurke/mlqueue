@@ -54,7 +54,11 @@ pub fn run(paths: Paths) -> Result<()> {
     let _ = lock_file.set_len(0);
     let _ = writeln!(lock_file, "{}", std::process::id());
 
-    let conn = db::open(&paths.db())?;
+    let mut conn = db::open(&paths.db())?;
+    let rekeyed = db::rekey_similar(&mut conn)?;
+    if rekeyed > 0 {
+        tracing::info!("re-keyed {rekeyed} jobs' command history under the current masking");
+    }
     let forgotten = db::forget_unlearnable(&conn)?;
     if forgotten > 0 {
         tracing::info!("forgot {forgotten} resource samples of cancelled, stalled or idle runs");

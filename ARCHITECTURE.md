@@ -235,8 +235,12 @@ at once and reads as pressure that shuts admission.
 
 A job's demand comes from its command's history in `attempt_resources`,
 looked up by exact key, then similar key, then job name. The exact key is the
-argv and cwd. The similar key masks digits in paths and in seed, run and id
-flag values, but keeps batch sizes and worker counts.
+argv and cwd. The similar key masks digits in the cwd and in paths, hex
+digests (7+ hex characters with a digit: a snapshot or commit), and seed,
+run and id flag values, but keeps batch sizes and worker counts. casmi runs
+each submission from a fresh `.snap/<hash>`, so before digests were masked
+no run shared a key with another and most ran on the defaults. The daemon
+re-keys stored jobs at start, so older runs still teach.
 - **Memory:** the largest recent resident peak × 1.25, bounded by
   `--memory`. The declaration is also the floor until a run confirms a
   lower peak, as for VRAM: a cold declared command is charged its
@@ -301,11 +305,48 @@ Headroom per pass:
   (`memory.max` less resident use; reclaimable page cache does not count, or
   a slice full of dataset cache would admit nothing), less each running
   attempt's forecast growth beyond its resident memory.
-- **CPU:** `cpu_budget` less the running grants.
+- **CPU:** `cpu_budget` less what running attempts are charged: the grant
+  while an attempt ramps or has no rate yet, then its busiest 15 s span of
+  the last five minutes, × 1.25, rounded up to a quarter CPU, at most the
+  grant. Separately, the grants together stay under `cpu_overcommit` (2) ×
+  the online CPUs. See [CPU on measured use](#cpu-on-measured-use).
 - **VRAM:** free VRAM less `vram_reserve`, less each running attempt's growth
   beyond what the probe attributes to it. An attempt the probe has not seen
   yet is charged its whole forecast. A stale probe (older than 15 s) holds
   back jobs that need VRAM.
+
+#### CPU on measured use
+
+Charging grants left the GPU at 13% with nine GPU jobs queued
+(2026-11-22): the budget read 20/20 while the host's load was 14.8 of 24.
+GPU jobs averaged 0.2-1.4 CPUs on 4-CPU grants, with one-second peaks of 2
+to 4. Learning can't close that gap, since it learns the peak, which pool
+sizes need. So a grant now sizes the cpuset and thread pools, and the
+budget counts measured use.
+- **The trade-off.** Utilisation is bought with noisy neighbours. Grants
+  past the host's CPUs overlap, since the allocator takes the least-loaded
+  CPUs, so pins share only once every CPU is taken. A job bursting above
+  its measured use then competes with whoever shares its CPUs, and a job
+  charged at its quiet phase can be crowded when it wakes.
+- **What bounds the trade-off:**
+  - The charge is the busiest span of five minutes plus a quarter, so a
+    burst every few minutes stays charged.
+  - Measured use can't exceed the host's CPUs, so admission stops once jobs
+    really use the budget.
+  - Overlap is at most `cpu_overcommit`-deep on average.
+  - The desktop's CPU PSI gate is unchanged.
+  - A run that waited for CPUs on a cpuset another attempt shared is
+    learned as contended, not starved. It keeps its grant, since doubling
+    on a neighbour's load would grow overlap without end.
+  - `cpu_overcommit = 1` keeps grants from overlapping, and `cpu_budget`
+    still bounds use.
+- **Not chosen:**
+  - cpu.weight instead of cpusets would lose the pinning that keeps a
+    pool's threads on its own cores.
+  - Charging by a jobs-slice CPU PSI switch would flap, since pools contend
+    within their own cpusets too.
+- **Also:** a cold job that declares VRAM, or was measured using it, is
+  granted `default_gpu_cpus` (2), not `default_cpus` (4).
 
 On an idle queue the CPU budget is waived, and memory is charged down to the
 measured peak when only the margin above it does not fit, never below it:

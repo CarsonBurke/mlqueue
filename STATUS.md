@@ -92,6 +92,14 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
   - `default_vram` is now 0: an undeclared job with no measured VRAM is charged none.
   - A memory declaration is the forecast floor until a run confirms a lower peak (23060: 13G declared, charged the 2G default). A cold declaration above three quarters of the host's memory now waits for an idle queue (`needs_idle_queue`).
   - EASY backfill bounds ends by time limits plus the kill grace, for running attempts and candidates alike. Unknown ends release smallest first. A backfill candidate's reason now names the fit's blocker, e.g. `backfill_window_open: job N (waiting_for_vram)`.
+- **CPU on measured use (F):**
+  - The GPU sat at 13% with nine GPU jobs queued. Grants read 20/20 while use was about 15 of 24, because GPU jobs average 0.2-1.4 CPUs on 4-CPU grants.
+  - After its ramp, a running attempt is charged its busiest 15 s span of the last five minutes × 1.25, at most its grant. Grants are capped at 2 × online CPUs (`cpu_overcommit`).
+  - Runs starved on a shared cpuset keep their grant.
+  - Cold GPU jobs get 2 CPUs.
+  - The similar key masks hex digests and the cwd. casmi's per-submission `.snap/<hash>` had kept 41 of the last day's 66 attempts on defaults. Jobs are re-keyed at daemon start.
+  - Status reads `CPUs 6.25/22 in use (granted 18/48)`.
+  - Design note: ARCHITECTURE.md, "CPU on measured use".
 - **follow (32a4245):** it reconnects across daemon restarts for `--reconnect-timeout` (5m), then exits 200 ("daemon gone"); otherwise it exits only on a terminal state.
 - **Regression tests:**
   - rt9-rt12 fail on 62b1558.

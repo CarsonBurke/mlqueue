@@ -2,7 +2,7 @@
 //! readings for the pure controller, forecasting jobs from history,
 //! allocating cpusets, and the optional VRAM probe.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
@@ -54,6 +54,9 @@ pub struct Admission {
     /// Forecasts of queued jobs; cleared whenever an attempt finishes,
     /// since that is when history changes.
     forecasts: HashMap<JobId, Forecast>,
+    /// Per running attempt, CPU usage readings at least [`RATE_STEP_MS`]
+    /// apart over the last [`RATE_WINDOW_MS`]: its recent CPU rate.
+    cpu_samples: HashMap<AttemptId, VecDeque<(i64, u64)>>,
     topology: Vec<Vec<u32>>,
     desktop: Vec<PathBuf>,
     slice: Option<PathBuf>,
@@ -120,6 +123,7 @@ impl Admission {
             vram_covered: HashSet::new(),
             vram_used: HashMap::new(),
             vram_probe_at: 0,
+            cpu_samples: HashMap::new(),
             oom_backoff: false,
             limit_seen: HashMap::new(),
             scopes: Vec::new(),
@@ -152,6 +156,35 @@ impl Admission {
         );
         self.forecasts.insert(job.id, forecast);
         Ok(forecast)
+    }
+
+    /// The attempt's highest CPU rate, in millicores, over spans of at
+    /// least [`RATE_STEP_MS`] within the last [`RATE_WINDOW_MS`]; `None`
+    /// until two readings that far apart exist.
+    pub fn cpu_rate(&mut self, attempt: AttemptId, usage: &Usage) -> Option<u32> {
+        let samples = self.cpu_samples.entry(attempt).or_default();
+        let at = usage.sampled_at;
+        if samples.back().is_none_or(|&(last, _)| at - last >= RATE_STEP_MS) {
+            samples.push_back((at, usage.cpu_usage_usec));
+        }
+        // Keep one reading at or before the window's start, to span it.
+        while samples.len() > 2 && samples[1].0 <= at - RATE_WINDOW_MS {
+            samples.pop_front();
+        }
+        samples
+            .iter()
+            .zip(samples.iter().skip(1))
+            .filter_map(|(&(t0, u0), &(t1, u1))| {
+                let span = u64::try_from(t1 - t0).ok().filter(|&span| span > 0)?;
+                // usec of CPU per ms of wall is millicores.
+                u32::try_from(u1.saturating_sub(u0) / span).ok()
+            })
+            .max()
+    }
+
+    /// Drop rate readings of attempts no longer leased.
+    pub fn retain_cpu_samples(&mut self, live: &HashSet<AttemptId>) {
+        self.cpu_samples.retain(|attempt, _| live.contains(attempt));
     }
 
     pub fn cached(&self, job: JobId) -> Option<Forecast> {
@@ -489,6 +522,23 @@ pub fn learnable(usage: &Usage, ending: Ending, ramp_ms: u64) -> bool {
     }
 }
 
+/// Readings for the CPU rate are kept at least this far apart, so one
+/// rate spans a burst rather than a sampling tick.
+pub const RATE_STEP_MS: i64 = 15_000;
+/// How far back the recent CPU rate looks: a job is charged its busiest
+/// span in this window, so a burst every few minutes stays charged.
+pub const RATE_WINDOW_MS: i64 = 300_000;
+/// Smallest CPU charge, and the step charges round up to.
+const CPU_CHARGE_STEP: u32 = 250;
+
+/// What a running attempt past its ramp is charged against the CPU budget:
+/// its recent rate with a quarter's margin, rounded up, never above its
+/// grant (it cannot use more than its cpuset) nor below a quarter CPU.
+pub fn cpu_charge(rate: u32, grant: u32) -> u32 {
+    let margined = rate.saturating_add(rate / 4);
+    margined.div_ceil(CPU_CHARGE_STEP).max(1).saturating_mul(CPU_CHARGE_STEP).min(grant.max(CPU_CHARGE_STEP))
+}
+
 /// Slack past a time limit and its kill grace, for the runner's poll and
 /// the scope's teardown.
 const DEADLINE_SLACK_MS: u64 = 5_000;
@@ -504,6 +554,7 @@ pub fn bounded_wall(time_limit_ms: Option<i64>, grace_ms: u64) -> Option<u64> {
 
 /// Build the controller's view of one leased attempt. `bound_ms` is
 /// [`bounded_wall`] of its time limit: it ends by then at the latest.
+/// `cpu_rate` is [`Admission::cpu_rate`].
 #[allow(clippy::too_many_arguments)]
 pub fn running(
     attempt: AttemptId,
@@ -512,10 +563,12 @@ pub fn running(
     usage: Option<&Usage>,
     vram: Option<u64>,
     bound_ms: Option<u64>,
+    cpu_rate: Option<u32>,
     ramp_ms: u64,
     now: i64,
 ) -> Running {
     let forecast = forecast.map(demand).unwrap_or_default();
+    let in_ramp = started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64);
     let wall = match (forecast.wall_ms, bound_ms) {
         (Some(wall), Some(bound)) => Some(wall.min(bound)),
         (wall, bound) => wall.or(bound),
@@ -526,7 +579,13 @@ pub fn running(
         resident: usage.map_or(0, |usage| usage.resident),
         vram,
         // A tiny job's ramp cannot surprise anyone: it is not in the window.
-        ramping: !forecast.tiny && started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64),
+        ramping: !forecast.tiny && in_ramp,
+        // While it ramps, or until its rate is known, it may use its whole
+        // grant.
+        cpu_charge: match cpu_rate {
+            Some(rate) if !in_ramp => cpu_charge(rate, forecast.cpu_millis),
+            _ => forecast.cpu_millis,
+        },
         ends_at: started_at.zip(wall).map(|(at, wall)| {
             at.saturating_add(i64::try_from(wall).unwrap_or(i64::MAX))
         }),
@@ -689,11 +748,51 @@ mod tests {
         let bound = bounded_wall(Some(900_000), 30_000);
         assert_eq!(bound, Some(935_000));
         let forecast = resources::forecast(&resources::Declared::default(), &[], &[], &resources::ForecastPolicy::default());
-        let end = |forecast: Forecast, bound| running(1, Some(forecast), Some(1_000), None, None, bound, 30_000, 2_000).ends_at;
+        let end = |forecast: Forecast, bound| running(1, Some(forecast), Some(1_000), None, None, bound, None, 30_000, 2_000).ends_at;
         assert_eq!(end(forecast, None), None);
         assert_eq!(end(forecast, bound), Some(936_000));
         let short = Forecast { wall_ms: Some(60_000), ..forecast };
         assert_eq!(end(short, bound), Some(61_000));
+    }
+
+    /// Live, 2026-11-22: GPU jobs granted 4 CPUs averaged 0.2-1.4, and the
+    /// summed grants held the GPU at 13% with nine GPU jobs queued. Past
+    /// its ramp a job is charged its busiest recent span, with margin.
+    #[test]
+    fn a_running_job_is_charged_its_recent_cpu_use_after_its_ramp() {
+        assert_eq!(cpu_charge(0, 4000), 250, "a floor");
+        assert_eq!(cpu_charge(700, 4000), 1000, "875 rounds up");
+        assert_eq!(cpu_charge(3900, 4000), 4000, "never above the grant");
+        let mut adm = Admission::new(&Config::default());
+        let at = |sampled_at: i64, cpu_secs: u64| Usage {
+            sampled_at,
+            cpu_usage_usec: cpu_secs * 1_000_000,
+            ..Usage::default()
+        };
+        assert_eq!(adm.cpu_rate(7, &at(0, 0)), None, "one reading is no rate");
+        assert_eq!(adm.cpu_rate(7, &at(5_000, 5)), None, "too close to span a burst");
+        // 15 s at one CPU, then 15 s at three.
+        assert_eq!(adm.cpu_rate(7, &at(15_000, 15)), Some(1000));
+        assert_eq!(adm.cpu_rate(7, &at(30_000, 60)), Some(3000));
+        // The burst is charged until it leaves the five-minute window.
+        let mut cpu = 60;
+        let mut rate = None;
+        for step in 3..=22 {
+            cpu += 15;
+            rate = adm.cpu_rate(7, &at(step * 15_000, cpu));
+            if step * 15_000 < 30_000 + RATE_WINDOW_MS {
+                assert_eq!(rate, Some(3000), "step {step}");
+            }
+        }
+        assert_eq!(rate, Some(1000));
+        // Ramping, or without a rate, it is charged its grant.
+        let forecast = resources::forecast(&resources::Declared::default(), &[], &[], &resources::ForecastPolicy::default());
+        let charge = |started: i64, rate| running(1, Some(forecast), Some(started), None, None, None, rate, 30_000, 100_000).cpu_charge;
+        assert_eq!(charge(0, Some(700)), 1000);
+        assert_eq!(charge(0, None), 4000);
+        assert_eq!(charge(90_000, Some(700)), 4000, "still ramping");
+        adm.retain_cpu_samples(&HashSet::new());
+        assert_eq!(adm.cpu_rate(7, &at(400_000, 500)), None);
     }
 
     /// A tiny job holds no ramp-window slot, even just started.
@@ -707,7 +806,7 @@ mod tests {
         };
         let forecast = resources::forecast(&declared, &[], &[], &resources::ForecastPolicy::default());
         assert!(forecast.tiny);
-        let just_started = |forecast| running(1, Some(forecast), Some(0), None, None, None, 30_000, 1_000).ramping;
+        let just_started = |forecast| running(1, Some(forecast), Some(0), None, None, None, None, 30_000, 1_000).ramping;
         assert!(!just_started(forecast));
         assert!(just_started(Forecast { tiny: false, ..forecast }));
     }

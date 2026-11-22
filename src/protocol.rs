@@ -465,7 +465,15 @@ pub struct ControllerView {
     /// Headroom left for new jobs after forecast growth of running ones.
     pub memory_headroom: i64,
     pub cpu_budget_millis: u32,
+    /// Summed grants (cpusets) of running attempts.
     pub cpu_granted_millis: u32,
+    /// What they are charged against the budget: grants while they ramp,
+    /// measured use after.
+    #[serde(default)]
+    pub cpu_charged_millis: u32,
+    /// The cap on summed grants; 0 from a daemon that charged grants.
+    #[serde(default)]
+    pub cpu_grant_cap_millis: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_free: Option<u64>,
     pub window: u32,

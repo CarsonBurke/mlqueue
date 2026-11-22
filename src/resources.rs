@@ -154,6 +154,10 @@ pub struct ForecastPolicy {
     /// Forecast for a command with no history and no declaration.
     pub default_memory: u64,
     pub default_cpu_millis: u32,
+    /// The cold grant for a job that declares VRAM or was measured using
+    /// it: a GPU job's CPU mostly waits on the card (live, 2026-11-22: 0.2
+    /// to 1.4 CPUs average against the 4 granted).
+    pub default_gpu_cpu_millis: u32,
     pub max_cpu_millis: u32,
     /// Margin over the largest measured peak, per mille (1250 = 1.25x).
     pub memory_margin_permille: u32,
@@ -169,6 +173,7 @@ impl Default for ForecastPolicy {
         Self {
             default_memory: 2 * GIB,
             default_cpu_millis: 4000,
+            default_gpu_cpu_millis: 2000,
             max_cpu_millis: 16_000,
             memory_margin_permille: 1250,
             default_vram: 0,
@@ -306,7 +311,16 @@ pub fn forecast(
     let (cpu_millis, cpu_basis) = match (declared.cpu_millis, learned_cpu) {
         (Some(millis), _) => (millis, Basis::Declared),
         (None, Some(millis)) => (millis.div_ceil(1000) * 1000, learned),
-        (None, None) => (policy.default_cpu_millis, Basis::Default),
+        (None, None) => {
+            let gpu = declared.vram_bytes.is_some_and(|vram| vram > 0)
+                || samples.iter().any(|sample| sample.vram_peak.is_some_and(|vram| vram > 0));
+            let default = if gpu {
+                policy.default_gpu_cpu_millis.min(policy.default_cpu_millis)
+            } else {
+                policy.default_cpu_millis
+            };
+            (default, Basis::Default)
+        }
     };
     let cpu_millis = cpu_millis.clamp(1, policy.max_cpu_millis.max(1));
 
@@ -465,7 +479,7 @@ fn memory_at_grant(samples: &[Sample], cpu_millis: u32, margin_permille: u32) ->
 /// never lands in an index verbatim.
 pub fn command_keys(argv: &[String], cwd: &str) -> (String, String) {
     use sha2::{Digest, Sha256};
-    let digest = |parts: &mut dyn Iterator<Item = String>| {
+    let digest = |cwd: &str, parts: &mut dyn Iterator<Item = String>| {
         let mut hasher = Sha256::new();
         hasher.update(cwd.as_bytes());
         for part in parts {
@@ -497,12 +511,46 @@ pub fn command_keys(argv: &[String], cwd: &str) -> (String, String) {
         masked.push(masked_arg);
     }
     (
-        digest(&mut argv.iter().cloned()),
-        digest(&mut masked.into_iter()),
+        digest(cwd, &mut argv.iter().cloned()),
+        digest(&mask_digits(cwd), &mut masked.into_iter()),
     )
 }
 
+/// Shortest run of hex characters, with a digit in it, taken for a digest:
+/// a content-addressed snapshot or a commit, which names a copy of the
+/// same code (casmi's `.snap/4b2ed6303037`), not a different job.
+const HEX_DIGEST_MIN: usize = 7;
+
+/// Digits as `#`, and hex digests as one `#`.
 fn mask_digits(text: &str) -> String {
+    let text = mask_hex_digests(text);
+    mask_digit_runs(&text)
+}
+
+fn mask_hex_digests(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= HEX_DIGEST_MIN && run.chars().any(|c| c.is_ascii_digit()) {
+            out.push('#');
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+fn mask_digit_runs(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut digits = false;
     for c in text.chars() {
@@ -755,6 +803,28 @@ mod tests {
                 .map(String::from)
                 .to_vec();
         assert_eq!(command_keys(&batch("8"), cwd).1, command_keys(&rerun, cwd).1);
+    }
+
+    /// casmi submits from a content-addressed snapshot of the worktree,
+    /// `.snap/<12 hex>`, new per submission: no run ever shared a key with
+    /// another, and 41 of the last day's 66 attempts ran on the defaults.
+    #[test]
+    fn snapshots_of_the_same_worktree_share_a_similar_key() {
+        let snap = |hash: &str| format!("/r/casmi/.worktrees/omni-scale/.snap/{hash}");
+        let argv = |hash: &str| -> Vec<String> {
+            ["bash", "-c", "\"$@\"", &format!("{}/logs/run.log", snap(hash)), "python", "train.py"]
+                .map(String::from)
+                .to_vec()
+        };
+        let (exact_a, similar_a) = command_keys(&argv("b99e5fd4b86a"), &snap("b99e5fd4b86a"));
+        let (exact_b, similar_b) = command_keys(&argv("7b3a14ef98bc"), &snap("7b3a14ef98bc"));
+        assert_ne!(exact_a, exact_b);
+        assert_eq!(similar_a, similar_b);
+        // Another worktree is another job; words of hex letters stay.
+        let other = "/r/casmi/.worktrees/gen/.snap/b99e5fd4b86a";
+        assert_ne!(command_keys(&argv("b99e5fd4b86a"), other).1, similar_a);
+        assert_eq!(mask_digits("decade/feed/abc123"), "decade/feed/abc#");
+        assert_eq!(mask_digits("run-4b2ed63"), "run-#");
     }
 
     #[test]
