@@ -213,9 +213,12 @@ fn eligibility_reason(
         (Some(reason), Some(blocker)) if reason == "protected_drain" => {
             Some(format!("protected_drain: {}", blocker.code()))
         }
-        // A backfill candidate's own reason: what the fit refused it on.
+        // A backfill candidate's own reason: what the fit refused it on. A
+        // higher-priority job the fit won't protect says why.
         (Some(reason), Some(blocker))
-            if reason.starts_with("backfill_window_open") || reason.starts_with("backfill_eligible") =>
+            if reason.starts_with("backfill_window_open")
+                || reason.starts_with("backfill_eligible")
+                || reason.starts_with("supersedes_lower_priority") =>
         {
             Some(format!("{reason} ({})", blocker.code()))
         }

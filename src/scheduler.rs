@@ -192,19 +192,25 @@ pub fn plan_pass_with(
     }
 
     // A newly eligible higher-priority job supersedes a lower-priority
-    // protected reservation. Running leases remain untouched; the highest
-    // ranked queued job will either start or become the new protected job.
+    // protected reservation, if it can start or be protected itself.
+    // Running leases remain untouched; the highest ranked queued job will
+    // either start or become the new protected job. One the fit won't
+    // protect (it exceeds the host, or needs an idle queue) is passed over
+    // as it would be with no reservation: superseding for it handed the
+    // reservation straight back to the same job, a new one every pass
+    // (2026-11-22: 413 in 92 s, each reseeding the consumed bypasses).
     if let Some(r) = &res {
         let protected = eligible
             .iter()
             .find(|c| c.job_id == r.job_id)
             .expect("protected job verified eligible");
-        if eligible
-            .first()
-            .is_some_and(|head| head.priority > protected.priority)
-        {
-            outcome.invalidate_reservation = Some("higher-priority job superseded protected job");
-            res = None;
+        for higher in eligible.iter().take_while(|c| c.priority > protected.priority) {
+            if fit.fits(&shadow_limits, higher) || fit.protects(higher) {
+                outcome.invalidate_reservation = Some("higher-priority job superseded protected job");
+                res = None;
+                break;
+            }
+            passed_over.insert(higher.job_id);
         }
     }
 

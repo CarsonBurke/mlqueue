@@ -1118,6 +1118,29 @@ mod tests {
         assert!(!fit.fits_beside(1, &[8, 9]));
     }
 
+    /// Live, 2026-11-22: 23088 raised above the protected 23143 but beyond
+    /// what the host could ever give it superseded the reservation every
+    /// pass, and the pass handed it straight back to 23143: 413 new
+    /// reservations in 92 s. A higher-priority job that can neither start
+    /// nor be protected is passed over; one that can still supersedes.
+    #[test]
+    fn a_higher_priority_job_the_fit_wont_protect_keeps_the_reservation() {
+        let ours = [running(9, demand(20, 4), 20)];
+        let res = ReservationSnapshot { job_id: 1, cutoff_seq: None, consumed: BTreeSet::from([9]) };
+        let plan = |higher: Demand| {
+            let demands = BTreeMap::from([(1, demand(25, 1)), (2, higher)]);
+            let eligible = [Candidate { priority: 4, ..cand(2, u32::MAX) }, Candidate { priority: 3, ..cand(1, u32::MAX) }];
+            let mut fit = ResourceFit::new(&host(30), &limits(), &ours, &demands, 8);
+            let outcome = plan_pass_with(&[lease(9)], &eligible, Some(&res), &mut fit);
+            (outcome.invalidate_reservation, outcome.create_reservation.map(|r| r.job_id), fit.waits.get(&2).copied())
+        };
+        assert_eq!(plan(demand(60, 1)), (None, None, Some(Blocker::ExceedsHost)));
+        assert_eq!(
+            plan(demand(30, 1)),
+            (Some("higher-priority job superseded protected job"), Some(2), Some(Blocker::WaitingForMemory))
+        );
+    }
+
     /// A running attempt holds its memory charge, not its forecast: three
     /// 8G declarations using 2G each leave room for a 10G job.
     #[test]
