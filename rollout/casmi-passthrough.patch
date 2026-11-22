@@ -1,0 +1,67 @@
+diff --git a/scripts/host/cpujob b/scripts/host/cpujob
+index 549e879..7a3abb7 100755
+--- a/scripts/host/cpujob
++++ b/scripts/host/cpujob
+@@ -331,6 +331,16 @@ def main() -> int:
+                         f"--mem {LANE_MEM:g}G or less, the job may start in the small-job lane ahead of the queue")
+     p.add_argument("cmd", nargs=argparse.REMAINDER)
+     a = p.parse_args()
++    if os.environ.get("MLQ_ADMISSION") == "controlled":
++        # mlq admitted this job on its measured memory and granted it a cpuset (MLQ_CPUS) and pool sizes: a second
++        # ledger would only hold the lease while it waits. Run the command as it is, sized to the grant.
++        cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
++        if not cmd:
++            p.error("no command after --")
++        env = {**os.environ}
++        env["CASMI_THREADS"] = str(min(a.threads, int(env.get("MLQ_CPUS") or a.threads)))
++        env.pop(LOCAL, None)
++        os.execvpe(cmd[0], cmd, env)
+     mem_budget, ceiling = float(os.environ.get("CASMI_CPU_MEM_BUDGET", 18)), declared_ceiling()
+     thread_budget = int(os.environ.get("CASMI_CPU_THREAD_BUDGET", 24))
+     # A job bigger than the main pool starts only once every other one has ended, and holds the queue until then.
+diff --git a/scripts/host/gpuscope b/scripts/host/gpuscope
+index 944c984..596ba63 100755
+--- a/scripts/host/gpuscope
++++ b/scripts/host/gpuscope
+@@ -231,6 +231,10 @@ def main() -> None:
+     cmd = sys.argv[split + 1:]
+     if not cmd:
+         raise SystemExit("gpuscope: no command after --")
++    if os.environ.get("MLQ_ADMISSION") == "controlled":
++        # mlq admitted this job on its measured (or declared) VRAM and memory, in a capped scope of its own: a
++        # second ledger would only hold the lease while it waits. Run the command as it is.
++        os.execvp(cmd[0], cmd)
+     uid = os.getuid()
+     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+     os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+diff --git a/scripts/omni/snap_submit.py b/scripts/omni/snap_submit.py
+index 8ba821c..5303a6d 100644
+--- a/scripts/omni/snap_submit.py
++++ b/scripts/omni/snap_submit.py
+@@ -291,6 +291,12 @@ def submit(argv: list[str]) -> None:
+     # declarations, so a casmi job shares the machine unless it asks otherwise.
+     if "--max-parallel-runs" not in opts:
+         opts += ["--max-parallel-runs", "8"]
++    # mlq charges a command never measured its declarations, then its measured peaks; under controlled admission
++    # gpuscope steps aside (MLQ_ADMISSION) and these are the job's only admission. --memory is also its cap.
++    if (snap / "scripts/host/casmi_admission.py").exists() and "--vram" not in opts:
++        opts += ["--vram", f"{vram}G"]
++    if "--memory" not in opts:
++        opts += ["--memory", memory_max]
+     logs = SNAP / "logs"
+     logs.mkdir(parents=True, exist_ok=True)
+     uid = os.getuid()
+diff --git a/scripts/ranker/queue.sh b/scripts/ranker/queue.sh
+index 384608a..2bcd6fc 100755
+--- a/scripts/ranker/queue.sh
++++ b/scripts/ranker/queue.sh
+@@ -52,7 +52,8 @@ run() {
+     [[ $1 == n-* ]] || cpu "bin-$1" 4G 4 bin "$1" > "$LOGS/$1.bin.log" 2>&1 || { echo "$1: bin failed"; return; }
+     local mem=1536M vram=3 limit=$((4 * wall))s
+     [[ $1 == n-* ]] && { mem=4608M; vram=8; }
+-    job=$(mlq submit --name "ranker-fit-$1" --priority 2 --max-parallel-runs 4 --time-limit "$limit" -- \
++    job=$(mlq submit --name "ranker-fit-$1" --priority 2 --max-parallel-runs 4 --time-limit "$limit" \
++      --memory "$mem" --vram "${vram}G" -- \
+       "$PWD/scripts/host/gpuscope" --mem "$mem" --vram "$vram" --time-limit "$limit" -- \
+       bash -c "nice -n 19 uv run --with $WHEEL python scripts/ranker/lab.py fit $1 > $LOGS/$1.log 2>&1" |
+       awk '/^submitted job/ {print $3}')
