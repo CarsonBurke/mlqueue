@@ -3265,6 +3265,36 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
     assert!(status.contains("controller: memory headroom"), "{status}");
 }
 
+/// A tiny job, known small and GPU-free, starts while the ramp window is
+/// full; a job the window would otherwise admit waits.
+#[test]
+fn a_tiny_job_starts_outside_a_full_ramp_window() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("tiny");
+    let q = scoped_queue(
+        &slice,
+        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n\
+         initial_window = 1\nmax_window = 1\nramp_ms = 120000\n\
+         [admission.pressure]\ndesktop_cgroups = []\n",
+    );
+    let tiny_args = ["--cpus", "1", "--memory", "256M", "--vram", "0"];
+    // A running tiny job holds no slot in the window of one.
+    let tiny_long = q.submit(&tiny_args, &["sleep", "120"]);
+    q.wait_state(tiny_long, "running", Duration::from_secs(30));
+    let ramping = q.submit(&["--cpus", "2", "--memory", "512M"], &["sleep", "120"]);
+    q.wait_state(ramping, "running", Duration::from_secs(30));
+    // Now the window is full: the next job waits, a tiny one does not.
+    let held = q.submit(&["--cpus", "2", "--memory", "512M"], &["true"]);
+    let tiny = q.submit(&tiny_args, &["true"]);
+    q.wait_state(tiny, "succeeded", Duration::from_secs(30));
+    assert_eq!(q.job_state(held), "queued", "the window holds the non-tiny job");
+    q.cli(&["cancel", &ramping.to_string()]);
+    q.cli(&["cancel", &tiny_long.to_string()]);
+}
+
 #[test]
 fn a_nested_systemd_run_scope_is_charged_to_the_attempt() {
     if !user_bus() {

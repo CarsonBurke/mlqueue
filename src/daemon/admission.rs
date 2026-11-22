@@ -505,7 +505,8 @@ pub fn running(
         forecast,
         resident: usage.map_or(0, |usage| usage.resident),
         vram,
-        ramping: started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64),
+        // A tiny job's ramp cannot surprise anyone: it is not in the window.
+        ramping: !forecast.tiny && started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64),
         ends_at: started_at.zip(forecast.wall_ms).map(|(at, wall)| {
             at.saturating_add(i64::try_from(wall).unwrap_or(i64::MAX))
         }),
@@ -519,6 +520,7 @@ pub fn demand(forecast: Forecast) -> Demand {
         cpu_millis: forecast.cpu_millis,
         memory_floor: forecast.memory_floor,
         wall_ms: forecast.wall_ms,
+        tiny: forecast.tiny,
     }
 }
 
@@ -658,6 +660,22 @@ mod tests {
         adm.memory_reserve = 0;
         adm.slice = Some(slice.to_path_buf());
         adm
+    }
+
+    /// A tiny job holds no ramp-window slot, even just started.
+    #[test]
+    fn a_tiny_job_is_never_ramping() {
+        let declared = resources::Declared {
+            memory_bytes: Some(1 << 28),
+            cpu_millis: Some(1000),
+            vram_bytes: Some(0),
+            ..resources::Declared::default()
+        };
+        let forecast = resources::forecast(&declared, &[], &[], &resources::ForecastPolicy::default());
+        assert!(forecast.tiny);
+        let just_started = |forecast| running(1, Some(forecast), Some(0), None, None, 30_000, 1_000).ramping;
+        assert!(!just_started(forecast));
+        assert!(just_started(Forecast { tiny: false, ..forecast }));
     }
 
     /// Red team rt12 (live, 23035): one job thrashing at its own 3G cap

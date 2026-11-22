@@ -205,7 +205,18 @@ pub struct Forecast {
     /// Expected wall time, from runs of the same argv only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u64>,
+    /// Known small (at most [`TINY_MEMORY`] by a cap or a confirmed run,
+    /// [`TINY_CPU_MILLIS`], and no VRAM by declaration or a confirmed run):
+    /// exempt from the ramp window, never from the pressure gate or the fit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tiny: bool,
 }
+
+/// At most this much memory, by a hard cap or a confirmed measurement,
+/// for a job to be tiny.
+pub const TINY_MEMORY: u64 = GIB;
+/// At most this CPU grant, for a job to be tiny.
+pub const TINY_CPU_MILLIS: u32 = 1000;
 
 impl Forecast {
     /// CPUs in the affinity mask: the quota rounded up to whole CPUs.
@@ -345,6 +356,15 @@ pub fn forecast(
     let vram_bytes =
         learned_vram.unwrap_or_else(|| declared.vram_bytes.unwrap_or(policy.default_vram));
 
+    // Tiny: what it can take is known to be small, not guessed. Memory is
+    // bounded by its own cap or by a run that confirmed it, and VRAM is
+    // declared or confirmed none. A cold job is charged a guess, so it
+    // never is; the ramp window exists for guesses.
+    let memory_known_small = declared.memory_bytes.is_some_and(|cap| cap <= TINY_MEMORY)
+        || (confirming > 0 && memory_basis != Basis::Default && memory_bytes <= TINY_MEMORY);
+    let no_vram = vram_bytes == 0 && (declared.vram_bytes == Some(0) || vram_confirming > 0);
+    let tiny = memory_known_small && no_vram && cpu_millis <= TINY_CPU_MILLIS;
+
     Forecast {
         memory_bytes,
         memory_basis,
@@ -354,6 +374,7 @@ pub fn forecast(
         cpu_basis,
         // Zero: the run did not finish, so its wall says nothing.
         wall_ms: exact.iter().map(|sample| sample.wall_ms).filter(|&wall| wall > 0).max(),
+        tiny,
     }
 }
 
@@ -1050,6 +1071,48 @@ mod tests {
         };
         assert_eq!(forecast(&none, &[], &[], &policy).vram_bytes, 0);
         assert_eq!(forecast(&Declared::default(), &[], &[], &policy).vram_bytes, 4 * GIB);
+    }
+
+    /// Tiny is known small, never guessed small: a declared cap of 1 GiB
+    /// or less, or a confirmed learned peak; at most one CPU; VRAM declared
+    /// or confirmed none.
+    #[test]
+    fn tiny_needs_known_small_memory_one_cpu_and_no_vram() {
+        let policy = ForecastPolicy::default();
+        let tiny = |declared: &Declared, exact: &[Sample]| forecast(declared, exact, &[], &policy).tiny;
+        let declared = Declared {
+            memory_bytes: Some(GIB),
+            cpu_millis: Some(1000),
+            vram_bytes: Some(0),
+            ..Declared::default()
+        };
+        assert!(tiny(&declared, &[]), "declared small: tiny even cold");
+        assert!(!tiny(&Declared { memory_bytes: Some(GIB + 1), ..declared }, &[]));
+        assert!(!tiny(&Declared { cpu_millis: Some(1500), ..declared }, &[]));
+        assert!(!tiny(&Declared { vram_bytes: None, ..declared }, &[]), "VRAM unknown");
+        assert!(!tiny(&Declared::default(), &[]), "cold and undeclared");
+        // Learned: a confirmed small peak at one CPU, with no VRAM measured.
+        let run = Sample {
+            resident_peak: 300 * MIB,
+            cpu_peak_millis: 400,
+            cpu_granted_millis: 1000,
+            vram_peak: Some(0),
+            ..sample(0)
+        };
+        assert!(tiny(&Declared::default(), &[run]));
+        // Not confirmed: a failed run proves nothing.
+        let failed = Sample {
+            succeeded: false,
+            confirms: false,
+            ..run
+        };
+        assert!(!tiny(&Declared::default(), &[failed]));
+        // Too big, too many CPUs, or VRAM in use.
+        assert!(!tiny(&Declared::default(), &[Sample { resident_peak: GIB, ..run }]));
+        assert!(!tiny(&Declared::default(), &[Sample { cpu_peak_millis: 1800, ..run }]));
+        assert!(!tiny(&Declared::default(), &[Sample { vram_peak: Some(GIB), ..run }]));
+        // VRAM never probed: unknown, so not tiny.
+        assert!(!tiny(&Declared::default(), &[Sample { vram_peak: None, ..run }]));
     }
 
     #[test]

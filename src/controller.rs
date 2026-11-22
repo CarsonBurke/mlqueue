@@ -17,6 +17,7 @@
 //! their forecast growth beyond what they hold now is reserved on top.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,9 @@ pub struct Demand {
     /// Forecast wall time, from runs of the same argv.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u64>,
+    /// Known small: starts outside the ramp window (`Forecast::tiny`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tiny: bool,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -192,9 +196,18 @@ pub struct Window {
     pub max: u32,
     /// Inside a pressure episode: the window was already halved for it.
     pub in_episode: bool,
+    /// Since when the episode's back-off has been continuously absent.
+    calm_since: Option<Instant>,
     /// Ramping attempts last pass, with whether a back-off hit them.
     ramping: BTreeMap<AttemptId, bool>,
 }
+
+/// An episode ends only after this long continuously without a back-off.
+/// A signal hovering at its threshold crosses it every few seconds; ending
+/// the episode on the first calm pass halved the window on each crossing,
+/// and pinned it at 1 (desktop io-full at 20.2-21.1% against 20, seven
+/// times in three minutes, 2026-11-22).
+pub const EPISODE_CALM: Duration = Duration::from_secs(60);
 
 impl Window {
     pub fn new(initial: u32, max: u32) -> Self {
@@ -202,6 +215,7 @@ impl Window {
             size: initial.clamp(1, max.max(1)),
             max: max.max(1),
             in_episode: false,
+            calm_since: None,
             ramping: BTreeMap::new(),
         }
     }
@@ -210,22 +224,36 @@ impl Window {
     /// ramp window now, `running` whether any attempt holds a lease, and
     /// `backoff` whether a back-off event happened (pressure, or an OOM kill
     /// the job's own cap did not cause). One episode halves the window once,
-    /// however many passes it spans.
-    pub fn observe(&mut self, ramping: &[AttemptId], running: bool, backoff: bool) {
-        let starts_episode = backoff && !self.in_episode && running;
-        if starts_episode {
-            self.size = (self.size / 2).max(1);
+    /// however many passes it spans, and lasts until [`EPISODE_CALM`] has
+    /// passed without a back-off.
+    pub fn observe(&mut self, ramping: &[AttemptId], running: bool, backoff: bool, now: Instant) {
+        let hit_now = backoff && running;
+        if hit_now {
+            if !self.in_episode {
+                self.size = (self.size / 2).max(1);
+            }
+            // Every back-off counts against the ramps it lands in, the
+            // episode's first or a later crossing.
             for hit in self.ramping.values_mut() {
                 *hit = true;
             }
         }
-        self.in_episode = backoff && (self.in_episode || running);
-        let now: BTreeSet<AttemptId> = ramping.iter().copied().collect();
+        if backoff {
+            self.calm_since = None;
+            self.in_episode |= running;
+        } else if self.in_episode {
+            let calm = *self.calm_since.get_or_insert(now);
+            if now.saturating_duration_since(calm) >= EPISODE_CALM {
+                self.in_episode = false;
+                self.calm_since = None;
+            }
+        }
+        let current: BTreeSet<AttemptId> = ramping.iter().copied().collect();
         // An attempt that left the ramp without a back-off proves one more
         // concurrent ramp safe. Attempts that ended inside it prove nothing.
         let mut grew = 0;
         self.ramping.retain(|attempt, hit| {
-            if now.contains(attempt) {
+            if current.contains(attempt) {
                 return true;
             }
             if !*hit {
@@ -233,8 +261,8 @@ impl Window {
             }
             false
         });
-        for attempt in now {
-            self.ramping.entry(attempt).or_insert(starts_episode);
+        for attempt in current {
+            self.ramping.entry(attempt).or_insert(hit_now);
         }
         self.size = (self.size + grew).min(self.max);
     }
@@ -495,7 +523,9 @@ impl Fit for ResourceFit<'_> {
             *vram -= i128::from(demand.vram);
         }
         self.idle = false;
-        self.budget = self.budget.saturating_sub(1);
+        if !demand.tiny {
+            self.budget = self.budget.saturating_sub(1);
+        }
     }
 
     fn protects(&mut self, candidate: &Candidate) -> bool {
@@ -600,6 +630,7 @@ mod tests {
             cpu_millis: cpus * 1000,
             memory_floor: 0,
             wall_ms: None,
+            tiny: false,
         }
     }
 
@@ -710,6 +741,7 @@ mod tests {
             cpu_millis: 1000,
             memory_floor: 0,
             wall_ms: None,
+            tiny: false,
         };
         let demands = BTreeMap::from([(1, gpu)]);
         // 24 GiB free, 3 reserved; a just-started job forecast at 12 that
@@ -810,6 +842,7 @@ mod tests {
             cpu_millis: 1000,
             memory_floor: 0,
             wall_ms: None,
+            tiny: false,
         };
         // Drained, 23 GiB would be free and the head takes 20: a 4 GiB job
         // would delay it, so it waits; the CPU job does not touch the card.
@@ -874,6 +907,7 @@ mod tests {
             cpu_millis: 1000,
             memory_floor: 0,
             wall_ms: None,
+            tiny: false,
         };
         let demands = BTreeMap::from([(1, gpu)]);
         let mut h = host(40);
@@ -909,6 +943,22 @@ mod tests {
         let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
         assert_eq!(starts(&outcome), vec![1, 2]);
         assert!(outcome.create_reservation.is_none());
+    }
+
+    /// Tiny jobs are exempt from the ramp window: they do not spend the
+    /// start budget, but still need their resources to fit.
+    #[test]
+    fn tiny_jobs_do_not_spend_the_start_budget() {
+        let tiny = Demand { tiny: true, ..demand(1, 1) };
+        let demands = BTreeMap::from([(1, tiny), (2, tiny), (3, demand(1, 1)), (4, demand(1, 1))]);
+        let mut fit = ResourceFit::new(&host(60), &limits(), &[], &demands, 1);
+        let eligible: Vec<_> = (1..=4).map(|j| cand(j, u32::MAX)).collect();
+        let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
+        assert_eq!(starts(&outcome), vec![1, 2, 3]);
+        // No room: a tiny job waits on memory like any other.
+        let mut fit = ResourceFit::new(&host(8), &limits(), &[], &demands, 8);
+        assert!(!fit.fits(&[u32::MAX], &cand(1, u32::MAX)));
+        assert_eq!(fit.waits[&1], Blocker::WaitingForMemory);
     }
 
     #[test]
@@ -959,45 +1009,91 @@ mod tests {
 
     #[test]
     fn one_pressure_episode_halves_the_window_once() {
+        let t0 = Instant::now();
         let mut w = Window::new(8, 16);
-        w.observe(&[1, 2], true, true);
+        w.observe(&[1, 2], true, true, t0);
         assert_eq!(w.size, 4);
-        w.observe(&[1, 2], true, true);
-        w.observe(&[1, 2], true, true);
+        w.observe(&[1, 2], true, true, t0);
+        w.observe(&[1, 2], true, true, t0);
         assert_eq!(w.size, 4, "the same episode does not halve again");
-        w.observe(&[1, 2], true, false);
-        w.observe(&[1, 2], true, true);
-        assert_eq!(w.size, 2, "a new episode does");
+        w.observe(&[1, 2], true, false, t0);
+        w.observe(&[1, 2], true, false, t0 + EPISODE_CALM);
+        w.observe(&[1, 2], true, true, t0 + EPISODE_CALM);
+        assert_eq!(w.size, 2, "a new episode after a minute's calm does");
         // No back-off while nothing runs: the pressure is not the jobs'.
         let mut idle = Window::new(8, 16);
-        idle.observe(&[], false, true);
+        idle.observe(&[], false, true, t0);
         assert_eq!(idle.size, 8);
     }
 
     #[test]
     fn clean_ramps_grow_the_window_and_hit_ones_do_not() {
+        let t0 = Instant::now();
         let mut w = Window::new(2, 4);
-        w.observe(&[1, 2], true, false);
+        w.observe(&[1, 2], true, false, t0);
         assert_eq!(w.budget(2), 0);
         // 1 leaves the ramp cleanly: +1.
-        w.observe(&[2], true, false);
+        w.observe(&[2], true, false, t0);
         assert_eq!(w.size, 3);
         // A back-off while 2 and 3 ramp marks them; their exits add nothing.
-        w.observe(&[2, 3], true, true);
+        w.observe(&[2, 3], true, true, t0);
         assert_eq!(w.size, 1);
-        w.observe(&[], true, false);
+        w.observe(&[], true, false, t0);
         assert_eq!(w.size, 1);
         // Growth is bounded by the maximum.
         let mut w = Window::new(4, 4);
-        w.observe(&[1], true, false);
-        w.observe(&[], true, false);
+        w.observe(&[1], true, false, t0);
+        w.observe(&[], true, false, t0);
         assert_eq!(w.size, 4);
         // An attempt that ended inside its ramp is forgotten without growth.
         let mut w = Window::new(2, 8);
-        w.observe(&[7], true, false);
+        w.observe(&[7], true, false, t0);
         w.forget(7);
-        w.observe(&[], true, false);
+        w.observe(&[], true, false, t0);
         assert_eq!(w.size, 2);
+    }
+
+    /// Live, 2026-11-22: desktop io-full hovered at 20.2-21.1% against a
+    /// 20% threshold, and every crossing after a calm pass was a new
+    /// episode: the window halved on each, and stayed at 1.
+    #[test]
+    fn a_signal_hovering_at_its_threshold_is_one_episode() {
+        let t0 = Instant::now();
+        let mut w = Window::new(8, 16);
+        for i in 0..20u32 {
+            let at = t0 + Duration::from_secs(u64::from(i) * 9);
+            w.observe(&[], true, i % 3 == 0, at);
+        }
+        assert_eq!(w.size, 4, "halved once, not on every crossing");
+        assert!(w.in_episode);
+        // The last crossing was at 162 s and calm began at 171 s: a full
+        // minute of it, and only that, ends the episode.
+        let calm = t0 + Duration::from_secs(171);
+        w.observe(&[], true, false, calm + EPISODE_CALM - Duration::from_secs(1));
+        assert!(w.in_episode);
+        w.observe(&[], true, false, calm + EPISODE_CALM);
+        assert!(!w.in_episode);
+        w.observe(&[], true, true, calm + EPISODE_CALM);
+        assert_eq!(w.size, 2, "the next crossing is a new episode");
+    }
+
+    /// A ramp that a later crossing of the same episode lands in is hit:
+    /// it proves nothing and does not grow the window.
+    #[test]
+    fn a_later_crossing_in_an_episode_still_hits_ramps() {
+        let t0 = Instant::now();
+        let mut w = Window::new(4, 16);
+        w.observe(&[], true, true, t0);
+        assert_eq!(w.size, 2);
+        let s = Duration::from_secs;
+        w.observe(&[7], true, false, t0 + s(5));
+        w.observe(&[7], true, true, t0 + s(10));
+        assert_eq!(w.size, 2, "the same episode");
+        w.observe(&[], true, false, t0 + s(40));
+        assert_eq!(w.size, 2, "attempt 7 ramped through a back-off");
+        w.observe(&[8], true, false, t0 + s(45));
+        w.observe(&[], true, false, t0 + s(80));
+        assert_eq!(w.size, 3, "attempt 8 ramped clean");
     }
 
     /// Randomized oracle over the fit: no pass admits a set whose summed

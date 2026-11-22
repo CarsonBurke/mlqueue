@@ -346,14 +346,25 @@ Before any fit, a pass starts nothing when any of these holds:
   held every start while the host had 25 GB free. `mlq status` names such
   jobs: `job N is thrashing at its memory cap (memory full X%): raise
   --memory`.
-- **ramp_limit:** the slow-start window is full of ramping attempts.
+- **ramp_limit:** the slow-start window is full of ramping attempts. Tiny
+  jobs are exempt, both from the window and from counting in it: what they
+  can take is known small, not guessed. A job is tiny when its memory is
+  bounded at 1 GiB, by its own `--memory` cap or by a learned peak that a
+  confirming run measured; its grant is at most one CPU; and its VRAM is
+  declared `0` or measured none by a run that succeeded. A cold job is never
+  tiny. Tiny jobs still pass the pressure gate and the resource fit, and
+  start in queue order; none starts while a reservation protects a head.
 - **legacy_drain:** attempts started before scopes still hold leases. Their
   use says nothing about what a wrapper inside them may claim later.
 
 A closed gate protects no one. The window starts at `initial_window`, grows
 by one per attempt that leaves its ramp, or succeeds, without a back-off, and
-halves once per pressure episode. An OOM kill that the job's own cap did not
-cause (memory.events.local) counts as an episode, as does a CUDA OOM. Such an
+halves once per pressure episode. An episode ends only after 60 s with no
+back-off, so a signal hovering at its threshold is one episode, not a halving
+per crossing (on 2026-11-22, desktop io-full at 20.2-21.1% against 20 pinned
+the window at 1). Every back-off, the first or a later one, keeps the ramps
+it lands in from growing the window. An OOM kill that the job's own cap did
+not cause (memory.events.local) counts as a back-off, as does a CUDA OOM. Such an
 attempt is requeued without spending an attempt, up to `oom_requeues` times,
 but only when other leases were active.
 

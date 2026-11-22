@@ -82,6 +82,10 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
   - Squeezed (host at or below memory_reserve, or slice resident within 5% of its cap): everything counts, including the slice's PSI.
   - Page cache alone never marks a scope or the slice.
   - `mlq status` names thrashing jobs: "raise --memory".
+- **Window (after beef283):**
+  - Pressure episodes are hysteretic: one ends only after 60 s continuously below every threshold. Desktop io-full at 20.2-21.1% against 20 had halved the window at each crossing, and held it at 1. The 20% threshold is unchanged. Every back-off within an episode still marks the ramps it lands in, so they don't grow the window.
+  - Tiny jobs bypass the window and don't count in it: at most 1 GiB, known from a `--memory` cap or a confirmed learned peak; at most one CPU; VRAM declared 0 or confirmed none. Cold jobs never qualify. They still pass the pressure gate and the fit, and don't start while a reservation is active.
+  - The app.slice io-full driver (one-minute sample, 2026-11-22) is desktop work, not a job; mlqueue.slice did under 0.2 MB/s.
 - **follow (32a4245):** it reconnects across daemon restarts for `--reconnect-timeout` (5m), then exits 200 ("daemon gone"); otherwise it exits only on a terminal state.
 - **Regression tests:**
   - rt9-rt12 fail on 62b1558.

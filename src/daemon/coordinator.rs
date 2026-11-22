@@ -1992,7 +1992,7 @@ impl Coordinator {
         }
         let trip = controller::pressure_trip(&host, &limits);
         let backoff = trip.is_some() || std::mem::take(&mut adm.oom_backoff);
-        adm.window.observe(&ramping, !running.is_empty(), backoff);
+        adm.window.observe(&ramping, !running.is_empty(), backoff, Instant::now());
 
         let growth: i128 = running
             .iter()
@@ -2029,25 +2029,6 @@ impl Coordinator {
             adm.gate = Some((Blocker::PressureBackoff, reason));
             return Ok(None);
         }
-        let budget = adm.window.budget(ramping.len());
-        if budget == 0 {
-            let reason = format!(
-                "{} attempts ramping; window is {}",
-                ramping.len(),
-                adm.window.size
-            );
-            adm.waits.clear();
-            if !eligible.is_empty() {
-                if let Some(view) = &mut adm.view {
-                    view.gate = Some(reason.clone());
-                }
-                adm.gate = Some((Blocker::RampLimit, reason));
-            } else {
-                adm.gate = None;
-            }
-            return Ok(None);
-        }
-        adm.gate = None;
         let mut demands = BTreeMap::new();
         for candidate in eligible {
             let forecast = match adm.cached(candidate.job_id) {
@@ -2059,6 +2040,40 @@ impl Coordinator {
             };
             demands.insert(candidate.job_id, admission::demand(forecast));
         }
+        let budget = adm.window.budget(ramping.len());
+        if budget == 0 {
+            let reason = format!(
+                "{} attempts ramping; window is {}",
+                ramping.len(),
+                adm.window.size
+            );
+            adm.waits.clear();
+            if eligible.is_empty() {
+                adm.gate = None;
+                return Ok(None);
+            }
+            if let Some(view) = &mut adm.view {
+                view.gate = Some(reason.clone());
+            }
+            adm.gate = Some((Blocker::RampLimit, reason));
+            // Tiny jobs start outside the window, in their own order, with
+            // no reservation made for them: the window holds the others,
+            // not resources. Beside a protected job they wait, since only
+            // the full pass keeps its shadow.
+            let tiny: Vec<scheduler::Candidate> = eligible
+                .iter()
+                .filter(|candidate| demands.get(&candidate.job_id).is_some_and(|d| d.tiny))
+                .cloned()
+                .collect();
+            if tiny.is_empty() || snapshot.is_some() {
+                return Ok(None);
+            }
+            let mut fit = ResourceFit::new(&host, &limits, &running, &demands, u32::MAX).at(now);
+            let mut outcome = scheduler::plan_pass_with(active, &tiny, None, &mut fit);
+            outcome.create_reservation = None;
+            return Ok((!outcome.starts.is_empty()).then_some(outcome));
+        }
+        adm.gate = None;
         let mut fit = ResourceFit::new(&host, &limits, &running, &demands, budget).at(now);
         let outcome = scheduler::plan_pass_with(active, eligible, snapshot, &mut fit);
         let started: HashSet<JobId> = outcome.starts.iter().map(|s| s.job_id).collect();
