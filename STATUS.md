@@ -32,7 +32,7 @@ Branch worktree `.worktrees/resources`. Nothing has been deployed: the live mlqd
 
 ## Tested
 - `cargo test --lib`: 194 pass, 1 ignored. They cover forecasts, similar keys, grant scaling, the cold VRAM default, the idle ceiling, foreign VRAM, gates, the window, the stale probe, scope args, cpu lists, escaped-descendant attribution, OOM kinds, probe parsing and config validation, plus a randomized oracle for the fit.
-- `cargo build`: clean. The full integration suite was being rerun at wrap-up.
+- `cargo test --tests`: all green (194 lib, 61 e2e, 6 follow_output). Existing e2e behaviour is unchanged.
 - **Not yet written:** the e2e scope tests. These need the user bus and should be skipped without it:
   - a controlled-mode cpuset, thread env and usage test;
   - the nested `systemd-run --user --scope` attribution test the lead asked for;
