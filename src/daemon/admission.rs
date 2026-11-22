@@ -1,0 +1,461 @@
+//! The daemon's side of resource admission: gathering host and attempt
+//! readings for the pure controller, forecasting jobs from history,
+//! allocating cpusets, and the optional VRAM probe.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use rusqlite::Connection;
+
+use crate::config::{AdmissionMode, Config};
+use crate::controller::{Blocker, Demand, Host, Running, Window};
+use crate::db::{self, HistoryKey, JobRow};
+use crate::domain::{AttemptId, JobId, now_ms};
+use crate::paths::Paths;
+use crate::process::artifacts::{self, USAGE_FILE, Usage};
+use crate::process::cgroup::{self, Pressure, ScopeSpec};
+use crate::protocol::ControllerView;
+use crate::resources::{self, Forecast};
+
+/// Samples of history consulted per forecast.
+const HISTORY: u32 = 5;
+const VRAM_PROBE_EVERY: Duration = Duration::from_secs(2);
+const VRAM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A probe reading older than this is not used for admission.
+const VRAM_STALE: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Default)]
+pub struct VramReading {
+    pub at: Option<Instant>,
+    pub at_ms: i64,
+    pub free: u64,
+    pub total: u64,
+    /// Per process: (pid, bytes).
+    pub processes: Vec<(i32, u64)>,
+}
+
+pub struct Admission {
+    pub window: Window,
+    /// Why the last pass started nothing, if a gate closed.
+    pub gate: Option<(Blocker, String)>,
+    /// Why each job the last open pass checked did not fit.
+    pub waits: BTreeMap<JobId, Blocker>,
+    pub view: Option<ControllerView>,
+    /// Forecasts of queued jobs; cleared whenever an attempt finishes,
+    /// since that is when history changes.
+    forecasts: HashMap<JobId, Forecast>,
+    topology: Vec<Vec<u32>>,
+    desktop: Vec<PathBuf>,
+    slice: Option<PathBuf>,
+    vram: Option<Arc<Mutex<VramReading>>>,
+    /// Peak VRAM the probe attributed to each attempt.
+    pub vram_peaks: HashMap<AttemptId, u64>,
+    /// An OOM kill the job's own cap did not cause happened since the last
+    /// pass: a back-off event for the window.
+    pub oom_backoff: bool,
+}
+
+impl Admission {
+    pub fn new(config: &Config) -> Self {
+        let manager = cgroup::user_manager_cgroup();
+        let desktop = manager
+            .as_deref()
+            .map(|manager| {
+                config
+                    .admission
+                    .pressure
+                    .desktop_cgroups
+                    .iter()
+                    .map(|name| cgroup::absolute(&format!("{manager}/{name}")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let slice = manager
+            .as_deref()
+            .map(|manager| cgroup::absolute(&format!("{manager}{}", slice_path(&config.isolation.slice))));
+        let vram = config.admission.vram_probe.clone().map(|probe| {
+            let shared = Arc::new(Mutex::new(VramReading::default()));
+            let writer = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("mlqd-vram-probe".into())
+                .spawn(move || vram_probe_loop(&probe, &writer))
+                .expect("spawning the VRAM probe thread");
+            shared
+        });
+        Self {
+            window: Window::new(config.admission.initial_window, config.admission.max_window),
+            gate: None,
+            waits: BTreeMap::new(),
+            view: None,
+            forecasts: HashMap::new(),
+            topology: allowed_topology(),
+            desktop,
+            slice,
+            vram,
+            vram_peaks: HashMap::new(),
+            oom_backoff: false,
+        }
+    }
+
+    pub fn history_changed(&mut self) {
+        self.forecasts.clear();
+    }
+
+    pub fn forecast(&mut self, conn: &Connection, config: &Config, job: &JobRow) -> Result<Forecast> {
+        if let Some(forecast) = self.forecasts.get(&job.id) {
+            return Ok(*forecast);
+        }
+        let (exact, similar) = resources::command_keys(&job.args, &job.cwd);
+        let exact = db::resource_history(conn, HistoryKey::Exact, &exact, HISTORY)?;
+        let mut similar_samples = Vec::new();
+        if exact.is_empty() {
+            similar_samples = db::resource_history(conn, HistoryKey::Similar, &similar, HISTORY)?;
+            if similar_samples.is_empty() {
+                similar_samples = db::resource_history(conn, HistoryKey::Name, &job.name, HISTORY)?;
+            }
+        }
+        let forecast = resources::forecast(
+            &job.declared,
+            &exact,
+            &similar_samples,
+            &config.admission.forecast_policy(),
+        );
+        self.forecasts.insert(job.id, forecast);
+        Ok(forecast)
+    }
+
+    pub fn cached(&self, job: JobId) -> Option<Forecast> {
+        self.forecasts.get(&job).copied()
+    }
+
+    pub fn forget(&mut self, job: JobId) {
+        self.forecasts.remove(&job);
+    }
+
+    /// Read the host. Cheap: /proc/meminfo, a few PSI files, the probe's
+    /// shared reading.
+    pub fn host(&self) -> Host {
+        let (mem_total, mem_available) = cgroup::meminfo().unwrap_or((0, 0));
+        let desktop = self
+            .desktop
+            .iter()
+            .map(|dir| cgroup::pressure(dir, false))
+            .fold(Pressure::default(), Pressure::max);
+        let jobs = self
+            .slice
+            .as_deref()
+            .map(|dir| cgroup::pressure(dir, false))
+            .unwrap_or_default();
+        let slice_room = self.slice.as_deref().and_then(|dir| {
+            let max: u64 = fs::read_to_string(dir.join("memory.max"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            let current: u64 = fs::read_to_string(dir.join("memory.current"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            Some(max.saturating_sub(current))
+        });
+        let vram = self.vram_reading();
+        Host {
+            mem_available,
+            mem_total,
+            vram_free: vram.as_ref().map(|reading| reading.free),
+            vram_total: vram.as_ref().map(|reading| reading.total),
+            slice_room,
+            vram_probed: self.vram.is_some(),
+            desktop,
+            jobs,
+        }
+    }
+
+    fn vram_reading(&self) -> Option<VramReading> {
+        let reading = self.vram.as_ref()?.lock().ok()?.clone();
+        reading
+            .at
+            .filter(|at| at.elapsed() <= VRAM_STALE)
+            .map(|_| reading)
+    }
+
+    /// VRAM the latest probe attributes to each attempt, by scope name.
+    pub fn vram_by_attempt(&mut self) -> (i64, HashMap<AttemptId, u64>) {
+        let Some(reading) = self.vram_reading() else {
+            return (0, HashMap::new());
+        };
+        let mut used: HashMap<AttemptId, u64> = HashMap::new();
+        for &(pid, bytes) in &reading.processes {
+            if let Some(attempt) = cgroup::process_cgroup(pid).and_then(|path| attempt_of_cgroup(&path)) {
+                *used.entry(attempt).or_default() += bytes;
+            }
+        }
+        for (&attempt, &bytes) in &used {
+            let peak = self.vram_peaks.entry(attempt).or_default();
+            *peak = (*peak).max(bytes);
+        }
+        (reading.at_ms, used)
+    }
+
+    /// Choose CPUs for a new attempt, given the cpusets already pinned.
+    pub fn allocate(&self, pinned: &[String], count: u32) -> Vec<u32> {
+        let mut load: BTreeMap<u32, u32> = BTreeMap::new();
+        for list in pinned {
+            for cpu in cgroup::parse_cpu_list(list).unwrap_or_default() {
+                *load.entry(cpu).or_default() += 1;
+            }
+        }
+        resources::allocate_cpus(&self.topology, &load, count)
+    }
+}
+
+/// The online CPUs this daemon may use, by core: attempts cannot be granted
+/// CPUs outside the daemon's own affinity (the user manager's cpuset).
+fn allowed_topology() -> Vec<Vec<u32>> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) } == 0;
+    cgroup::cpu_topology()
+        .into_iter()
+        .map(|core| {
+            core.into_iter()
+                .filter(|&cpu| !ok || unsafe { libc::CPU_ISSET(cpu as usize, &set) })
+                .collect::<Vec<_>>()
+        })
+        .filter(|core| !core.is_empty())
+        .collect()
+}
+
+/// Where systemd puts a slice unit below the manager: `a-b.slice` lives
+/// in `a.slice/a-b.slice`.
+pub fn slice_path(slice: &str) -> String {
+    let stem = slice.trim_end_matches(".slice");
+    let mut path = String::new();
+    let mut prefix = String::new();
+    for part in stem.split('-') {
+        if !prefix.is_empty() {
+            prefix.push('-');
+        }
+        prefix.push_str(part);
+        path.push('/');
+        path.push_str(&prefix);
+        path.push_str(".slice");
+    }
+    path
+}
+
+/// `mlq-<job>-<attempt>-<token>.scope` anywhere in a cgroup path.
+pub fn attempt_of_cgroup(path: &str) -> Option<AttemptId> {
+    let scope = path
+        .split('/')
+        .find(|part| part.starts_with("mlq-") && part.ends_with(".scope"))?;
+    scope.trim_start_matches("mlq-").split('-').nth(1)?.parse().ok()
+}
+
+pub fn scope_unit(job: JobId, attempt: AttemptId, token: &str) -> String {
+    let short: String = token.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+    format!("mlq-{job}-{attempt}-{short}.scope")
+}
+
+pub fn scope_spec(
+    config: &Config,
+    unit: String,
+    forecast: &Forecast,
+    cap: Option<u64>,
+    cpus: &str,
+) -> ScopeSpec {
+    ScopeSpec {
+        unit,
+        slice: config.isolation.slice.clone(),
+        memory_max: cap,
+        cpu_millis: forecast.cpu_millis,
+        cpus: cgroup::parse_cpu_list(cpus).unwrap_or_default(),
+        oom_score_adj: config.isolation.ramp_oom_score_adj,
+        settled_oom_score_adj: config.isolation.settled_oom_score_adj,
+    }
+}
+
+/// The runner's latest reading of an attempt.
+pub fn usage(paths: &Paths, attempt: AttemptId) -> Option<Usage> {
+    artifacts::read_artifact(&paths.attempt_dir(attempt).join(USAGE_FILE))
+        .ok()
+        .flatten()
+}
+
+/// Build the controller's view of one leased attempt.
+pub fn running(
+    attempt: AttemptId,
+    forecast: Option<Forecast>,
+    started_at: Option<i64>,
+    usage: Option<&Usage>,
+    vram: Option<u64>,
+    ramp_ms: u64,
+    now: i64,
+) -> Running {
+    let forecast = forecast.map(demand).unwrap_or_default();
+    Running {
+        attempt_id: attempt,
+        forecast,
+        resident: usage.map_or(0, |usage| usage.resident),
+        vram,
+        ramping: started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64),
+    }
+}
+
+pub fn demand(forecast: Forecast) -> Demand {
+    Demand {
+        memory: forecast.memory_bytes,
+        vram: forecast.vram_bytes,
+        cpu_millis: forecast.cpu_millis,
+    }
+}
+
+pub fn controlled(config: &Config) -> bool {
+    config.admission.mode == AdmissionMode::Controlled
+}
+
+/// Apply the slice's limits. Only MemoryMax among the memory controls: a
+/// slice-wide MemoryHigh throttles every job at once, which reads as jobs
+/// pressure and shuts admission while doing nothing for the desktop.
+pub fn configure_slice(config: &Config) {
+    let iso = &config.isolation;
+    let mut props = Vec::new();
+    if let Some(weight) = iso.slice_cpu_weight {
+        props.push(format!("CPUWeight={weight}"));
+    }
+    if let Some(weight) = iso.slice_io_weight {
+        props.push(format!("IOWeight={weight}"));
+    }
+    if let Some(max) = iso.slice_memory_max {
+        props.push(format!("MemoryMax={}", max.0));
+        props.push("MemorySwapMax=0".to_string());
+    }
+    if let Err(err) = cgroup::configure_slice(&iso.slice, &props) {
+        tracing::warn!("configuring {}: {err}", iso.slice);
+    }
+}
+
+fn vram_probe_loop(probe: &str, shared: &Mutex<VramReading>) {
+    loop {
+        match probe_once(probe) {
+            Ok(reading) => {
+                if let Ok(mut slot) = shared.lock() {
+                    *slot = reading;
+                }
+            }
+            Err(err) => tracing::debug!("VRAM probe: {err}"),
+        }
+        std::thread::sleep(VRAM_PROBE_EVERY);
+    }
+}
+
+fn run_with_timeout(probe: &str, args: &[&str]) -> std::io::Result<String> {
+    let mut child = Command::new(probe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + VRAM_PROBE_TIMEOUT;
+    loop {
+        if child.try_wait()?.is_some() {
+            let mut out = String::new();
+            use std::io::Read;
+            if let Some(mut stdout) = child.stdout.take() {
+                stdout.read_to_string(&mut out)?;
+            }
+            return Ok(out);
+        }
+        if Instant::now() >= deadline {
+            // A wedged driver makes the reading stale, never the daemon.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("probe timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn probe_once(probe: &str) -> std::io::Result<VramReading> {
+    let gpu = run_with_timeout(
+        probe,
+        &["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+    )?;
+    let apps = run_with_timeout(
+        probe,
+        &["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+    )?;
+    parse_probe(&gpu, &apps)
+        .map(|(free, total, processes)| VramReading {
+            at: Some(Instant::now()),
+            at_ms: now_ms(),
+            free,
+            total,
+            processes,
+        })
+        .ok_or_else(|| std::io::Error::other("unparseable nvidia-smi output"))
+}
+
+/// `free, total` MiB per GPU (summed over GPUs: placement across cards is
+/// not modelled) and `pid, MiB` lines, to bytes.
+pub fn parse_probe(gpu: &str, apps: &str) -> Option<(u64, u64, Vec<(i32, u64)>)> {
+    let mut free = 0u64;
+    let mut total = 0u64;
+    let mut cards = 0;
+    for line in gpu.lines().filter(|line| !line.trim().is_empty()) {
+        let (f, t) = line.split_once(',')?;
+        free += f.trim().parse::<u64>().ok()?;
+        total += t.trim().parse::<u64>().ok()?;
+        cards += 1;
+    }
+    if cards == 0 {
+        return None;
+    }
+    let processes = apps
+        .lines()
+        .filter_map(|line| {
+            let (pid, used) = line.split_once(',')?;
+            Some((pid.trim().parse().ok()?, used.trim().parse::<u64>().ok()? * resources::MIB))
+        })
+        .collect();
+    Some((free * resources::MIB, total * resources::MIB, processes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slices_nest_by_dash() {
+        assert_eq!(slice_path("mlqueue.slice"), "/mlqueue.slice");
+        assert_eq!(slice_path("mlq-jobs.slice"), "/mlq.slice/mlq-jobs.slice");
+    }
+
+    #[test]
+    fn scope_names_round_trip_to_attempts() {
+        let unit = scope_unit(12, 345, "9f1c-77aa-bb");
+        assert_eq!(unit, "mlq-12-345-9f1c77aa.scope");
+        let path = format!("/user.slice/user@1000.service/mlqueue.slice/{unit}");
+        assert_eq!(attempt_of_cgroup(&path), Some(345));
+        assert_eq!(attempt_of_cgroup(&format!("{path}/worker")), Some(345));
+        assert_eq!(attempt_of_cgroup("/user.slice/app.slice/run-1.scope"), None);
+    }
+
+    #[test]
+    fn probe_output_parses_to_bytes() {
+        let (free, total, procs) =
+            parse_probe("28000, 32607\n", "4242, 1500\n77, 300\n").unwrap();
+        assert_eq!(free, 28000 * resources::MIB);
+        assert_eq!(total, 32607 * resources::MIB);
+        assert_eq!(procs, vec![(4242, 1500 * resources::MIB), (77, 300 * resources::MIB)]);
+        assert!(parse_probe("[N/A], [N/A]\n", "").is_none());
+        assert!(parse_probe("", "").is_none());
+        let (_, _, none) = parse_probe("100, 200\n", "").unwrap();
+        assert!(none.is_empty());
+    }
+}

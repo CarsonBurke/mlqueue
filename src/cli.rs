@@ -16,6 +16,7 @@ use crate::domain::{
     AttemptState, DEFAULT_YIELD_EXIT_CODE, DependencyCondition, JobId, YieldPolicy, YieldSignal,
 };
 use crate::paths::Paths;
+use crate::resources::Declared;
 use crate::protocol::{
     DependencySpec, EventView, JobView, LogPathsView, Op, Reply, ResolveAs, StatusView,
     SubmitParams,
@@ -163,10 +164,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change a queued or live job's concurrency declaration.
+    /// Change a queued or live job's concurrency declaration. `auto` hands
+    /// the choice back to the daemon.
     SetMaxParallelRuns {
         job: JobId,
-        max_parallel_runs: u32,
+        #[arg(value_parser = parse_max_parallel)]
+        max_parallel_runs: MaxParallel,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a queued or held job's resource declarations. `none` clears one.
+    SetResources {
+        job: JobId,
+        /// Hard memory cap (e.g. 6G): the attempt's MemoryMax.
+        #[arg(long, value_parser = parse_size_or_none)]
+        memory: Option<u64>,
+        /// Expected VRAM (e.g. 8G): a hint, raised by measurement.
+        #[arg(long, value_parser = parse_size_or_none)]
+        vram: Option<u64>,
+        /// CPUs to grant (e.g. 4 or 0.5), instead of the learned grant.
+        #[arg(long, value_parser = parse_cpus_or_none)]
+        cpus: Option<u32>,
         #[arg(long)]
         json: bool,
     },
@@ -311,9 +329,22 @@ struct SubmitArgs {
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// This job is safe only while the total number of concurrent managed
-    /// jobs, including itself, stays at or below this value.
-    #[arg(long, default_value_t = 1)]
-    max_parallel_runs: u32,
+    /// jobs, including itself, stays at or below this value. Without it the
+    /// daemon decides: one at a time under count admission, as many as the
+    /// measured headroom allows under controlled admission.
+    #[arg(long)]
+    max_parallel_runs: Option<u32>,
+    /// Hard memory cap (e.g. 6G). The attempt is killed above it; it is not
+    /// what admission charges, which is learned from measured peaks.
+    #[arg(long, value_parser = parse_size_arg)]
+    memory: Option<u64>,
+    /// Expected VRAM (e.g. 8G). A hint: measurement can only raise it.
+    #[arg(long, value_parser = parse_size_arg)]
+    vram: Option<u64>,
+    /// CPUs to grant (e.g. 4 or 0.5) instead of the learned grant. The
+    /// command sees only these CPUs, and thread pools are sized to them.
+    #[arg(long, value_parser = parse_cpus_arg)]
+    cpus: Option<u32>,
     /// Scheduling priority. Higher values run before lower values; jobs with
     /// equal priority remain FIFO. Running jobs are never preempted.
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
@@ -457,11 +488,37 @@ pub fn main() -> Result<()> {
             job,
             max_parallel_runs,
             json,
+        } => {
+            let (max_parallel_runs, exclusive) = match max_parallel_runs {
+                MaxParallel::Auto => (1, false),
+                MaxParallel::Limit(limit) => (limit, limit == 1),
+            };
+            mutate_job(
+                &paths,
+                Op::SetMaxParallelRuns {
+                    job,
+                    max_parallel_runs,
+                    exclusive,
+                },
+                key,
+                json,
+            )
+        }
+        Command::SetResources {
+            job,
+            memory,
+            vram,
+            cpus,
+            json,
         } => mutate_job(
             &paths,
-            Op::SetMaxParallelRuns {
+            Op::SetResources {
                 job,
-                max_parallel_runs,
+                resources: Declared {
+                    memory_bytes: memory,
+                    vram_bytes: vram,
+                    cpu_millis: cpus,
+                },
             },
             key,
             json,
@@ -676,9 +733,24 @@ fn format_mutation_message(op: &Op, job: &JobView) -> String {
     }
 
     if matches!(op, Op::SetMaxParallelRuns { .. }) {
+        let auto = job.resources.as_ref().is_some_and(|r| r.max_parallel_auto);
+        return if auto {
+            format!("job {} [{}] maxParallelRuns is now auto", job.id, job.name)
+        } else {
+            format!(
+                "job {} [{}] maxParallelRuns is now {}",
+                job.id, job.name, job.max_parallel_runs
+            )
+        };
+    }
+
+    if matches!(op, Op::SetResources { .. }) {
+        let declared = job.resources.as_ref().map(|r| r.declared).unwrap_or_default();
         return format!(
-            "job {} [{}] maxParallelRuns is now {}",
-            job.id, job.name, job.max_parallel_runs
+            "job {} [{}] resources are now {}",
+            job.id,
+            job.name,
+            describe_declared(&declared)
         );
     }
 
@@ -784,7 +856,13 @@ fn submit(paths: &Paths, args: SubmitArgs, key: String) -> Result<()> {
         cwd: cwd.display().to_string(),
         args: args.command,
         env,
-        max_parallel_runs: args.max_parallel_runs,
+        max_parallel_runs: args.max_parallel_runs.unwrap_or(1),
+        exclusive: args.max_parallel_runs == Some(1),
+        resources: Declared {
+            memory_bytes: args.memory,
+            vram_bytes: args.vram,
+            cpu_millis: args.cpus,
+        },
         priority: args.priority,
         max_attempts: args.max_attempts,
         retry_delay_ms,
@@ -1413,7 +1491,23 @@ fn print_job_detail(job: &JobView) {
         println!("  yield requested:  {delivered}{hold}");
     }
     println!("  priority:         {}", job.priority);
-    println!("  maxParallelRuns:  {}", job.max_parallel_runs);
+    match &job.resources {
+        Some(resources) if resources.max_parallel_auto => {
+            println!("  maxParallelRuns:  auto");
+        }
+        _ => println!("  maxParallelRuns:  {}", job.max_parallel_runs),
+    }
+    if let Some(resources) = &job.resources {
+        if !resources.declared.is_empty() {
+            println!("  declared:         {}", describe_declared(&resources.declared));
+        }
+        if let Some(forecast) = &resources.forecast {
+            println!("  forecast:         {}", describe_forecast(forecast));
+        }
+        if resources.oom_requeues > 0 {
+            println!("  oom requeues:     {}", resources.oom_requeues);
+        }
+    }
     if let Some(context) = &job.context {
         println!("  repository:       {}", context.repository);
         println!("  worktree:         {}", context.worktree);
@@ -1478,6 +1572,11 @@ fn print_job_detail(job: &JobView) {
         );
         if let Some(reason) = &attempt.yield_reason {
             println!("    yield requested: {reason}");
+        }
+        if let Some(resources) = &attempt.resources {
+            for line in describe_usage(resources) {
+                println!("    {line}");
+            }
         }
         println!("    logs: {}", attempt.log_dir);
     }
@@ -1862,6 +1961,106 @@ fn shell_join(args: &[String]) -> String {
         .join(" ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaxParallel {
+    Auto,
+    Limit(u32),
+}
+
+fn parse_max_parallel(text: &str) -> Result<MaxParallel, String> {
+    if text == "auto" {
+        return Ok(MaxParallel::Auto);
+    }
+    match text.parse::<u32>() {
+        Ok(0) | Err(_) => Err(format!("expected a positive integer or auto, got {text:?}")),
+        Ok(limit) => Ok(MaxParallel::Limit(limit)),
+    }
+}
+
+fn parse_size_arg(text: &str) -> Result<u64, String> {
+    crate::resources::parse_size(text)
+}
+
+fn parse_cpus_arg(text: &str) -> Result<u32, String> {
+    crate::resources::parse_cpus(text)
+}
+
+/// `none` clears a declaration; the wire encodes that as 0.
+fn parse_size_or_none(text: &str) -> Result<u64, String> {
+    if text == "none" { Ok(0) } else { parse_size_arg(text) }
+}
+
+fn parse_cpus_or_none(text: &str) -> Result<u32, String> {
+    if text == "none" { Ok(0) } else { parse_cpus_arg(text) }
+}
+
+fn describe_declared(declared: &Declared) -> String {
+    let mut parts = Vec::new();
+    if let Some(memory) = declared.memory_bytes {
+        parts.push(format!("--memory {}", crate::resources::format_bytes(memory)));
+    }
+    if let Some(vram) = declared.vram_bytes {
+        parts.push(format!("--vram {}", crate::resources::format_bytes(vram)));
+    }
+    if let Some(cpus) = declared.cpu_millis {
+        parts.push(format!("--cpus {}", crate::resources::format_cpus(cpus)));
+    }
+    if parts.is_empty() {
+        "undeclared".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn describe_forecast(forecast: &crate::resources::Forecast) -> String {
+    let basis = |basis: crate::resources::Basis| match basis {
+        crate::resources::Basis::Declared => "declared",
+        crate::resources::Basis::Learned => "learned",
+        crate::resources::Basis::LearnedFromSimilar => "similar commands",
+        crate::resources::Basis::Default => "default",
+    };
+    let mut text = format!(
+        "memory {} ({}), {} CPUs ({})",
+        crate::resources::format_bytes(forecast.memory_bytes),
+        basis(forecast.memory_basis),
+        crate::resources::format_cpus(forecast.cpu_millis),
+        basis(forecast.cpu_basis)
+    );
+    if forecast.vram_bytes > 0 {
+        text.push_str(&format!(", VRAM {}", crate::resources::format_bytes(forecast.vram_bytes)));
+    }
+    text
+}
+
+fn describe_usage(resources: &crate::protocol::AttemptResourcesView) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut grant = Vec::new();
+    if let Some(cpus) = &resources.cpus {
+        grant.push(format!("cpus {cpus}"));
+    }
+    if let Some(scope) = &resources.scope {
+        grant.push(scope.clone());
+    }
+    if !grant.is_empty() {
+        lines.push(format!("granted {}", grant.join(", ")));
+    }
+    if let Some(usage) = &resources.usage {
+        lines.push(format!(
+            "peak resident {}, anon {}, cpu peak {}{}",
+            crate::resources::format_bytes(usage.resident_peak),
+            crate::resources::format_bytes(usage.anon_peak),
+            crate::resources::format_cpus(usage.cpu_peak_millis),
+            if usage.oom_kills > 0 {
+                format!(", {} OOM kills", usage.oom_kills)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    lines.extend(resources.warnings.iter().map(|w| format!("warning: {w}")));
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1964,6 +2163,7 @@ mod tests {
 
     fn status_job(id: JobId, state: &str, finished_at: Option<i64>) -> JobView {
         JobView {
+            resources: None,
             id,
             name: format!("{state}-{id}"),
             state: state.into(),
@@ -2272,6 +2472,7 @@ mod tests {
     #[test]
     fn status_announces_operator_pause() {
         let view = StatusView {
+            controller: None,
             jobs: vec![],
             active_leases: 0,
             effective_limit: None,
@@ -2291,6 +2492,7 @@ mod tests {
         let mut high_second = status_job(3, "queued", None);
         high_second.priority = 1;
         let view = StatusView {
+            controller: None,
             jobs: vec![low, high_second, high_first],
             active_leases: 0,
             effective_limit: None,
@@ -2350,6 +2552,7 @@ mod tests {
             status_job(200 + index, "succeeded", Some(finished_at))
         }));
         let view = StatusView {
+            controller: None,
             jobs,
             active_leases: 1,
             effective_limit: Some(1),
@@ -2415,6 +2618,7 @@ mod tests {
     #[test]
     fn status_finished_only_empty_when_no_history() {
         let empty = StatusView {
+            controller: None,
             jobs: vec![],
             active_leases: 0,
             effective_limit: None,
@@ -2425,6 +2629,7 @@ mod tests {
         assert_eq!(render_status(&empty, true).trim(), "no finished runs");
 
         let live_only = StatusView {
+            controller: None,
             jobs: vec![status_job(1, "running", None)],
             active_leases: 1,
             effective_limit: Some(1),
@@ -2435,6 +2640,7 @@ mod tests {
         assert_eq!(render_status(&live_only, true).trim(), "no finished runs");
 
         let history = StatusView {
+            controller: None,
             jobs: vec![status_job(9, "succeeded", Some(100))],
             active_leases: 0,
             effective_limit: None,

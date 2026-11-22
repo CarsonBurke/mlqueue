@@ -24,8 +24,8 @@ use crate::paths::Paths;
 use crate::process::artifacts::{
     self, CANCEL_FILE, COMMAND_FILE, CancelFile, CommandFile, EXEC_FILE, ExecFile, IDENTITY_FILE,
     IdentityFile, LIMIT_FILE, LimitFile, RESULT_FILE, RUNNER_LOG_FILE, ResultFile, ResultOutcome,
-    START_FILE, StartFile, TIMEOUT_FILE, TimeoutFile, YIELD_FILE, YIELD_SENT_FILE, YieldFile,
-    YieldSentFile,
+    OomKind, START_FILE, StartFile, TIMEOUT_FILE, TimeoutFile, YIELD_FILE, YIELD_SENT_FILE,
+    YieldFile, YieldSentFile,
 };
 use crate::process::identity;
 use crate::protocol::{
@@ -34,7 +34,10 @@ use crate::protocol::{
 };
 use crate::scheduler::{self, ReservationSnapshot};
 
+use super::admission::{self, Admission};
 use super::views;
+use crate::controller::{self, Blocker, ResourceFit};
+use crate::process::cgroup;
 
 pub enum Msg {
     Request {
@@ -49,6 +52,10 @@ pub enum Msg {
 /// that a monotonic sleep can overshoot across suspend or clock steps; this
 /// bounds that error.
 const IDLE_TICK_BACKSTOP: Duration = Duration::from_secs(5);
+
+/// How often a pass re-reads the host while measured state holds work back.
+/// PSI avg10 and MemAvailable move on this scale.
+const CONTROLLER_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -78,6 +85,12 @@ impl From<rusqlite::Error> for ApiError {
 }
 
 type ApiResult<T> = Result<T, ApiError>;
+
+/// What the runner measured of a finished attempt.
+struct Measured {
+    usage: Option<artifacts::Usage>,
+    oom: Option<OomKind>,
+}
 
 /// Side effects that must happen after (never inside) the mutation
 /// transaction. They are idempotently re-derived from committed state by
@@ -115,6 +128,9 @@ pub struct Coordinator {
     spawned: HashMap<AttemptId, Instant>,
     /// Orphaned attempts that already received a daemon-delivered SIGTERM.
     orphan_term_sent: HashSet<AttemptId>,
+    /// Orphaned attempts whose group drained with members left in the scope,
+    /// and when that was first seen.
+    orphan_leftovers: HashMap<AttemptId, i64>,
     /// Per attempt, the (limit, installed-at) pair last verified as published.
     /// Only this process writes `limit.json`, so a pair that matches the job's
     /// committed limit needs no artifact reads on later passes.
@@ -129,6 +145,11 @@ pub struct Coordinator {
     /// derived in memory, so it is the one snapshot field the event log does
     /// not already cover.
     published_admission_blocked: bool,
+    /// Resource admission state, present when attempts run in scopes.
+    admission: Option<Admission>,
+    /// The controller's gate and per-job waits at the last publication,
+    /// also derived in memory.
+    published_waits: Option<(Option<Blocker>, BTreeMap<JobId, Blocker>)>,
 }
 
 impl Coordinator {
@@ -141,6 +162,10 @@ impl Coordinator {
         // Receivers are handed out by `revisions()`; the initial one is
         // dropped because a daemon with no subscribers is the normal case.
         let (revisions, _) = watch::channel(published_revision);
+        let admission = config.isolation.scopes.then(|| {
+            admission::configure_slice(&config);
+            Admission::new(&config)
+        });
         Ok(Self {
             conn,
             config,
@@ -149,11 +174,14 @@ impl Coordinator {
             admission_blocked: None,
             spawned: HashMap::new(),
             orphan_term_sent: HashSet::new(),
+            orphan_leftovers: HashMap::new(),
             time_limits_published: HashMap::new(),
             next_tick: Instant::now(),
             revisions,
             published_revision,
             published_admission_blocked: false,
+            admission,
+            published_waits: None,
         })
     }
 
@@ -219,13 +247,19 @@ impl Coordinator {
         // is compared as well as the cursor; every other snapshot field moves
         // only through a committed event.
         let blocked = self.admission_blocked.is_some();
+        let waits = self
+            .admission
+            .as_ref()
+            .map(|a| (a.gate.as_ref().map(|(gate, _)| *gate), a.waits.clone()));
         match db::latest_event_id(&self.conn) {
             Ok(revision) => {
                 if revision != self.published_revision
                     || blocked != self.published_admission_blocked
+                    || waits != self.published_waits
                 {
                     self.published_revision = revision;
                     self.published_admission_blocked = blocked;
+                    self.published_waits = waits;
                     let _ = self.revisions.send(revision);
                 }
             }
@@ -268,6 +302,15 @@ impl Coordinator {
         let poll = now + Duration::from_millis(self.config.tick_interval_ms.max(20));
         if poll_again {
             return poll;
+        }
+        // Measured state changes without a request: a gate that held work
+        // back must be re-read.
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.gate.is_some() || !a.waits.is_empty())
+        {
+            return (now + CONTROLLER_POLL).max(poll);
         }
         let idle_wait = db::has_non_terminal_attempts(&self.conn).and_then(|supervising| {
             if supervising {
@@ -352,6 +395,7 @@ impl Coordinator {
                 &self.conn,
                 &self.paths,
                 self.admission_blocked.is_some(),
+                self.admission.as_ref(),
             )?)),
             Op::SubscribeJob { job, after } => {
                 if after.is_some_and(|cursor| cursor < 0) {
@@ -364,7 +408,7 @@ impl Coordinator {
                 // No connection can insert a lifecycle event between them.
                 let tx = self.conn.transaction()?;
                 let row = db::job_row(&tx, *job)?.ok_or_else(|| api_not_found(*job))?;
-                let mut snapshot = views::job_view(&tx, &self.paths, &row, false)?;
+                let mut snapshot = views::job_view(&tx, &self.paths, &row, false, self.admission.as_ref())?;
                 if let Some(attempt) = db::attempt_by_number(&tx, *job, row.attempt_count)? {
                     snapshot
                         .attempts
@@ -413,7 +457,7 @@ impl Coordinator {
                     ApiError::new(error_codes::NOT_FOUND, format!("job {job} not found"))
                 })?;
                 Ok(Reply::Job {
-                    job: views::job_view(&self.conn, &self.paths, &row, true)?,
+                    job: views::job_view(&self.conn, &self.paths, &row, true, self.admission.as_ref())?,
                 })
             }
             Op::See { job } => {
@@ -424,7 +468,7 @@ impl Coordinator {
                 };
                 let row = db::job_row(&self.conn, job)?.ok_or_else(|| api_not_found(job))?;
                 Ok(Reply::Job {
-                    job: views::job_view(&self.conn, &self.paths, &row, true)?,
+                    job: views::job_view(&self.conn, &self.paths, &row, true, self.admission.as_ref())?,
                 })
             }
             Op::Logs { job, attempt } => {
@@ -608,6 +652,7 @@ impl Coordinator {
             attempts.iter().map(|attempt| attempt.id).collect();
         self.spawned.retain(|id, _| live.contains(id));
         self.orphan_term_sent.retain(|id| live.contains(id));
+        self.orphan_leftovers.retain(|id, _| live.contains(id));
         self.time_limits_published.retain(|id, _| live.contains(id));
         for mut attempt in attempts {
             if let Err(err) = self.observe_yield_delivery(&mut attempt) {
@@ -986,6 +1031,7 @@ impl Coordinator {
     }
 
     fn reconcile_orphaned(&mut self, attempt: &AttemptRow, dir: &std::path::Path) -> Result<()> {
+        let scope = attempt_scope(dir, &attempt.launch_token);
         let (Some(pgid), Some(boot)) = (attempt.cmd_pgid, attempt.runner_boot_id.as_deref()) else {
             // Orphaned is only entered from running, which has exec identity.
             return self.quarantine(attempt, "orphaned attempt lacks command identity");
@@ -1032,7 +1078,30 @@ impl Coordinator {
         // timeout: nobody committed to termination while the command was alive.
         // `timeout.json` and `timed_out_at` are that commitment.
         let timed_out = committed.is_some() || attempt.timed_out_at.is_some();
-        if !identity::group_possibly_alive(pgid, boot, attempt.cmd_start_time) {
+        let group_alive = identity::group_possibly_alive(pgid, boot, attempt.cmd_start_time);
+        if !group_alive && scope.as_deref().is_some_and(cgroup::populated) {
+            // The group drained but members that left it remain in the
+            // attempt's scope. With no runner to clean up, the daemon does:
+            // SIGTERM now, `cgroup.kill` one grace period later. The lease
+            // is held until the scope is empty.
+            let scope = scope.as_deref().expect("checked above");
+            let now = now_ms();
+            if let Some(&first) = self.orphan_leftovers.get(&attempt.id) {
+                if now - first >= self.config.cancel_grace_ms as i64 {
+                    cgroup::kill(scope);
+                }
+            } else {
+                self.orphan_leftovers.insert(attempt.id, now);
+                tracing::warn!(
+                    "attempt {}: process group drained, scope {scope} still has {:?}",
+                    attempt.id,
+                    cgroup::procs(scope)
+                );
+                signal_scope(scope, libc::SIGTERM);
+            }
+            return Ok(());
+        }
+        if !group_alive {
             let (state, message) = if timed_out {
                 (
                     AttemptState::Failed,
@@ -1084,14 +1153,10 @@ impl Coordinator {
                 anchor
             };
             if self.orphan_term_sent.insert(attempt.id) {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGTERM);
-                }
+                signal_orphan(pgid, scope.as_deref(), libc::SIGTERM);
             }
             if now.saturating_sub(anchor) >= self.config.cancel_grace_ms as i64 {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
-                }
+                signal_orphan(pgid, scope.as_deref(), libc::SIGKILL);
             }
         } else if deadline_expired {
             // The deadline fired, but an earlier cancel keeps the classification.
@@ -1100,28 +1165,20 @@ impl Coordinator {
             let deadline = deadline.expect("expired deadline");
             let anchor = domain::timeout_kill_anchor(deadline, job.time_limit_set_at, None);
             if self.orphan_term_sent.insert(attempt.id) {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGTERM);
-                }
+                signal_orphan(pgid, scope.as_deref(), libc::SIGTERM);
             }
             if now.saturating_sub(anchor) >= self.config.cancel_grace_ms as i64 {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
-                }
+                signal_orphan(pgid, scope.as_deref(), libc::SIGKILL);
             }
         } else if attempt.cancel_requested {
             if self.orphan_term_sent.insert(attempt.id) {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGTERM);
-                }
+                signal_orphan(pgid, scope.as_deref(), libc::SIGTERM);
             }
             let grace_elapsed = attempt
                 .cancel_requested_at
                 .is_some_and(|at| now_ms() - at >= self.config.cancel_grace_ms as i64);
             if attempt.cancel_force && grace_elapsed {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
-                }
+                signal_orphan(pgid, scope.as_deref(), libc::SIGKILL);
             }
         }
         Ok(())
@@ -1181,13 +1238,17 @@ impl Coordinator {
             ResultOutcome::Cancelled => (AttemptState::Cancelled, result.message.clone()),
             ResultOutcome::Yielded => (AttemptState::Yielded, result.message.clone()),
         };
-        self.finalize_attempt_and_job(
+        self.finalize_with(
             attempt,
             state,
             result.exit_code,
             result.term_signal,
             message.as_deref(),
             "runner",
+            Measured {
+                usage: result.usage.clone(),
+                oom: result.oom,
+            },
         )
     }
 
@@ -1202,10 +1263,76 @@ impl Coordinator {
         message: Option<&str>,
         actor: &str,
     ) -> Result<()> {
+        // Without a result, the runner's last telemetry is the best record.
+        let usage = self
+            .admission
+            .as_ref()
+            .and_then(|_| admission::usage(&self.paths, attempt.id));
+        self.finalize_with(
+            attempt,
+            state,
+            exit_code,
+            term_signal,
+            message,
+            actor,
+            Measured { usage, oom: None },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_with(
+        &mut self,
+        attempt: &AttemptRow,
+        state: AttemptState,
+        exit_code: Option<i32>,
+        term_signal: Option<i32>,
+        message: Option<&str>,
+        actor: &str,
+        measured: Measured,
+    ) -> Result<()> {
         let now = now_ms();
+        let ramp_ms = self.config.admission.ramp_ms;
+        let oom_requeue_limit = i64::from(self.config.admission.oom_requeues);
+        let oom_requeue_delay = self.config.admission.oom_requeue_delay_ms;
+        let probed = self.config.admission.vram_probe.is_some();
+        let vram_peak = self
+            .admission
+            .as_mut()
+            .and_then(|adm| adm.vram_peaks.remove(&attempt.id))
+            // Probed and never seen on the card: measured zero.
+            .or(probed.then_some(0));
+        let co_runners = db::active_leases(&self.conn)?
+            .iter()
+            .any(|(id, _)| *id != attempt.id);
+        // Requeue on an OOM the job did not cause, without spending one of
+        // its attempts: another job's growth killed it.
+        // Only with other jobs running: alone, the same allocation would
+        // fail the same way, and a requeue replays side effects for nothing.
+        let contention_oom = state == AttemptState::Failed
+            && co_runners
+            && matches!(measured.oom, Some(OomKind::External | OomKind::Cuda));
         {
             let tx = self.conn.transaction()?;
             db::finalize_attempt(&tx, attempt.id, state, exit_code, term_signal, message, now)?;
+            if let Some(usage) = &measured.usage {
+                // A peak teaches the next forecast only when it means
+                // something: the run finished, ran out of memory, or got
+                // past the ramp where most jobs reach their peak.
+                let learnable = usage.resident_peak > 0
+                    && (state == AttemptState::Succeeded
+                        || measured.oom.is_some()
+                        || usage.wall_ms >= ramp_ms);
+                db::set_attempt_usage(
+                    &tx,
+                    attempt.id,
+                    attempt.job_id,
+                    usage,
+                    vram_peak,
+                    measured.oom,
+                    learnable,
+                    now,
+                )?;
+            }
             db::release_lease(&tx, attempt.id, now)?;
             db::append_event(
                 &tx,
@@ -1300,9 +1427,38 @@ impl Coordinator {
                             ),
                         )?;
                     }
+                    AttemptState::Failed
+                        if contention_oom
+                            && !attempt.cancel_requested
+                            && job.oom_requeues < oom_requeue_limit =>
+                    {
+                        let requeues = db::increment_oom_requeues(&tx, job.id, now)?;
+                        let shift = u32::try_from(requeues - 1).unwrap_or(0).min(16);
+                        let delay = oom_requeue_delay.saturating_mul(1 << shift);
+                        let not_before = now.saturating_add(i64::try_from(delay).unwrap_or(i64::MAX));
+                        db::update_job_state(&tx, job.id, JobState::Queued, message, now)?;
+                        db::set_job_retry_not_before(&tx, job.id, Some(not_before), now)?;
+                        db::clear_job_readiness(&tx, job.id, now)?;
+                        db::append_event(
+                            &tx,
+                            Some(job.id),
+                            Some(attempt.id),
+                            "oom_requeued",
+                            "daemon",
+                            Some(
+                                &json!({
+                                    "kind": measured.oom,
+                                    "requeues": requeues,
+                                    "notBefore": not_before,
+                                })
+                                .to_string(),
+                            ),
+                        )?;
+                    }
                     AttemptState::Failed => {
-                        // Yielded attempts do not consume the retry budget.
-                        let attempts_used = job.attempt_count - job.yield_count;
+                        // Yielded attempts and OOM requeues do not consume
+                        // the retry budget.
+                        let attempts_used = job.attempt_count - job.yield_count - job.oom_requeues;
                         if attempts_used < job.max_attempts && !attempt.cancel_requested {
                             let not_before = (job.retry_delay_ms > 0)
                                 .then(|| now.saturating_add(job.retry_delay_ms));
@@ -1337,7 +1493,20 @@ impl Coordinator {
         }
         self.spawned.remove(&attempt.id);
         self.orphan_term_sent.remove(&attempt.id);
+        self.orphan_leftovers.remove(&attempt.id);
         self.time_limits_published.remove(&attempt.id);
+        if let Some(adm) = &mut self.admission {
+            adm.history_changed();
+            // Failed inside its ramp: proves nothing about safe concurrency.
+            // A clean finish is evidence like a clean ramp, so short jobs
+            // still grow the window.
+            if state != AttemptState::Succeeded {
+                adm.window.forget(attempt.id);
+            }
+            if contention_oom {
+                adm.oom_backoff = true;
+            }
+        }
         Ok(())
     }
 
@@ -1368,7 +1537,8 @@ impl Coordinator {
             return Ok(());
         }
         let now = now_ms();
-        let leases = db::active_leases(&self.conn)?;
+        let controlled = admission::controlled(&self.config);
+        let leases = db::active_leases_with(&self.conn, controlled)?;
         let reservation = db::active_reservation(&self.conn)?;
 
         // Interpret the persisted reservation under its recorded semantics
@@ -1407,9 +1577,17 @@ impl Coordinator {
             }
         };
 
-        let eligible = db::eligible_candidates(&self.conn, now)?;
+        let eligible = db::eligible_candidates_with(&self.conn, now, controlled)?;
         let active: Vec<_> = leases.iter().map(|(_, lease)| lease.clone()).collect();
-        let outcome = scheduler::plan_pass(&active, &eligible, snapshot.as_ref());
+        let outcome = if controlled {
+            match self.controlled_pass(&leases, &active, &eligible, snapshot.as_ref(), now)? {
+                Some(outcome) => outcome,
+                // A closed gate starts nothing and changes no reservation.
+                None => return Ok(()),
+            }
+        } else {
+            scheduler::plan_pass(&active, &eligible, snapshot.as_ref())
+        };
         // A freeze is only persisted when the reservation outlives the pass;
         // a satisfied or invalidated reservation is resolved instead.
         let commit_freeze = pending_freeze.is_some()
@@ -1444,6 +1622,23 @@ impl Coordinator {
                 );
                 let token = uuid::Uuid::new_v4().to_string();
                 let attempt = db::create_attempt_with_lease(&tx, &job, &token, now)?;
+                if let Some(adm) = &mut self.admission {
+                    let forecast = adm.forecast(&tx, &self.config, &job)?;
+                    let mut pinned = db::active_cpusets(&tx)?;
+                    let cpus = adm.allocate(&pinned, forecast.cpu_count());
+                    let list = cgroup::format_cpu_list(&cpus);
+                    pinned.push(list.clone());
+                    let unit = admission::scope_unit(job.id, attempt.id, &token);
+                    db::insert_attempt_resources(
+                        &tx,
+                        attempt.id,
+                        job.id,
+                        &forecast,
+                        (!list.is_empty()).then_some(list.as_str()),
+                        Some(&unit),
+                    )?;
+                    adm.forget(job.id);
+                }
                 db::append_event(
                     &tx,
                     Some(job.id),
@@ -1592,6 +1787,146 @@ impl Coordinator {
         Ok(())
     }
 
+    /// One controlled pass: read the host, fold the reading into the
+    /// window, and either close a gate (`None`: start nothing, protect no
+    /// one) or plan under the resource fit.
+    fn controlled_pass(
+        &mut self,
+        leases: &[(AttemptId, scheduler::ActiveLease)],
+        active: &[scheduler::ActiveLease],
+        eligible: &[scheduler::Candidate],
+        snapshot: Option<&ReservationSnapshot>,
+        now: i64,
+    ) -> Result<Option<scheduler::PassOutcome>> {
+        let Self {
+            admission,
+            conn,
+            config,
+            paths,
+            ..
+        } = self;
+        let adm = admission
+            .as_mut()
+            .context("controlled admission requires scopes")?;
+        let limits = config.admission.limits();
+        let host = adm.host();
+        let (probe_at, vram_used) = adm.vram_by_attempt();
+        let mut running = Vec::with_capacity(leases.len());
+        let mut legacy = Vec::new();
+        for (attempt_id, _) in leases {
+            let row = db::attempt_row(conn, *attempt_id)?.context("leased attempt exists")?;
+            let Some(resources) = db::attempt_resources(conn, *attempt_id)? else {
+                // Started before scopes: unmeasured, and possibly a wrapper
+                // that allocates later against its own ledger. Its current
+                // use is no stand-in for what it may claim.
+                legacy.push(*attempt_id);
+                continue;
+            };
+            let usage = admission::usage(paths, *attempt_id);
+            // An attempt the probe could not have seen yet holds its whole
+            // VRAM forecast.
+            let vram = row
+                .command_started_at
+                .filter(|started| *started < probe_at)
+                .map(|_| vram_used.get(attempt_id).copied().unwrap_or(0));
+            running.push(admission::running(
+                *attempt_id,
+                resources.forecast,
+                row.command_started_at,
+                usage.as_ref(),
+                vram,
+                config.admission.ramp_ms,
+                now,
+            ));
+        }
+        let ramping: Vec<AttemptId> = running
+            .iter()
+            .filter(|attempt| attempt.ramping)
+            .map(|attempt| attempt.attempt_id)
+            .collect();
+        if !legacy.is_empty() {
+            let reason = format!(
+                "attempts {legacy:?} started before controlled admission; new starts wait \
+                 for them to finish"
+            );
+            adm.waits.clear();
+            adm.gate = Some((Blocker::LegacyDrain, reason));
+            return Ok(None);
+        }
+        let trip = controller::pressure_trip(&host, &limits);
+        let backoff = trip.is_some() || std::mem::take(&mut adm.oom_backoff);
+        adm.window.observe(&ramping, !running.is_empty(), backoff);
+
+        let growth: i128 = running
+            .iter()
+            .map(|a| i128::from(a.forecast.memory.saturating_sub(a.resident)))
+            .sum();
+        adm.view = Some(protocol::ControllerView {
+            mem_available: host.mem_available,
+            memory_reserve: limits.memory_reserve,
+            memory_headroom: (i128::from(host.mem_available)
+                - i128::from(limits.memory_reserve)
+                - growth)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            cpu_budget_millis: limits.cpu_budget_millis,
+            cpu_granted_millis: running.iter().map(|a| a.forecast.cpu_millis).sum(),
+            vram_free: host.vram_free,
+            window: adm.window.size,
+            ramping: ramping.len() as u32,
+            gate: None,
+        });
+        if let Some(reason) = trip {
+            if adm.gate.as_ref().is_none_or(|(gate, _)| *gate != Blocker::PressureBackoff) {
+                tracing::info!("admission paused: {reason}");
+            }
+            adm.waits.clear();
+            if let Some(view) = &mut adm.view {
+                view.gate = Some(reason.clone());
+            }
+            adm.gate = Some((Blocker::PressureBackoff, reason));
+            return Ok(None);
+        }
+        let budget = adm.window.budget(ramping.len());
+        if budget == 0 {
+            let reason = format!(
+                "{} attempts ramping; window is {}",
+                ramping.len(),
+                adm.window.size
+            );
+            adm.waits.clear();
+            if !eligible.is_empty() {
+                if let Some(view) = &mut adm.view {
+                    view.gate = Some(reason.clone());
+                }
+                adm.gate = Some((Blocker::RampLimit, reason));
+            } else {
+                adm.gate = None;
+            }
+            return Ok(None);
+        }
+        adm.gate = None;
+        let mut demands = BTreeMap::new();
+        for candidate in eligible {
+            let forecast = match adm.cached(candidate.job_id) {
+                Some(forecast) => forecast,
+                None => {
+                    let job = db::job_row(conn, candidate.job_id)?.context("eligible job exists")?;
+                    adm.forecast(conn, config, &job)?
+                }
+            };
+            demands.insert(candidate.job_id, admission::demand(forecast));
+        }
+        let mut fit = ResourceFit::new(&host, &limits, &running, &demands, budget);
+        let outcome = scheduler::plan_pass_with(active, eligible, snapshot, &mut fit);
+        let started: HashSet<JobId> = outcome.starts.iter().map(|s| s.job_id).collect();
+        adm.waits = fit
+            .waits
+            .into_iter()
+            .filter(|(job, _)| !started.contains(job))
+            .collect();
+        Ok(Some(outcome))
+    }
+
     // -----------------------------------------------------------------------
     // Runner launch
     // -----------------------------------------------------------------------
@@ -1639,6 +1974,32 @@ impl Coordinator {
             env.insert("MLQ_YIELD_SIGNAL".into(), policy.signal.to_string());
             env.insert("MLQ_YIELD_EXIT_CODE".into(), policy.exit_code.to_string());
         }
+        // In a scope, the grant is the cpuset; size every thread pool to it,
+        // since many pools read the machine's CPU count, not the affinity.
+        let scope = match (&self.admission, db::attempt_resources(&self.conn, attempt.id)?) {
+            (Some(_), Some(resources)) => resources.forecast.map(|forecast| {
+                let spec = admission::scope_spec(
+                    &self.config,
+                    resources
+                        .scope_unit
+                        .clone()
+                        .unwrap_or_else(|| admission::scope_unit(job.id, attempt.id, &attempt.launch_token)),
+                    &forecast,
+                    job.declared
+                        .memory_bytes
+                        .or(self.config.isolation.default_memory_max.map(|size| size.0)),
+                    resources.cpus.as_deref().unwrap_or(""),
+                );
+                let threads = if spec.cpus.is_empty() {
+                    forecast.cpu_count()
+                } else {
+                    forecast.cpu_count().min(spec.cpus.len() as u32)
+                };
+                crate::resources::apply_thread_env(&mut env, threads);
+                spec
+            }),
+            _ => None,
+        };
         match artifacts::read_artifact::<CommandFile>(&dir.join(COMMAND_FILE)) {
             // Crash-recovery respawn of the same attempt: reuse the identical
             // command record.
@@ -1669,6 +2030,8 @@ impl Coordinator {
                         poll_ms: self.config.runner_poll_ms,
                         time_limit_ms: job.time_limit_ms.map(|value| value as u64),
                         yield_policy: job.yield_policy,
+                        scope,
+                        ramp_ms: self.config.admission.ramp_ms,
                     },
                     true,
                 )?;
@@ -1817,7 +2180,7 @@ fn invalidate_reservation_if_protected(
 fn job_reply(tx: &Transaction<'_>, paths: &Paths, job: JobId) -> ApiResult<Reply> {
     let row = db::job_row(tx, job)?.ok_or_else(|| api_not_found(job))?;
     Ok(Reply::Job {
-        job: views::job_view(tx, paths, &row, true)?,
+        job: views::job_view(tx, paths, &row, true, None)?,
     })
 }
 
@@ -1829,7 +2192,44 @@ fn apply_mutation(
     context: Option<&crate::job_context::JobContext>,
 ) -> ApiResult<(Reply, Vec<Publish>)> {
     match op {
+        Op::SetResources { job, resources } => {
+            let row = db::job_row(tx, *job)?.ok_or_else(|| api_not_found(*job))?;
+            if !matches!(row.state, JobState::Queued | JobState::Held) {
+                return Err(ApiError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "resources can only change while a job waits; job {} is {} \
+                         (a running attempt keeps the grant it started with)",
+                        row.id, row.state
+                    ),
+                ));
+            }
+            if resources.is_empty() {
+                return Err(ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "set-resources needs --memory, --vram or --cpus",
+                ));
+            }
+            validate_resources(resources, true)?;
+            invalidate_reservation_if_protected(
+                tx,
+                row.id,
+                "protected job resources were changed",
+                now,
+            )?;
+            db::set_job_resources(tx, row.id, resources, now)?;
+            db::append_event(
+                tx,
+                Some(row.id),
+                None,
+                "resources_changed",
+                "client",
+                Some(&serde_json::to_string(resources).map_err(anyhow::Error::from)?),
+            )?;
+            Ok((job_reply(tx, paths, *job)?, Vec::new()))
+        }
         Op::Submit(params) => {
+            validate_resources(&params.resources, false)?;
             validate_submission_parents(tx, params)?;
             let job = db::insert_job(tx, params, now)?;
             db::set_job_context(tx, job, context)?;
@@ -1853,7 +2253,7 @@ fn apply_mutation(
             let row = db::job_row(tx, job)?.ok_or_else(|| api_not_found(job))?;
             Ok((
                 Reply::Submitted {
-                    job: views::job_view(tx, paths, &row, true)?,
+                    job: views::job_view(tx, paths, &row, true, None)?,
                 },
                 Vec::new(),
             ))
@@ -1923,7 +2323,9 @@ fn apply_mutation(
         Op::SetMaxParallelRuns {
             job,
             max_parallel_runs,
+            exclusive,
         } => {
+            let auto = *max_parallel_runs == 1 && !exclusive;
             if *max_parallel_runs == 0 {
                 return Err(ApiError::new(
                     error_codes::INVALID_ARGUMENT,
@@ -1949,7 +2351,7 @@ fn apply_mutation(
             }
             // In particular, do not invalidate and recreate a protected
             // job's reservation for an exact-value no-op.
-            if row.max_parallel_runs == *max_parallel_runs {
+            if row.max_parallel_runs == *max_parallel_runs && row.max_parallel_auto == auto {
                 return Ok((job_reply(tx, paths, *job)?, Vec::new()));
             }
             let active_attempt = match row.state {
@@ -1987,6 +2389,7 @@ fn apply_mutation(
                 _ => unreachable!("state eligibility checked above"),
             };
             db::set_job_max_parallel_runs(tx, row.id, *max_parallel_runs, now)?;
+            db::set_job_max_parallel_auto(tx, row.id, auto, now)?;
             db::append_event(
                 tx,
                 Some(row.id),
@@ -2144,6 +2547,18 @@ fn apply_mutation(
                         "command process group {pgid} still has live members {:?}; \
                          resolve after they exit or are killed",
                         identity::group_members(pgid)
+                    ),
+                ));
+            }
+            if let Some(scope) = attempt_scope(&paths.attempt_dir(attempt_row.id), &attempt_row.launch_token)
+                && cgroup::populated(&scope)
+            {
+                return Err(ApiError::new(
+                    error_codes::UNSAFE_RESOLUTION,
+                    format!(
+                        "scope {scope} still has live members {:?}; \
+                         resolve after they exit or are killed",
+                        cgroup::procs(&scope)
                     ),
                 ));
             }
@@ -2414,6 +2829,28 @@ fn yield_job(
     })
 }
 
+/// Declarations must be positive; `allow_clear` admits the 0 that
+/// `set-resources` uses to clear one.
+fn validate_resources(resources: &crate::resources::Declared, allow_clear: bool) -> ApiResult<()> {
+    let bad = |value: Option<u64>| value.is_some_and(|v| v == 0 && !allow_clear || v > i64::MAX as u64);
+    if bad(resources.memory_bytes)
+        || bad(resources.vram_bytes)
+        || bad(resources.cpu_millis.map(u64::from))
+    {
+        return Err(ApiError::new(
+            error_codes::INVALID_ARGUMENT,
+            "resource declarations must be positive",
+        ));
+    }
+    if resources.memory_bytes.is_some_and(|v| v != 0 && v < 32 * crate::resources::MIB) {
+        return Err(ApiError::new(
+            error_codes::INVALID_ARGUMENT,
+            "--memory below 32M cannot hold a process",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_time_limit(limit: Option<u64>) -> ApiResult<Option<i64>> {
     match limit {
         None => Ok(None),
@@ -2530,6 +2967,38 @@ fn validate_submission_parents(tx: &Transaction<'_>, params: &SubmitParams) -> A
     Ok(())
 }
 
+
+/// The attempt's scope cgroup from its exec handshake. Only an mlq scope is
+/// accepted: the daemon signals and `cgroup.kill`s what this returns.
+fn attempt_scope(dir: &std::path::Path, token: &str) -> Option<String> {
+    let exec = artifacts::read_artifact::<ExecFile>(&dir.join(EXEC_FILE)).ok()??;
+    let cgroup = exec.cgroup.filter(|_| exec.token == token)?;
+    let leaf = cgroup.rsplit('/').next()?;
+    (leaf.starts_with("mlq-") && leaf.ends_with(".scope")).then_some(cgroup)
+}
+
+fn signal_scope(scope: &str, signal: i32) {
+    if signal == libc::SIGKILL {
+        cgroup::kill(scope);
+    }
+    for pid in cgroup::procs(scope) {
+        unsafe {
+            libc::kill(pid, signal);
+        }
+    }
+}
+
+/// Signal an orphaned attempt from outside: its process group, and the
+/// members of its scope that left the group.
+fn signal_orphan(pgid: i32, scope: Option<&str>, signal: i32) {
+    unsafe {
+        libc::killpg(pgid, signal);
+    }
+    if let Some(scope) = scope {
+        signal_scope(scope, signal);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2537,6 +3006,8 @@ mod tests {
 
     fn command(limit: Option<u64>) -> CommandFile {
         CommandFile {
+            scope: None,
+            ramp_ms: 0,
             attempt_id: 1,
             job_id: 1,
             token: "token".into(),
@@ -2553,6 +3024,8 @@ mod tests {
 
     fn submission(cwd: &std::path::Path) -> SubmitParams {
         SubmitParams {
+            exclusive: false,
+            resources: Default::default(),
             name: "test-job".into(),
             cwd: cwd.display().to_string(),
             args: vec!["true".into()],
@@ -2750,6 +3223,8 @@ mod tests {
         };
         let conn = db::open_in_memory().unwrap();
         let params = SubmitParams {
+            exclusive: false,
+            resources: Default::default(),
             name: "subscribed".into(),
             cwd: "/tmp".into(),
             args: vec!["true".into()],
@@ -2944,7 +3419,7 @@ mod tests {
             coordinator.publish_revision();
         });
         time("status", 200, &mut || {
-            views::status_view(&coordinator.conn, &paths, false).unwrap();
+            views::status_view(&coordinator.conn, &paths, false, None).unwrap();
         });
     }
 }

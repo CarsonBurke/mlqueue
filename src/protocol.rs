@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::domain::{AttemptId, DependencyCondition, DependencyResolution, JobId, YieldPolicy};
+use crate::resources::{Declared, Forecast};
 
 pub const PROTOCOL_VERSION: u32 = 8;
 pub const DEFAULT_MAX_FRAME_BYTES: u32 = 1 << 20;
@@ -109,6 +110,15 @@ pub enum Op {
     SetMaxParallelRuns {
         job: JobId,
         max_parallel_runs: u32,
+        /// See [`SubmitParams::exclusive`]: without it, 1 means "auto".
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclusive: bool,
+    },
+    /// Change a queued or held job's declarations. In each field `None`
+    /// keeps the current value and `Some(0)` clears it.
+    SetResources {
+        job: JobId,
+        resources: Declared,
     },
     SetPriority {
         job: JobId,
@@ -141,6 +151,7 @@ impl Op {
                 | Op::Unpause
                 | Op::Retry { .. }
                 | Op::SetMaxParallelRuns { .. }
+                | Op::SetResources { .. }
                 | Op::SetPriority { .. }
                 | Op::SetTimeLimit { .. }
                 | Op::RecoverResolve { .. }
@@ -166,6 +177,7 @@ impl Op {
             Op::Unpause => "unpause",
             Op::Retry { .. } => "retry",
             Op::SetMaxParallelRuns { .. } => "set_max_parallel_runs",
+            Op::SetResources { .. } => "set_resources",
             Op::SetPriority { .. } => "set_priority",
             Op::SetTimeLimit { .. } => "set_time_limit",
             Op::DaemonStatus => "daemon_status",
@@ -292,6 +304,23 @@ pub struct SubmitParams {
     /// submissions that predate it are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yield_policy: Option<YieldPolicy>,
+    /// `maxParallelRuns = 1` was asked for explicitly: run alone. Without
+    /// it a 1 means "auto", the CLI's default when the flag is absent: one
+    /// at a time under count admission, no count cap under controlled
+    /// admission. Omitted when false, so older submissions hash unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive: bool,
+    /// Optional resource declarations. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Declared::is_empty")]
+    pub resources: Declared,
+}
+
+impl SubmitParams {
+    /// Whether the count cap is the daemon's choice rather than the
+    /// submitter's.
+    pub fn max_parallel_auto(&self) -> bool {
+        self.max_parallel_runs == 1 && !self.exclusive
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +417,66 @@ pub struct JobView {
     /// The live attempt's yield request, if one was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yield_request: Option<YieldRequestView>,
+    /// Declarations and, for a waiting job, the controller's forecast.
+    /// Absent for a job with no declarations under count admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<JobResourcesView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobResourcesView {
+    /// `maxParallelRuns` is the daemon's choice (no flag was given).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_parallel_auto: bool,
+    #[serde(default, skip_serializing_if = "Declared::is_empty")]
+    pub declared: Declared,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<Forecast>,
+    /// Requeues after OOM kills the job's own cap did not cause.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub oom_requeues: u32,
+}
+
+/// What an attempt was granted and what it measured.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptResourcesView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<Forecast>,
+    /// The granted cpuset, as a cpu list (`0-3,12-15`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::process::artifacts::Usage>,
+    /// Warnings from comparing usage with declarations and grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The controller's last pass, when admission is controlled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerView {
+    pub mem_available: u64,
+    pub memory_reserve: u64,
+    /// Headroom left for new jobs after forecast growth of running ones.
+    pub memory_headroom: i64,
+    pub cpu_budget_millis: u32,
+    pub cpu_granted_millis: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_free: Option<u64>,
+    pub window: u32,
+    pub ramping: u32,
+    /// Why the last pass started nothing, if a gate closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// A live attempt's standing yield request. The first request's choices
@@ -477,6 +566,8 @@ pub struct AttemptView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yield_reason: Option<String>,
     pub log_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<AttemptResourcesView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +601,8 @@ pub struct StatusView {
     /// Operator gate: no new run leases until `mlq unpause`.
     #[serde(default)]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<ControllerView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,6 +751,8 @@ mod tests {
     fn request_hash_is_stable_and_payload_sensitive() {
         let mk = |limit, priority| {
             Op::Submit(SubmitParams {
+                exclusive: false,
+                resources: Default::default(),
                 name: "x".into(),
                 cwd: "/tmp".into(),
                 args: vec!["true".into()],
@@ -964,6 +1059,7 @@ mod tests {
     #[test]
     fn stable_json_uses_camel_case_max_parallel_runs() {
         let view = AttemptView {
+            resources: None,
             id: 1,
             job_id: 2,
             number: 1,

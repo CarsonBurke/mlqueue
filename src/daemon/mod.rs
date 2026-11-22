@@ -1,6 +1,7 @@
 //! Daemon assembly: singleton lock, Unix socket server with peer-credential
 //! checks, and the coordinator thread.
 
+mod admission;
 mod coordinator;
 mod views;
 

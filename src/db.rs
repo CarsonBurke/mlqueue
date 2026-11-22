@@ -13,7 +13,9 @@ use crate::domain::{
     AttemptId, AttemptState, DependencyCondition, DependencyResolution, JobId, JobState,
     SCHEDULER_SEMANTICS_VERSION, YieldPolicy, now_ms,
 };
+use crate::process::artifacts::{OomKind, Usage};
 use crate::protocol::SubmitParams;
+use crate::resources::{Declared, Forecast, Sample};
 use crate::scheduler::{ActiveLease, Candidate};
 
 const MIGRATIONS: &[&str] = &[
@@ -252,6 +254,43 @@ const MIGRATIONS: &[&str] = &[
     // selects unfinished jobs plus the newest finished ones; without this it
     // scanned the whole job history, env blobs included.
     "CREATE INDEX jobs_finished ON jobs(finished_at, id);",
+    // v11: resources. Declarations are optional; `max_parallel_auto` marks
+    // a `maxParallelRuns` of 1 the submitter did not ask for (no flag), which
+    // controlled admission does not treat as a cap. Rows from before keep
+    // their explicit meaning. History keys index each job's command so the
+    // controller can forecast from what the same command measured before;
+    // attempt_resources holds what each attempt was granted and measured.
+    r#"
+    ALTER TABLE jobs ADD COLUMN max_parallel_auto INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN memory_bytes INTEGER;
+    ALTER TABLE jobs ADD COLUMN vram_bytes INTEGER;
+    ALTER TABLE jobs ADD COLUMN cpu_millis INTEGER;
+    ALTER TABLE jobs ADD COLUMN command_key TEXT;
+    ALTER TABLE jobs ADD COLUMN similar_key TEXT;
+    ALTER TABLE jobs ADD COLUMN oom_requeues INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX jobs_command_key ON jobs(command_key) WHERE command_key IS NOT NULL;
+    CREATE INDEX jobs_similar_key ON jobs(similar_key) WHERE similar_key IS NOT NULL;
+    CREATE INDEX jobs_name ON jobs(name);
+    CREATE TABLE attempt_resources (
+        attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id),
+        job_id INTEGER NOT NULL REFERENCES jobs(id),
+        forecast TEXT,
+        cpus TEXT,
+        scope_unit TEXT,
+        usage TEXT,
+        oom TEXT,
+        -- Learnable: measured from a scope with nothing escaping unseen,
+        -- and the run got far enough to show its peak.
+        resident_peak INTEGER,
+        vram_peak INTEGER,
+        cpu_peak_millis INTEGER,
+        cpu_granted_millis INTEGER,
+        cpu_saturated INTEGER,
+        wall_ms INTEGER,
+        finished_at INTEGER
+    );
+    CREATE INDEX attempt_resources_job ON attempt_resources(job_id, finished_at);
+    "#,
 ];
 
 /// `Connection::query_row` through the statement cache. The daemon polls the
@@ -340,6 +379,10 @@ pub struct JobRow {
     pub created_at: i64,
     pub updated_at: i64,
     pub finished_at: Option<i64>,
+    /// `max_parallel_runs` is the daemon's choice, not the submitter's.
+    pub max_parallel_auto: bool,
+    pub declared: Declared,
+    pub oom_requeues: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -412,7 +455,8 @@ pub struct EventRow {
 const JOB_COLUMNS: &str = "id, name, state, cwd, args, env, max_parallel_runs, priority, \
      max_attempts, retry_delay_ms, time_limit_ms, time_limit_set_at, retry_not_before, ready_seq, \
      attempt_count, state_reason, created_at, updated_at, finished_at, context, yield_policy, \
-     (SELECT COUNT(*) FROM attempts a WHERE a.job_id = jobs.id AND a.state = 'yielded')";
+     (SELECT COUNT(*) FROM attempts a WHERE a.job_id = jobs.id AND a.state = 'yielded'), \
+     max_parallel_auto, memory_bytes, vram_bytes, cpu_millis, oom_requeues";
 
 fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     let state: String = row.get(2)?;
@@ -445,6 +489,13 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
             serde_json::from_str(&encoded).expect("valid yield policy JSON in database")
         }),
         yield_count: row.get(21)?,
+        max_parallel_auto: row.get::<_, i64>(22)? != 0,
+        declared: Declared {
+            memory_bytes: row.get::<_, Option<i64>>(23)?.map(|v| v as u64),
+            vram_bytes: row.get::<_, Option<i64>>(24)?.map(|v| v as u64),
+            cpu_millis: row.get(25)?,
+        },
+        oom_requeues: row.get(26)?,
     })
 }
 
@@ -523,11 +574,14 @@ pub fn backfill_job_context(conn: &Connection) -> Result<()> {
 }
 
 pub fn insert_job(conn: &Connection, params: &SubmitParams, now: i64) -> Result<JobId> {
+    let keys = crate::resources::command_keys(&params.args, &params.cwd);
     conn.execute(
         "INSERT INTO jobs (name, state, cwd, args, env, max_parallel_runs, priority, \
          max_attempts, retry_delay_ms, time_limit_ms, yield_policy, attempt_count, created_at, \
-         updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?12)",
+         updated_at, max_parallel_auto, memory_bytes, vram_bytes, cpu_millis, command_key, \
+         similar_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?12, ?13, ?14, ?15, ?16, \
+         ?17, ?18)",
         params![
             params.name,
             JobState::Queued.as_str(),
@@ -545,6 +599,12 @@ pub fn insert_job(conn: &Connection, params: &SubmitParams, now: i64) -> Result<
                 .map(serde_json::to_string)
                 .transpose()?,
             now,
+            params.max_parallel_auto(),
+            params.resources.memory_bytes.map(i64::try_from).transpose()?,
+            params.resources.vram_bytes.map(i64::try_from).transpose()?,
+            params.resources.cpu_millis,
+            keys.0,
+            keys.1,
         ],
     )?;
     let job_id = conn.last_insert_rowid();
@@ -660,6 +720,202 @@ pub fn set_job_max_parallel_runs(conn: &Connection, id: JobId, value: u32, now: 
         params![id, value, now],
     )?;
     Ok(())
+}
+
+pub fn set_job_max_parallel_auto(conn: &Connection, id: JobId, auto: bool, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE jobs SET max_parallel_auto = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, auto, now],
+    )?;
+    Ok(())
+}
+
+/// Apply a declaration change: `None` keeps a field, `Some(0)` clears it.
+pub fn set_job_resources(conn: &Connection, id: JobId, change: &Declared, now: i64) -> Result<()> {
+    let job = job_row(conn, id)?.context("job exists")?;
+    let merge = |old: Option<u64>, new: Option<u64>| match new {
+        None => old,
+        Some(0) => None,
+        Some(value) => Some(value),
+    };
+    let memory = merge(job.declared.memory_bytes, change.memory_bytes);
+    let vram = merge(job.declared.vram_bytes, change.vram_bytes);
+    let cpus = merge(
+        job.declared.cpu_millis.map(u64::from),
+        change.cpu_millis.map(u64::from),
+    );
+    conn.execute(
+        "UPDATE jobs SET memory_bytes = ?2, vram_bytes = ?3, cpu_millis = ?4, updated_at = ?5 \
+         WHERE id = ?1",
+        params![
+            id,
+            memory.map(i64::try_from).transpose()?,
+            vram.map(i64::try_from).transpose()?,
+            cpus,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn increment_oom_requeues(conn: &Connection, id: JobId, now: i64) -> Result<i64> {
+    conn.execute(
+        "UPDATE jobs SET oom_requeues = oom_requeues + 1, updated_at = ?2 WHERE id = ?1",
+        params![id, now],
+    )?;
+    Ok(query_row_cached(
+        conn,
+        "SELECT oom_requeues FROM jobs WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+/// What an attempt was granted, and once it finished, what it measured.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttemptResourcesRow {
+    pub forecast: Option<Forecast>,
+    pub cpus: Option<String>,
+    pub scope_unit: Option<String>,
+    pub usage: Option<Usage>,
+    pub oom: Option<OomKind>,
+}
+
+pub fn insert_attempt_resources(
+    conn: &Connection,
+    attempt: AttemptId,
+    job: JobId,
+    forecast: &Forecast,
+    cpus: Option<&str>,
+    scope_unit: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO attempt_resources (attempt_id, job_id, forecast, cpus, scope_unit) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            attempt,
+            job,
+            serde_json::to_string(forecast)?,
+            cpus,
+            scope_unit
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn attempt_resources(conn: &Connection, attempt: AttemptId) -> Result<Option<AttemptResourcesRow>> {
+    Ok(query_row_cached(
+        conn,
+        "SELECT forecast, cpus, scope_unit, usage, oom FROM attempt_resources \
+         WHERE attempt_id = ?1",
+        [attempt],
+        |row| {
+            let json = |i: usize| -> rusqlite::Result<Option<String>> { row.get(i) };
+            Ok(AttemptResourcesRow {
+                forecast: json(0)?.and_then(|text| serde_json::from_str(&text).ok()),
+                cpus: row.get(1)?,
+                scope_unit: row.get(2)?,
+                usage: json(3)?.and_then(|text| serde_json::from_str(&text).ok()),
+                oom: json(4)?.and_then(|text| serde_json::from_str(&format!("\"{text}\"")).ok()),
+            })
+        },
+    )
+    .optional()?)
+}
+
+/// Record what a finished attempt measured. `learnable` says whether its
+/// peaks may teach the next forecast: the run was measured from its own
+/// scope and lasted long enough, or was killed for memory, so the peak
+/// means something.
+#[allow(clippy::too_many_arguments)]
+pub fn set_attempt_usage(
+    conn: &Connection,
+    attempt: AttemptId,
+    job: JobId,
+    usage: &Usage,
+    vram_peak: Option<u64>,
+    oom: Option<OomKind>,
+    learnable: bool,
+    now: i64,
+) -> Result<()> {
+    let oom = oom.map(|kind| {
+        serde_json::to_value(kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default()
+    });
+    conn.execute(
+        "INSERT INTO attempt_resources (attempt_id, job_id) VALUES (?1, ?2) \
+         ON CONFLICT(attempt_id) DO NOTHING",
+        params![attempt, job],
+    )?;
+    conn.execute(
+        "UPDATE attempt_resources SET usage = ?2, oom = ?3, resident_peak = ?4, vram_peak = ?5, \
+         cpu_peak_millis = ?6, cpu_granted_millis = ?7, cpu_saturated = ?8, wall_ms = ?9, \
+         finished_at = ?10 WHERE attempt_id = ?1",
+        params![
+            attempt,
+            serde_json::to_string(usage)?,
+            oom,
+            learnable.then(|| i64::try_from(usage.resident_peak).unwrap_or(i64::MAX)),
+            vram_peak.filter(|_| learnable).map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+            learnable.then_some(usage.cpu_peak_millis),
+            usage.cpu_granted_millis,
+            usage.cpu_saturated(),
+            i64::try_from(usage.wall_ms).unwrap_or(i64::MAX),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// The newest learnable samples of jobs matching `key` on `column`
+/// (`command_key`, `similar_key` or `name`), newest first.
+pub fn resource_history(
+    conn: &Connection,
+    column: HistoryKey,
+    key: &str,
+    limit: u32,
+) -> Result<Vec<Sample>> {
+    let column = match column {
+        HistoryKey::Exact => "command_key",
+        HistoryKey::Similar => "similar_key",
+        HistoryKey::Name => "name",
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT r.resident_peak, r.vram_peak, r.cpu_peak_millis, r.cpu_granted_millis, \
+         r.cpu_saturated, r.wall_ms FROM attempt_resources r JOIN jobs j ON j.id = r.job_id \
+         WHERE j.{column} = ?1 AND r.resident_peak IS NOT NULL \
+         ORDER BY r.finished_at DESC LIMIT ?2"
+    ))?;
+    let rows = stmt.query_map(params![key, limit], |row| {
+        Ok(Sample {
+            resident_peak: row.get::<_, i64>(0)? as u64,
+            vram_peak: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
+            cpu_peak_millis: row.get::<_, Option<u32>>(2)?.unwrap_or(0),
+            cpu_granted_millis: row.get::<_, Option<u32>>(3)?.unwrap_or(0),
+            saturated: row.get::<_, Option<bool>>(4)?.unwrap_or(false),
+            wall_ms: row.get::<_, Option<i64>>(5)?.unwrap_or(0) as u64,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryKey {
+    Exact,
+    Similar,
+    Name,
+}
+
+/// The cpusets of attempts holding a lease, for allocating the next one.
+pub fn active_cpusets(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.cpus FROM attempt_resources r JOIN run_leases l ON l.attempt_id = r.attempt_id \
+         WHERE l.released_at IS NULL AND r.cpus IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn set_job_priority(conn: &Connection, id: JobId, value: i64, now: i64) -> Result<()> {
@@ -956,14 +1212,27 @@ pub fn advance_dependency_graph(conn: &Connection, now: i64) -> Result<()> {
 
 /// Priority/FIFO-ordered jobs eligible for admission right now.
 pub fn eligible_candidates(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
+    eligible_candidates_with(conn, now, false)
+}
+
+/// [`eligible_candidates`], with `auto_unbounded` lifting the count cap of
+/// jobs whose `maxParallelRuns` is the daemon's choice (controlled
+/// admission).
+pub fn eligible_candidates_with(
+    conn: &Connection,
+    now: i64,
+    auto_unbounded: bool,
+) -> Result<Vec<Candidate>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT j.id, j.ready_seq, j.max_parallel_runs, j.priority FROM jobs j
+        "SELECT j.id, j.ready_seq, \
+         CASE WHEN ?2 AND j.max_parallel_auto THEN 4294967295 ELSE j.max_parallel_runs END, \
+         j.priority FROM jobs j
          WHERE j.state = 'queued'
            AND j.ready_seq IS NOT NULL
            AND (j.retry_not_before IS NULL OR j.retry_not_before <= ?1)
          ORDER BY j.priority DESC, j.ready_seq ASC",
     )?;
-    let rows = stmt.query_map([now], |row| {
+    let rows = stmt.query_map(params![now, auto_unbounded], |row| {
         Ok(Candidate {
             job_id: row.get(0)?,
             ready_seq: row.get(1)?,
@@ -1104,11 +1373,21 @@ pub fn job_time_limit(conn: &Connection, id: JobId) -> Result<Option<(Option<i64
 }
 
 pub fn active_leases(conn: &Connection) -> Result<Vec<(AttemptId, ActiveLease)>> {
+    active_leases_with(conn, false)
+}
+
+/// [`active_leases`]; see [`eligible_candidates_with`] for `auto_unbounded`.
+pub fn active_leases_with(
+    conn: &Connection,
+    auto_unbounded: bool,
+) -> Result<Vec<(AttemptId, ActiveLease)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT attempt_id, job_id, max_parallel_runs FROM run_leases \
-         WHERE released_at IS NULL ORDER BY attempt_id",
+        "SELECT l.attempt_id, l.job_id, \
+         CASE WHEN ?1 AND j.max_parallel_auto THEN 4294967295 ELSE l.max_parallel_runs END \
+         FROM run_leases l JOIN jobs j ON j.id = l.job_id \
+         WHERE l.released_at IS NULL ORDER BY l.attempt_id",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([auto_unbounded], |row| {
         Ok((
             row.get::<_, AttemptId>(0)?,
             ActiveLease {
@@ -1606,6 +1885,8 @@ mod tests {
 
     fn submit_params(name: &str, limit: u32) -> SubmitParams {
         SubmitParams {
+            exclusive: false,
+            resources: Default::default(),
             name: name.into(),
             cwd: "/tmp".into(),
             args: vec!["true".into()],

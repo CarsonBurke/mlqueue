@@ -10,10 +10,15 @@ use rusqlite::Connection;
 use crate::db::{self, AttemptRow, EventRow, JobRow, ReservationRow};
 use crate::domain::{JobState, now_ms};
 use crate::paths::Paths;
+use crate::process::artifacts::Usage;
 use crate::protocol::{
-    AttemptView, DependencyView, EventView, FollowTtsJobView, FollowTtsSnapshotView, JobView,
-    ReservationView, StatusView, YieldRequestView,
+    AttemptResourcesView, AttemptView, DependencyView, EventView, FollowTtsJobView,
+    FollowTtsSnapshotView, JobResourcesView, JobView, ReservationView, StatusView,
+    YieldRequestView,
 };
+use crate::resources::{Declared, Forecast, format_bytes, format_cpus};
+
+use super::admission::Admission;
 
 const TTS_NAME_LIMIT: usize = 80;
 
@@ -72,12 +77,116 @@ pub fn attempt_view(paths: &Paths, attempt: &AttemptRow) -> AttemptView {
         yield_requested_at: attempt.yield_requested_at,
         yield_reason: attempt.yield_reason.clone(),
         log_dir: paths.attempt_dir(attempt.id).display().to_string(),
+        resources: None,
     }
+}
+
+fn attempt_resources_view(
+    conn: &Connection,
+    attempt: &AttemptRow,
+    declared: &Declared,
+) -> Result<Option<AttemptResourcesView>> {
+    let Some(row) = db::attempt_resources(conn, attempt.id)? else {
+        return Ok(None);
+    };
+    let warnings = row
+        .usage
+        .as_ref()
+        .map(|usage| usage_warnings(usage, row.forecast.as_ref(), declared))
+        .unwrap_or_default();
+    Ok(Some(AttemptResourcesView {
+        forecast: row.forecast,
+        cpus: row.cpus,
+        scope: row.scope_unit,
+        usage: row.usage,
+        warnings,
+    }))
+}
+
+/// What an attempt's measurement says about its declarations and grant.
+pub fn usage_warnings(usage: &Usage, forecast: Option<&Forecast>, declared: &Declared) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(cap) = declared.memory_bytes
+        && usage.resident_peak > 0
+        && usage.resident_peak.saturating_mul(3) <= cap
+    {
+        warnings.push(format!(
+            "declared --memory {} but peaked at {}: {}x real use",
+            format_bytes(cap),
+            format_bytes(usage.resident_peak),
+            cap / usage.resident_peak.max(1)
+        ));
+    }
+    if let Some(forecast) = forecast
+        && usage.resident_peak > forecast.memory_bytes
+    {
+        warnings.push(format!(
+            "peaked at {}, above its {} forecast",
+            format_bytes(usage.resident_peak),
+            format_bytes(forecast.memory_bytes)
+        ));
+    }
+    if usage.high_events > 0 {
+        warnings.push(format!(
+            "reclaimed at MemoryHigh {} times: near its --memory cap",
+            usage.high_events
+        ));
+    }
+    if usage.cpu_saturated() {
+        warnings.push(format!(
+            "used its whole grant of {} CPUs; the next grant doubles",
+            format_cpus(usage.cpu_granted_millis)
+        ));
+    }
+    if let Some(cpus) = declared.cpu_millis
+        && usage.wall_ms > 0
+        && usage.cpu_peak_millis.saturating_mul(2) < cpus
+    {
+        warnings.push(format!(
+            "declared --cpus {} but peaked at {}",
+            format_cpus(cpus),
+            format_cpus(usage.cpu_peak_millis)
+        ));
+    }
+    for cgroup in &usage.escaped {
+        warnings.push(format!(
+            "processes escaped the attempt scope into {cgroup}; charged to this attempt"
+        ));
+    }
+    warnings
 }
 
 /// Derived (never persisted) explanation for why a non-terminal job is not
 /// running right now.
 fn eligibility_reason(
+    conn: &Connection,
+    job: &JobRow,
+    reservation: Option<&ReservationRow>,
+    now: i64,
+    live: Option<&Admission>,
+) -> Result<Option<String>> {
+    let reason = base_eligibility_reason(conn, job, reservation, now)?;
+    let Some(live) = live.filter(|_| job.state == JobState::Queued) else {
+        return Ok(reason);
+    };
+    // Measured state holding the job back, from the controller's last pass.
+    let measured = live
+        .gate
+        .as_ref()
+        .map(|(gate, _)| *gate)
+        .or_else(|| live.waits.get(&job.id).copied());
+    Ok(match (reason, measured) {
+        (Some(reason), Some(blocker)) if reason == "waiting_for_slot" => {
+            Some(blocker.code().to_string())
+        }
+        (Some(reason), Some(blocker)) if reason == "protected_drain" => {
+            Some(format!("protected_drain: {}", blocker.code()))
+        }
+        (reason, _) => reason,
+    })
+}
+
+fn base_eligibility_reason(
     conn: &Connection,
     job: &JobRow,
     reservation: Option<&ReservationRow>,
@@ -151,16 +260,34 @@ pub fn job_view(
     paths: &Paths,
     job: &JobRow,
     include_attempts: bool,
+    live: Option<&Admission>,
 ) -> Result<JobView> {
     let reservation = db::active_reservation(conn)?;
     let attempts = if include_attempts {
         db::attempts_for_job(conn, job.id)?
             .iter()
-            .map(|attempt| attempt_view(paths, attempt))
-            .collect()
+            .map(|attempt| {
+                let mut view = attempt_view(paths, attempt);
+                view.resources = attempt_resources_view(conn, attempt, &job.declared)?;
+                Ok(view)
+            })
+            .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
+    let forecast = live
+        .filter(|_| matches!(job.state, JobState::Queued | JobState::Held))
+        .and_then(|live| live.cached(job.id));
+    let resources = (job.max_parallel_auto
+        || !job.declared.is_empty()
+        || forecast.is_some()
+        || job.oom_requeues > 0)
+        .then(|| JobResourcesView {
+            max_parallel_auto: job.max_parallel_auto,
+            declared: job.declared,
+            forecast,
+            oom_requeues: job.oom_requeues as u32,
+        });
     let live_attempt = db::live_attempt_for_job(conn, job.id)?;
     let cancel_requested = live_attempt
         .as_ref()
@@ -195,7 +322,7 @@ pub fn job_view(
         id: job.id,
         name: job.name.clone(),
         state: job.state.as_str().to_string(),
-        eligibility: eligibility_reason(conn, job, reservation.as_ref(), now_ms())?,
+        eligibility: eligibility_reason(conn, job, reservation.as_ref(), now_ms(), live)?,
         state_reason: job.state_reason.clone(),
         max_parallel_runs: job.max_parallel_runs,
         priority: job.priority,
@@ -217,6 +344,7 @@ pub fn job_view(
         yield_policy: job.yield_policy,
         yield_count: job.yield_count,
         yield_request,
+        resources,
     })
 }
 
@@ -224,12 +352,13 @@ pub fn status_view(
     conn: &Connection,
     paths: &Paths,
     admission_blocked: bool,
+    live: Option<&Admission>,
 ) -> Result<StatusView> {
     let leases = db::active_leases(conn)?;
     let reservation = db::active_reservation(conn)?;
     let mut jobs = db::status_jobs(conn, 25)?
         .iter()
-        .map(|job| job_view(conn, paths, job, false))
+        .map(|job| job_view(conn, paths, job, false, live))
         .collect::<Result<Vec<_>>>()?;
     // Keep operational work ahead of recent terminal history. The machine
     // stream includes finished jobs for context, but a consumer inspecting the
@@ -260,6 +389,7 @@ pub fn status_view(
         },
         admission_blocked,
         paused: db::is_paused(conn)?,
+        controller: live.and_then(|live| live.view.clone()),
     })
 }
 

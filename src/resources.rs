@@ -115,6 +115,10 @@ pub struct ForecastPolicy {
     pub max_cpu_millis: u32,
     /// Margin over the largest measured peak, per mille (1250 = 1.25x).
     pub memory_margin_permille: u32,
+    /// VRAM charged to a command whose history never had its VRAM
+    /// measured: a cold command may be a GPU job, and the card cannot be
+    /// capped. Zero when no probe measures VRAM.
+    pub default_vram: u64,
 }
 
 impl Default for ForecastPolicy {
@@ -124,6 +128,7 @@ impl Default for ForecastPolicy {
             default_cpu_millis: 4000,
             max_cpu_millis: 16_000,
             memory_margin_permille: 1250,
+            default_vram: 0,
         }
     }
 }
@@ -189,22 +194,6 @@ pub fn forecast(
         (similar, Basis::LearnedFromSimilar)
     };
 
-    let learned_memory = samples
-        .iter()
-        .map(|sample| scaled(sample.resident_peak, policy.memory_margin_permille))
-        .max()
-        .filter(|&peak| peak > 0);
-    let (memory_bytes, memory_basis) = match learned_memory {
-        Some(peak) => (peak.max(64 * MIB), learned),
-        None => (policy.default_memory, Basis::Default),
-    };
-    // The cap is a hard limit: forecasting above it would hold room the job
-    // can never use.
-    let (memory_bytes, memory_basis) = match declared.memory_bytes {
-        Some(cap) if cap <= memory_bytes => (cap, Basis::Declared),
-        _ => (memory_bytes, memory_basis),
-    };
-
     let learned_cpu = samples.first().map(|newest| {
         let mut millis = samples
             .iter()
@@ -225,13 +214,43 @@ pub fn forecast(
     };
     let cpu_millis = cpu_millis.clamp(1, policy.max_cpu_millis.max(1));
 
+    // Memory was measured at the grant each run had. Worker pools sized
+    // from the grant grow with it, so a sample taken at fewer CPUs than the
+    // job will get now is scaled up in proportion: four workers in 4 GiB is
+    // weak evidence that eight fit in 5.
+    let learned_memory = samples
+        .iter()
+        .map(|sample| {
+            let peak = scaled(sample.resident_peak, policy.memory_margin_permille);
+            match sample.cpu_granted_millis {
+                granted if granted > 0 && cpu_millis > granted => {
+                    (u128::from(peak) * u128::from(cpu_millis) / u128::from(granted)) as u64
+                }
+                _ => peak,
+            }
+        })
+        .max()
+        .filter(|&peak| peak > 0);
+    let (memory_bytes, memory_basis) = match learned_memory {
+        Some(peak) => (peak.max(64 * MIB), learned),
+        None => (policy.default_memory, Basis::Default),
+    };
+    // The cap is a hard limit: forecasting above it would hold room the job
+    // can never use.
+    let (memory_bytes, memory_basis) = match declared.memory_bytes {
+        Some(cap) if cap <= memory_bytes => (cap, Basis::Declared),
+        _ => (memory_bytes, memory_basis),
+    };
+
+    // `Some(0)`: measured, used none. All `None`: never measured, so a
+    // cold command is charged the default until a probed run says better.
     let learned_vram = samples
         .iter()
         .filter_map(|sample| sample.vram_peak)
         .max()
         .map(|peak| scaled(peak, 1100));
     let vram_bytes = learned_vram
-        .unwrap_or(0)
+        .unwrap_or(policy.default_vram)
         .max(declared.vram_bytes.unwrap_or(0));
 
     Forecast {
@@ -245,9 +264,12 @@ pub fn forecast(
 }
 
 /// History keys for a command: `exact` names the same argv in the same
-/// directory; `similar` masks every run of digits, so `--seed 3 --out
-/// runs/exp12` and `--seed 4 --out runs/exp13` share a key. Hex digests, so
-/// argv never lands in an index verbatim twice.
+/// directory; `similar` masks the numbers that vary between otherwise equal
+/// runs without changing what they need: digits inside paths and file names
+/// (`runs/exp12`, `fold3.json`), and the values of seed-, index- and
+/// name-like flags (`--seed 3`, `--run-id=7`). Other numbers, such as batch
+/// sizes and worker counts, are kept: they drive memory. Hex digests, so argv
+/// never lands in an index verbatim.
 pub fn command_keys(argv: &[String], cwd: &str) -> (String, String) {
     use sha2::{Digest, Sha256};
     let digest = |parts: &mut dyn Iterator<Item = String>| {
@@ -259,26 +281,65 @@ pub fn command_keys(argv: &[String], cwd: &str) -> (String, String) {
         }
         hex::encode(&hasher.finalize()[..16])
     };
-    let mask = |arg: &String| {
-        let mut out = String::with_capacity(arg.len());
-        let mut digits = false;
-        for c in arg.chars() {
-            if c.is_ascii_digit() {
-                if !digits {
-                    out.push('#');
-                }
-                digits = true;
-            } else {
-                out.push(c);
-                digits = false;
+    let mut masked = Vec::with_capacity(argv.len());
+    let mut mask_next = false;
+    for arg in argv {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with('-') => (Some(flag), Some(value)),
+            _ if arg.starts_with('-') && !arg[1..].starts_with(|c: char| c.is_ascii_digit()) => {
+                (Some(arg.as_str()), None)
             }
-        }
-        out
-    };
+            _ => (None, None),
+        };
+        let masked_arg = match (flag, value) {
+            (Some(flag), Some(value)) if varies(flag) => format!("{flag}={}", mask_digits(value)),
+            (Some(flag), Some(value)) if is_pathlike(value) => {
+                format!("{flag}={}", mask_digits(value))
+            }
+            (Some(_), _) => arg.clone(),
+            (None, _) if mask_next || is_pathlike(arg) => mask_digits(arg),
+            (None, _) => arg.clone(),
+        };
+        mask_next = flag.is_some_and(varies) && value.is_none();
+        masked.push(masked_arg);
+    }
     (
         digest(&mut argv.iter().cloned()),
-        digest(&mut argv.iter().map(mask)),
+        digest(&mut masked.into_iter()),
     )
+}
+
+fn mask_digits(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut digits = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            if !digits {
+                out.push('#');
+            }
+            digits = true;
+        } else {
+            out.push(c);
+            digits = false;
+        }
+    }
+    out
+}
+
+fn is_pathlike(text: &str) -> bool {
+    text.contains('/') || text.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && ext.chars().all(|c| c.is_ascii_alphabetic()) && !ext.is_empty()
+    })
+}
+
+/// Flags whose values name a run rather than shape it.
+fn varies(flag: &str) -> bool {
+    let name = flag.trim_start_matches('-').to_ascii_lowercase().replace('_', "-");
+    const WORDS: &[&str] = &[
+        "seed", "run", "trial", "fold", "id", "index", "idx", "rank", "shard", "name", "tag",
+        "out", "output", "dir", "path", "log", "save", "checkpoint", "ckpt", "resume", "suffix",
+    ];
+    name.split('-').any(|word| WORDS.contains(&word))
 }
 
 /// Environment variables that size native thread pools, and Python's
@@ -456,6 +517,46 @@ mod tests {
         assert_ne!(similar3, elsewhere);
         let other: Vec<String> = ["python", "eval.py", "--seed", "3"].map(String::from).to_vec();
         assert_ne!(command_keys(&other, cwd).1, similar3);
+        // Shape-driving numbers stay distinct: batch 8 and batch 512 do not
+        // share a forecast.
+        let batch = |size: &str| -> Vec<String> {
+            ["python", "train.py", "--batch-size", size, "--run-id=4", "--log=logs/r4.txt"]
+                .map(String::from)
+                .to_vec()
+        };
+        assert_ne!(command_keys(&batch("8"), cwd).1, command_keys(&batch("512"), cwd).1);
+        let rerun: Vec<String> =
+            ["python", "train.py", "--batch-size", "8", "--run-id=9", "--log=logs/r9.txt"]
+                .map(String::from)
+                .to_vec();
+        assert_eq!(command_keys(&batch("8"), cwd).1, command_keys(&rerun, cwd).1);
+    }
+
+    #[test]
+    fn memory_learned_at_a_smaller_grant_scales_with_the_new_one() {
+        // 2 GiB at 4 CPUs, saturated: the grant doubles to 8, and so does
+        // the memory forecast (2 x 1.25 x 2).
+        let mut s = sample(2);
+        s.cpu_peak_millis = 4000;
+        s.saturated = true;
+        let f = forecast(&Declared::default(), &[s], &[], &ForecastPolicy::default());
+        assert_eq!(f.cpu_millis, 8000);
+        assert_eq!(f.memory_bytes, 5 * GIB);
+    }
+
+    #[test]
+    fn a_cold_command_is_charged_default_vram_until_measured() {
+        let policy = ForecastPolicy {
+            default_vram: 4 * GIB,
+            ..ForecastPolicy::default()
+        };
+        assert_eq!(forecast(&Declared::default(), &[], &[], &policy).vram_bytes, 4 * GIB);
+        // History without VRAM measurement is still cold.
+        assert_eq!(forecast(&Declared::default(), &[sample(1)], &[], &policy).vram_bytes, 4 * GIB);
+        // A probed run that used none teaches zero.
+        let mut cpu_only = sample(1);
+        cpu_only.vram_peak = Some(0);
+        assert_eq!(forecast(&Declared::default(), &[cpu_only], &[], &policy).vram_bytes, 0);
     }
 
     #[test]
