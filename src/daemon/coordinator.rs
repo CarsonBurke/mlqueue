@@ -2140,6 +2140,17 @@ impl Coordinator {
                 .filter(|scope| scope.at_own_limit && scope.memory_full >= limits.jobs_memory_full)
                 .filter_map(|scope| Some((scope.job?, scope.memory_full)))
                 .collect(),
+            memory_charges: running
+                .iter()
+                .filter_map(|a| {
+                    let (_, lease) = leases.iter().find(|(attempt, _)| *attempt == a.attempt_id)?;
+                    Some(protocol::MemoryCharge {
+                        job: lease.job_id,
+                        charge: a.memory_charge.max(a.resident),
+                        resident: a.resident,
+                    })
+                })
+                .collect(),
         });
         if let Some(reason) = trip {
             if adm.gate.as_ref().is_none_or(|(gate, _)| *gate != Blocker::PressureBackoff) {

@@ -1377,6 +1377,23 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
                 .unwrap_or_default(),
         )
         .unwrap();
+        let mut held: Vec<_> = c.memory_charges.iter().filter(|m| m.charge > m.resident).collect();
+        if !held.is_empty() {
+            held.sort_by_key(|m| std::cmp::Reverse(m.charge - m.resident));
+            let jobs: Vec<String> = held
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{} +{} ({} charged, {} resident)",
+                        m.job,
+                        format_bytes(m.charge - m.resident),
+                        format_bytes(m.charge),
+                        format_bytes(m.resident)
+                    )
+                })
+                .collect();
+            writeln!(output, "held for growth: {}", jobs.join(", ")).unwrap();
+        }
         for (job, full) in &c.at_memory_cap {
             writeln!(
                 output,
@@ -2623,6 +2640,32 @@ mod tests {
         };
         let shown = render_status(&view, false);
         assert!(shown.contains("active leases: 4 (effective limit: none (controlled))"), "{shown}");
+    }
+
+    /// Headroom read 896M with 18.2G available: the charges above resident
+    /// explain it, job by job, largest first.
+    #[test]
+    fn status_shows_memory_held_for_each_jobs_growth() {
+        let gib = 1u64 << 30;
+        let charge = |job, charge, resident| crate::protocol::MemoryCharge { job, charge, resident };
+        let view = StatusView {
+            controller: Some(crate::protocol::ControllerView {
+                memory_charges: vec![charge(23100, 3 * gib, 2 * gib), charge(23101, 8 * gib, 2 * gib), charge(23102, gib, gib)],
+                ..Default::default()
+            }),
+            jobs: vec![],
+            active_leases: 0,
+            effective_limit: None,
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let shown = render_status(&view, false);
+        assert!(
+            shown.contains("held for growth: 23101 +6.0G (8.0G charged, 2.0G resident), 23100 +1.0G (3.0G charged, 2.0G resident)\n"),
+            "{shown}"
+        );
     }
 
     #[test]

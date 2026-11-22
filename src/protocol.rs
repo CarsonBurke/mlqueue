@@ -491,6 +491,18 @@ pub struct ControllerView {
     /// pressure in hundredths: under-declared, so they stall themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_memory_cap: Vec<(JobId, u32)>,
+    /// Each running job's memory charge and resident memory: the gap is
+    /// room held for its growth, which the headroom already subtracts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_charges: Vec<MemoryCharge>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryCharge {
+    pub job: JobId,
+    pub charge: u64,
+    pub resident: u64,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
