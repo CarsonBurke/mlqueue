@@ -654,6 +654,8 @@ mod tests {
     fn fake_admission(slice: &std::path::Path) -> Admission {
         let mut adm = Admission::new(&Config::default());
         adm.desktop.clear();
+        // The real host's MemAvailable must not decide a test.
+        adm.memory_reserve = 0;
         adm.slice = Some(slice.to_path_buf());
         adm
     }

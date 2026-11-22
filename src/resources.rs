@@ -113,25 +113,32 @@ pub struct Sample {
     pub cpu_peak_millis: u32,
     /// The grant the attempt ran under.
     pub cpu_granted_millis: u32,
-    /// Its CPU use averaged at least `saturation_permille` of its grant:
-    /// the grant, not the job, bounded what it could show.
+    /// The grant bounded it (`Usage::cpu_starved`): a task waited for a
+    /// CPU for a tenth of the run, or, from an older runner, it averaged
+    /// 80% of the grant.
     pub saturated: bool,
     pub wall_ms: u64,
-    /// The run succeeded, or was killed at its own memory cap: its peaks
-    /// are the job's. Only such runs confirm a value below the declaration.
+    /// The run succeeded: its peaks are the job's, VRAM included.
+    pub succeeded: bool,
+    /// The run succeeded, or was killed at its own memory cap: its memory
+    /// peak is the job's. Only such runs confirm memory below the
+    /// declaration; only succeeded ones confirm VRAM.
     pub confirms: bool,
     /// Contention cut the run short (a CUDA OOM, the slice or host out of
     /// memory): its peaks are lower bounds.
     pub bound: bool,
+    /// The runner measured CPU wait, so `saturated` is the wait rule.
+    pub wait_measured: bool,
 }
 
 impl Sample {
-    /// The grant bounded what the run could show: it used at least 80% of
-    /// it on average, or peaked at 95% of it. GPU jobs pinned at their
-    /// grant average less, waiting on the card.
+    /// The grant bounded what the run could show. Measured runs say so
+    /// directly. For older ones, a peak at 95% of the grant counts too:
+    /// GPU jobs pinned at their grant average less, waiting on the card.
     pub fn starved(&self) -> bool {
         self.saturated
-            || (self.cpu_granted_millis > 0
+            || (!self.wait_measured
+                && self.cpu_granted_millis > 0
                 && u64::from(self.cpu_peak_millis) * 100 >= u64::from(self.cpu_granted_millis) * 95)
     }
 }
@@ -260,8 +267,7 @@ pub fn forecast(
     // at a larger grant showed the job unconstrained, and with nothing
     // better known it is at least the cold default: a grant the job was
     // starved at never sizes the next one down, or the shrunken grant
-    // would teach itself forever. The default only lifts the grant, not
-    // the memory scaled to it: the job never asked for those CPUs.
+    // would teach itself forever.
     let learned_cpu = (!samples.is_empty()).then(|| {
         let shown = samples
             .iter()
@@ -281,25 +287,20 @@ pub fn forecast(
             .map(|sample| sample.cpu_granted_millis)
             .max();
         match starved {
-            Some(granted) => {
-                let wanted = shown.max(granted.saturating_mul(2));
-                (wanted.max(policy.default_cpu_millis), wanted)
-            }
-            None => (shown, shown),
+            Some(granted) => shown.max(granted.saturating_mul(2)).max(policy.default_cpu_millis),
+            None => shown,
         }
     });
-    let round = |millis: u32| (millis.div_ceil(1000) * 1000).clamp(1, policy.max_cpu_millis.max(1));
-    let (cpu_millis, cpu_basis, memory_grant) = match (declared.cpu_millis, learned_cpu) {
-        (Some(millis), _) => {
-            let millis = millis.clamp(1, policy.max_cpu_millis.max(1));
-            (millis, Basis::Declared, millis)
-        }
-        (None, Some((millis, wanted))) => (round(millis), learned, round(wanted)),
-        (None, None) => (policy.default_cpu_millis, Basis::Default, policy.default_cpu_millis),
+    let (cpu_millis, cpu_basis) = match (declared.cpu_millis, learned_cpu) {
+        (Some(millis), _) => (millis, Basis::Declared),
+        (None, Some(millis)) => (millis.div_ceil(1000) * 1000, learned),
+        (None, None) => (policy.default_cpu_millis, Basis::Default),
     };
     let cpu_millis = cpu_millis.clamp(1, policy.max_cpu_millis.max(1));
 
-    let learned_memory = memory_at_grant(samples, memory_grant, policy.memory_margin_permille)
+    // Memory at the grant the job will run at: pools sized from it grow
+    // with it, whatever lifted it.
+    let learned_memory = memory_at_grant(samples, cpu_millis, policy.memory_margin_permille)
         .filter(|&peak| peak > 0);
     let (memory_bytes, memory_basis) = match learned_memory {
         Some(peak) => (
@@ -323,12 +324,12 @@ pub fn forecast(
     // charging a declared trainer less lets two onto a card that holds
     // one, and the CUDA OOM kills whichever allocates next. An
     // over-declaration costs one cold run. A measurement replaces the
-    // declaration only once a run that succeeded (or met its own memory
-    // cap) confirms it: one that failed early, or whose GPU processes the
-    // probe missed, reads low, and the card cannot be capped.
+    // declaration only once a run that succeeded confirms it: one that
+    // failed early, met its memory cap before its GPU phase, or whose GPU
+    // processes the probe missed reads low, and the card cannot be capped.
     let vram_confirming = samples
         .iter()
-        .filter(|sample| sample.confirms && sample.vram_peak.is_some())
+        .filter(|sample| sample.succeeded && sample.vram_peak.is_some())
         .count();
     let learned_vram = samples
         .iter()
@@ -599,6 +600,7 @@ mod tests {
             cpu_peak_millis: 2000,
             cpu_granted_millis: 4000,
             wall_ms: 60_000,
+            succeeded: true,
             confirms: true,
             ..Sample::default()
         }
@@ -734,8 +736,10 @@ mod tests {
             cpu_granted_millis: granted,
             saturated: true,
             wall_ms: 60_000,
+            succeeded: true,
             confirms: true,
             bound: false,
+            wait_measured: false,
         };
         let one = forecast(&Declared::default(), &[run(4000)], &[], &policy);
         assert_eq!(one.cpu_millis, 8000);
@@ -767,8 +771,10 @@ mod tests {
             cpu_granted_millis: 4000,
             saturated: false,
             wall_ms: 600_000,
+            succeeded: false,
             confirms: false,
             bound: false,
+            wait_measured: false,
         };
         let policy = ForecastPolicy::default();
         for history in [vec![early], vec![early, early, early]] {
@@ -779,7 +785,7 @@ mod tests {
             assert_eq!(forecast(&declared, &[], &history, &policy).vram_bytes, 24 * GIB);
         }
         // One succeeded run confirms VRAM, still floored while alone.
-        let done = Sample { confirms: true, ..early };
+        let done = Sample { succeeded: true, confirms: true, ..early };
         let one = forecast(&declared, &[done], &[], &policy);
         assert_eq!(one.vram_bytes, scaled(24 * GIB, 400));
         assert_eq!(one.memory_bytes, scaled(7 * GIB, 400));
@@ -815,15 +821,17 @@ mod tests {
             cpu_granted_millis: 4000,
             saturated: false,
             wall_ms: 90_000,
+            succeeded: false,
             confirms: false,
             bound: true,
+            wait_measured: false,
         };
         let policy = ForecastPolicy::default();
         let f = forecast(&declared, &[cut, cut], &[], &policy);
         assert_eq!(f.vram_bytes, scaled(24 * GIB, 1100));
         assert_eq!(f.memory_bytes, 7 * GIB);
         // Beside confirmed runs the bound still holds the declaration.
-        let done = Sample { confirms: true, bound: false, ..cut };
+        let done = Sample { succeeded: true, confirms: true, bound: false, ..cut };
         let f = forecast(&declared, &[cut, done, done], &[], &policy);
         assert_eq!(f.vram_bytes, scaled(24 * GIB, 1100));
         // Undeclared: the bound is the sample.
@@ -846,8 +854,10 @@ mod tests {
             cpu_granted_millis: 1000,
             saturated: false,
             wall_ms: 84_000,
+            succeeded: true,
             confirms: true,
             bound: false,
+            wait_measured: false,
         };
         let f = forecast(&Declared::default(), &[pinned], &[], &policy);
         assert!(f.cpu_millis >= policy.default_cpu_millis, "grant {}", f.cpu_millis);
@@ -868,11 +878,10 @@ mod tests {
     }
 
     /// Red team S4 (live row 18204): starved at one CPU, 3.47G resident.
-    /// The default lifted the grant to four, and memory was scaled to four
-    /// CPUs' worth: 10.8G. Memory follows only the doubling the job showed
-    /// it wanted.
+    /// Lifted to the default four CPUs, its pools grow with the grant, so
+    /// memory is forecast at four: half of proportional growth, 2.5x.
     #[test]
-    fn the_default_grant_floor_does_not_scale_memory() {
+    fn memory_follows_the_grant_the_job_runs_at() {
         let policy = ForecastPolicy::default();
         let starved = Sample {
             resident_peak: 3_470 * MIB,
@@ -881,28 +890,74 @@ mod tests {
             cpu_granted_millis: 1000,
             saturated: true,
             wall_ms: 131_000,
+            succeeded: true,
             confirms: true,
             bound: false,
+            wait_measured: true,
         };
         let f = forecast(&Declared::default(), &[starved], &[], &policy);
         assert_eq!(f.cpu_millis, 4000);
-        // Half of proportional growth from one to two CPUs: 1.5x.
-        assert_eq!(f.memory_bytes, scaled(scaled(3_470 * MIB, 1250), 1500));
+        let base = scaled(3_470 * MIB, 1250);
+        assert_eq!(f.memory_bytes, base + base * 3 / 2);
     }
 
+    /// Second red team (1): a pool sized to its grant peaks at the grant
+    /// at any grant. Counted starved on that, it doubled run after run to
+    /// the per-job maximum. Measured, it waited for no CPU, so the grant
+    /// holds where the job is.
     #[test]
-    fn a_cold_command_is_charged_default_vram_until_measured() {
-        let policy = ForecastPolicy {
-            default_vram: 4 * GIB,
-            ..ForecastPolicy::default()
+    fn a_pool_sized_to_its_grant_converges_instead_of_climbing() {
+        let policy = ForecastPolicy::default();
+        let run_at = |granted: u32| Sample {
+            resident_peak: 2 * GIB,
+            vram_peak: Some(0),
+            cpu_peak_millis: granted,
+            cpu_granted_millis: granted,
+            saturated: false,
+            wall_ms: 600_000,
+            succeeded: true,
+            confirms: true,
+            bound: false,
+            wait_measured: true,
         };
-        assert_eq!(forecast(&Declared::default(), &[], &[], &policy).vram_bytes, 4 * GIB);
-        // History without VRAM measurement is still cold.
-        assert_eq!(forecast(&Declared::default(), &[sample(1)], &[], &policy).vram_bytes, 4 * GIB);
-        // A probed run that used none teaches zero.
-        let mut cpu_only = sample(1);
-        cpu_only.vram_peak = Some(0);
-        assert_eq!(forecast(&Declared::default(), &[cpu_only], &[], &policy).vram_bytes, 0);
+        let mut history: Vec<Sample> = Vec::new();
+        let mut grant = policy.default_cpu_millis;
+        for _ in 0..6 {
+            history.insert(0, run_at(grant));
+            history.truncate(5);
+            grant = forecast(&Declared::default(), &history, &[], &policy).cpu_millis;
+        }
+        assert_eq!(grant, policy.default_cpu_millis);
+        // An older runner's row (no wait measured) at its grant's peak is
+        // still taken as starved: B1's live rows.
+        let legacy = Sample { wait_measured: false, ..run_at(1000) };
+        assert!(forecast(&Declared::default(), &[legacy], &[], &policy).cpu_millis >= 4000);
+    }
+
+    /// Second red team (3): a run killed at its own memory cap may die
+    /// before its GPU phase, so it confirms memory but not VRAM.
+    #[test]
+    fn an_own_cap_oom_confirms_memory_but_not_vram() {
+        let declared = Declared {
+            memory_bytes: Some(8 * GIB),
+            vram_bytes: Some(24 * GIB),
+            ..Declared::default()
+        };
+        let capped = Sample {
+            resident_peak: 8 * GIB,
+            vram_peak: Some(0),
+            cpu_peak_millis: 900,
+            cpu_granted_millis: 4000,
+            saturated: false,
+            wall_ms: 60_000,
+            succeeded: false,
+            confirms: true,
+            bound: false,
+            wait_measured: true,
+        };
+        let f = forecast(&declared, &[capped, capped], &[], &ForecastPolicy::default());
+        assert_eq!(f.vram_bytes, 24 * GIB);
+        assert_eq!(f.memory_bytes, 8 * GIB);
     }
 
     #[test]

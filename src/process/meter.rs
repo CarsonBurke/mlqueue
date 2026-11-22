@@ -276,6 +276,9 @@ impl Meter {
         u.memory_peak = u.memory_peak.max(reading.memory_peak);
         u.cpu_usage_usec = u.cpu_usage_usec.max(reading.cpu_usage_usec);
         u.cpu_throttled_usec = u.cpu_throttled_usec.max(reading.cpu_throttled_usec);
+        if let Some(wait) = reading.cpu_wait_usec {
+            u.cpu_wait_usec = Some(u.cpu_wait_usec.unwrap_or(0).max(wait));
+        }
         u.high_events = u.high_events.max(reading.high_events);
         u.max_events = u.max_events.max(reading.max_events);
         u.oom_kills = u.oom_kills.max(reading.oom_kills);
@@ -644,18 +647,39 @@ mod tests {
     }
 
     #[test]
-    fn cpu_saturation_is_average_use_against_the_grant() {
-        let usage = Usage {
+    fn a_run_is_starved_when_it_waited_for_cpu_not_when_it_used_it() {
+        // A pool sized to its grant: all of it used, no task waiting.
+        let pooled = Usage {
             cpu_granted_millis: 4000,
             wall_ms: 10_000,
-            cpu_usage_usec: 32_000_000,
+            cpu_usage_usec: 40_000_000,
+            cpu_wait_usec: Some(200_000),
             ..Usage::default()
         };
-        assert!(usage.cpu_saturated());
-        let idle = Usage {
-            cpu_usage_usec: 31_000_000,
-            ..usage.clone()
+        assert!(!pooled.cpu_starved());
+        // More runnable threads than CPUs: waited 30% of the run.
+        let crowded = Usage {
+            cpu_wait_usec: Some(3_000_000),
+            ..pooled.clone()
         };
-        assert!(!idle.cpu_saturated());
+        assert!(crowded.cpu_starved());
+        // A fractional grant's quota throttled it.
+        let throttled = Usage {
+            cpu_throttled_usec: 2_000_000,
+            ..pooled.clone()
+        };
+        assert!(throttled.cpu_starved());
+        // An older runner without the wait: average use against the grant.
+        let legacy = Usage {
+            cpu_wait_usec: None,
+            cpu_usage_usec: 32_000_000,
+            ..pooled.clone()
+        };
+        assert!(legacy.cpu_starved());
+        let legacy_idle = Usage {
+            cpu_usage_usec: 31_000_000,
+            ..legacy.clone()
+        };
+        assert!(!legacy_idle.cpu_starved());
     }
 }

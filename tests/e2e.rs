@@ -3255,6 +3255,9 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
         usage["residentPeak"].as_u64().unwrap() >= 64 << 20,
         "the 96 MiB allocation was measured: {usage}"
     );
+    // CPU wait comes from the scope's cpu.pressure: what says a grant
+    // starved the job, where a cpuset leaves no quota to throttle.
+    assert!(usage["cpuWaitUsec"].is_u64(), "CPU wait was measured: {usage}");
     assert_eq!(detail["attempts"][0]["resources"]["cpus"], cpus);
     let status = q.cli(&["status"]);
     assert!(status.contains("controller: memory headroom"), "{status}");

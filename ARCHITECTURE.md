@@ -244,18 +244,20 @@ flag values, but keeps batch sizes and worker counts.
   proportional: weights and datasets do not grow with workers, and a
   saturated job's doubling grant must not compound its memory forecast.
 - **CPU:** the largest peak of runs the grant did not bound, rounded up. A
-  run it did bound (starved: it used 80% of the grant on average, or peaked
-  at 95% of it, as GPU jobs pinned at their grant do while averaging less)
-  only says the job wanted more. Unless a run at a larger grant was not
-  starved, the grant is at least twice the starved one and at least the cold
-  default, so a grant the job was starved at never sizes the next one down.
-  Memory is scaled to the doubled grant only, not to the default floor.
-  Clamped to `max_job_cpus`; `--cpus` replaces it. A single-threaded job
-  settles at one CPU, but once five runs at one CPU push the unconstrained
-  run out of the history window, the next gets the default again: one
-  over-grant every sixth run.
-- **Confirmation:** runs that succeeded, or were killed at their own memory
-  cap, confirm what they measured. Other learnable runs (failed past the
+  run it did bound (starved: a task waited for a CPU, per the scope's
+  cpu.pressure `some` total, or the quota throttled it, for at least 10% of
+  the wall) only says the job wanted more. Using the whole grant is not
+  starvation: a pool sized to the grant uses all of it at any grant, and
+  doubling on that ran such jobs to the maximum. Rows from runners before
+  the wait was measured fall back to 80% average use, or a peak at 95% of
+  the grant. Unless a run at a larger grant was not starved, the grant is
+  at least twice the starved one and at least the cold default, so a grant
+  the job was starved at never sizes the next one down. Memory is forecast
+  at the grant the job will run at. Clamped to `max_job_cpus`; `--cpus`
+  replaces it.
+- **Confirmation:** runs that succeeded confirm what they measured; runs
+  killed at their own memory cap confirm memory only, since they may die
+  before their GPU phase. Other learnable runs (failed past the
   ramp) count, but don't confirm. A learned memory or VRAM value below 25%
   of the declaration is charged at least 40% of it (as casmi's cpujob floor
   does) until two runs confirm it, and VRAM is charged its whole declaration

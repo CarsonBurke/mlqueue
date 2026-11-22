@@ -58,6 +58,15 @@ fn parse_psi(text: &str) -> (u32, u32) {
     (some, full)
 }
 
+/// The cumulative `total=` (microseconds) of a PSI file's `some` line.
+fn psi_some_total(text: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.starts_with("some "))?;
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+
 /// PSI of a cgroup directory (or `/proc/pressure` for the host). Missing
 /// files read as zero pressure: a cgroup that does not exist stalls nobody.
 pub fn pressure(dir: &Path, host: bool) -> Pressure {
@@ -195,6 +204,10 @@ pub struct Reading {
     pub memory_peak: u64,
     pub cpu_usage_usec: u64,
     pub cpu_throttled_usec: u64,
+    /// cpu.pressure `some` total: time some task was runnable but waited
+    /// for a CPU. Under a cpuset there is no quota to throttle, so this is
+    /// what says the grant bounded the job. `None` without PSI.
+    pub cpu_wait_usec: Option<u64>,
     /// memory.events: reclaim at MemoryHigh, hits of MemoryMax, OOM kills.
     pub high_events: u64,
     pub max_events: u64,
@@ -216,6 +229,10 @@ impl Reading {
         self.memory_peak += other.memory_peak;
         self.cpu_usage_usec += other.cpu_usage_usec;
         self.cpu_throttled_usec += other.cpu_throttled_usec;
+        self.cpu_wait_usec = match (self.cpu_wait_usec, other.cpu_wait_usec) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
         self.high_events += other.high_events;
         self.max_events += other.max_events;
         self.oom_kills += other.oom_kills;
@@ -288,6 +305,9 @@ pub fn read(cgroup: &str) -> Option<Reading> {
             }
         }
     }
+    reading.cpu_wait_usec = fs::read_to_string(dir.join("cpu.pressure"))
+        .ok()
+        .and_then(|text| psi_some_total(&text));
     if let Ok(events) = fs::read_to_string(dir.join("memory.events")) {
         for (key, value) in keyed(&events) {
             match key {
@@ -814,6 +834,14 @@ mod tests {
         let stat = format!("anon {}\nfile {}\nshmem {}\n", 12 * g, 30 * g, g);
         assert_eq!(slice_room(44 * g, 43 * g, &stat), 30 * g);
         assert_eq!(slice_room(44 * g, 50 * g, "anon 0\n"), 0);
+    }
+
+    #[test]
+    fn psi_some_total_is_the_cumulative_stall() {
+        let text = "some avg10=8.31 avg60=6.49 avg300=10.19 total=40968855656\n\
+                    full avg10=1.76 avg60=0.76 avg300=1.54 total=4972397664\n";
+        assert_eq!(psi_some_total(text), Some(40_968_855_656));
+        assert_eq!(psi_some_total(""), None);
     }
 
     #[test]

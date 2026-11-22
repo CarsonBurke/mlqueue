@@ -71,7 +71,8 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
   - Confirm: succeeded runs and own-cap OOMs only.
   - Lower bound: a CUDA or external OOM, charged at least the declaration and never a confirmation.
   - VRAM is charged its whole declaration until one run confirms it. Memory or VRAM below 25% of the declaration is floored at 40% of it until two runs confirm.
-  - Starved: a run that peaked at 95% of its grant (18203, 18206), or averaged 80% of it. Its next grant is at least 2x and the cold default. Memory is not scaled to the default floor.
+  - Starved: a task waited for a CPU (scope cpu.pressure `some` total), or the quota throttled it, for at least 10% of the wall. Throttling alone can't be the signal, because whole-CPU grants are cpusets with no quota, and every live row shows 0 throttled time. A pool sized to its grant is not starved and converges. Older rows without the measurement fall back to 80% average use, or a peak at 95% of the grant (18203, 18206). The next grant after a starved run is at least 2x and the cold default, and memory is forecast at that grant.
+  - Only succeeded runs confirm VRAM; own-cap OOMs confirm memory only.
   - The daemon forgets stored samples of refused runs at every start, matching `learnable`. There's no schema bump, so rollback still works. On the live DB: 22977, 23010-23013, 23019, 23020.
   - mlq never sets CUDA_VISIBLE_DEVICES; 23034's "No CUDA GPUs" was its own import.
   - Known and accepted (S5): a single-threaded job is over-granted once every sixth run, when its unconstrained run leaves the five-sample window.

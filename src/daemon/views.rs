@@ -156,9 +156,16 @@ pub fn usage_warnings(usage: &Usage, forecast: Option<&Forecast>, declared: &Dec
             usage.high_events
         ));
     }
-    if usage.cpu_saturated() {
+    if usage.cpu_starved() {
+        let how = match usage.cpu_wait_usec {
+            Some(wait) if usage.wall_ms > 0 => format!(
+                "waited for a CPU {}% of its run",
+                u128::from(wait) / 10 / u128::from(usage.wall_ms)
+            ),
+            _ => "used its whole grant".to_string(),
+        };
         warnings.push(format!(
-            "used its whole grant of {} CPUs; the next grant doubles",
+            "{how} at {} CPUs; the next grant doubles",
             format_cpus(usage.cpu_granted_millis)
         ));
     }

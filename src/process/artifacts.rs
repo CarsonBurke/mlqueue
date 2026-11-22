@@ -112,6 +112,10 @@ pub struct Usage {
     pub memory_peak: u64,
     pub cpu_usage_usec: u64,
     pub cpu_throttled_usec: u64,
+    /// cpu.pressure `some` total over the run: time it had a runnable task
+    /// waiting for a CPU. `None`: not measured (no PSI, or an older runner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_wait_usec: Option<u64>,
     /// Highest rate over one sampling window (about a second).
     pub cpu_peak_millis: u32,
     pub cpu_granted_millis: u32,
@@ -131,13 +135,30 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// The run used at least 80% of its CPU grant on average: the grant,
-    /// not the job, bounded what it could show.
-    pub fn cpu_saturated(&self) -> bool {
-        let granted = u128::from(self.cpu_granted_millis) * u128::from(self.wall_ms);
-        granted > 0 && u128::from(self.cpu_usage_usec) * 1000 >= granted * 800
+    /// The grant bounded what the run could show: a runnable task waited
+    /// for a CPU (or the quota throttled it) for at least
+    /// [`STARVED_PERCENT`] of its wall. Using the whole grant is not enough:
+    /// a pool sized to the grant uses all of it at any grant, and doubling
+    /// on that ran such jobs up to the per-job maximum. Without a wait
+    /// measurement (older runners), at least 80% average use.
+    pub fn cpu_starved(&self) -> bool {
+        let wall = u128::from(self.wall_ms) * 1000;
+        if wall == 0 {
+            return false;
+        }
+        let share = |usec: u64| u128::from(usec) * 100 >= wall * u128::from(STARVED_PERCENT);
+        match self.cpu_wait_usec {
+            Some(wait) => share(wait) || share(self.cpu_throttled_usec),
+            None => {
+                let granted = u128::from(self.cpu_granted_millis) * u128::from(self.wall_ms);
+                granted > 0 && u128::from(self.cpu_usage_usec) * 1000 >= granted * 800
+            }
+        }
     }
 }
+
+/// See [`Usage::cpu_starved`].
+pub const STARVED_PERCENT: u32 = 10;
 
 /// How an attempt ran out of memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

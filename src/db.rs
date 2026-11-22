@@ -874,7 +874,7 @@ pub fn set_attempt_usage(
             vram_peak.filter(|_| learnable).map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
             learnable.then_some(usage.cpu_peak_millis),
             usage.cpu_granted_millis,
-            usage.cpu_saturated(),
+            usage.cpu_starved(),
             // Only a finished run says how long the command takes: a cancel
             // at 20 minutes would let a 10-hour job backfill as a short one.
             succeeded.then(|| i64::try_from(usage.wall_ms).unwrap_or(i64::MAX)),
@@ -924,8 +924,9 @@ pub fn resource_history(
     };
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT r.resident_peak, r.vram_peak, r.cpu_peak_millis, r.cpu_granted_millis, \
-         r.cpu_saturated, r.wall_ms, a.state = 'succeeded' OR r.oom = 'own_cap', \
-         r.oom IN ('external', 'cuda') \
+         r.cpu_saturated, r.wall_ms, a.state = 'succeeded', \
+         a.state = 'succeeded' OR r.oom = 'own_cap', r.oom IN ('external', 'cuda'), \
+         json_extract(r.usage, '$.cpuWaitUsec') IS NOT NULL \
          FROM attempt_resources r JOIN jobs j ON j.id = r.job_id \
          JOIN attempts a ON a.id = r.attempt_id \
          WHERE j.{column} = ?1 AND r.resident_peak IS NOT NULL \
@@ -939,8 +940,10 @@ pub fn resource_history(
             cpu_granted_millis: row.get::<_, Option<u32>>(3)?.unwrap_or(0),
             saturated: row.get::<_, Option<bool>>(4)?.unwrap_or(false),
             wall_ms: row.get::<_, Option<i64>>(5)?.unwrap_or(0) as u64,
-            confirms: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
-            bound: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+            succeeded: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
+            confirms: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+            bound: row.get::<_, Option<bool>>(8)?.unwrap_or(false),
+            wait_measured: row.get::<_, Option<bool>>(9)?.unwrap_or(false),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
