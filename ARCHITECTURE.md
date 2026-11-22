@@ -238,7 +238,10 @@ looked up by exact key, then similar key, then job name. The exact key is the
 argv and cwd. The similar key masks digits in paths and in seed, run and id
 flag values, but keeps batch sizes and worker counts.
 - **Memory:** the largest recent resident peak × 1.25, bounded by
-  `--memory`. A cold command gets `default_memory`. A job granted more CPUs
+  `--memory`. The declaration is also the floor until a run confirms a
+  lower peak, as for VRAM: a cold declared command is charged its
+  `--memory`, and an undeclared one `default_memory`. On 2026-11-22, 23060
+  declared 13G for a stage that peaks at 9G and was charged the 2G default. A job granted more CPUs
   than its runs had grows by the slope measured across the grants it ran at,
   or by half of proportional from a single grant, and never by more than
   proportional: weights and datasets do not grow with workers, and a
@@ -267,9 +270,11 @@ flag values, but keeps batch sizes and worker counts.
 - **VRAM:** the largest measured peak × 1.1, above or below the
   declaration: a job declared at 24 GiB that used 10 is charged 11, and one
   that used more than declared is charged that, since the card cannot be
-  capped. A command never measured is charged its `--vram` (`0`: none), or
-  `default_vram` (4G when a probe is configured) without one: two cold
-  trainers charged less than they declared share a card that holds one.
+  capped. A command never measured is charged its `--vram` (`0`: none): two
+  cold trainers charged less than they declared share a card that holds
+  one. Without a declaration it is charged `default_vram`, 0 unless set: a
+  GPU job declares. A 4G default had held CPU-only jobs (23060, 23071) off
+  a busy card.
 - **Which runs teach:** a sample is trusted over a declaration, so a wrong
   one is worse than none. Learned: runs that succeeded, and failed runs past
   the ramp (`ramp_ms`). Never learned: cancels, stall kills, and any run
@@ -309,11 +314,15 @@ most the card less twice its reserve, so a trainer learned at nearly the
 whole card runs once foreign use is within the reserve.
 
 **EASY backfill.** The head that does not fit is protected. Its shadow start
-is when, releasing running attempts in order of forecast end (start plus
-forecast wall time; unknown walls last), enough is free for it; what is left
-over then, once it is admitted, is the extra. A backfill candidate must fit
-now, and either end before the shadow start or fit in the extra, which each
-such admission then spends. So backfill never delays the head beyond what
+is when, releasing running attempts in order of their end, enough is free
+for it; what is left over then, once it is admitted, is the extra. An end is
+the start plus the forecast wall, or the time limit with its kill grace if
+that is sooner: the runner enforces a limit, so it bounds what a forecast
+only estimates. Unknown ends come last and, being in no known order,
+release smallest first, so the extra is the least it could be. A backfill
+candidate must fit now, and either end before the shadow start (its wall
+bounded the same way, so a time-limited job with no history qualifies) or
+fit in the extra, which each such admission then spends. So backfill never delays the head beyond what
 the forecasts imply, and leaves open whatever the head does not need: a head
 short only on VRAM does not hold memory or CPUs from CPU-only jobs. No timer
 ends backfill. Two kinds of head are passed over instead of protected, and

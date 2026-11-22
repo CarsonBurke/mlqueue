@@ -86,6 +86,12 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
   - Pressure episodes are hysteretic: one ends only after 60 s continuously below every threshold. Desktop io-full at 20.2-21.1% against 20 had halved the window at each crossing, and held it at 1. The 20% threshold is unchanged. Every back-off within an episode still marks the ramps it lands in, so they don't grow the window.
   - Tiny jobs bypass the window and don't count in it: at most 1 GiB, known from a `--memory` cap or a confirmed learned peak; at most one CPU; VRAM declared 0 or confirmed none. Cold jobs never qualify. They still pass the pressure gate and the fit, and don't start while a reservation is active.
   - The app.slice io-full driver (one-minute sample, 2026-11-22) is desktop work, not a job; mlqueue.slice did under 0.2 MB/s.
+- **Charges (after a6253ca):**
+  - `set-resources` on a queued job is forecast again. The daemon had cached the forecast from submit: 23060 kept 8 CPUs and 4G of VRAM after `--cpus 6 --vram 0`, and waited for CPUs.
+  - On a running job, `--memory`/`--vram` lower its attempt's charge (never raise; an event `charge_lowered` logs from/to). The cpuset and MemoryMax stay; the fit still charges at least the measured use. For 23022: 13G declared, 1.3G used. A follow-up: after a grace period, charge measured peak × 1.25 for a job whose history shows the declaration is loose.
+  - `default_vram` is now 0: an undeclared job with no measured VRAM is charged none.
+  - A memory declaration is the forecast floor until a run confirms a lower peak (23060: 13G declared, charged the 2G default). A cold declaration above three quarters of the host's memory now waits for an idle queue (`needs_idle_queue`).
+  - EASY backfill bounds ends by time limits plus the kill grace, for running attempts and candidates alike. Unknown ends release smallest first. A backfill candidate's reason now names the fit's blocker, e.g. `backfill_window_open: job N (waiting_for_vram)`.
 - **follow (32a4245):** it reconnects across daemon restarts for `--reconnect-timeout` (5m), then exits 200 ("daemon gone"); otherwise it exits only on a terminal state.
 - **Regression tests:**
   - rt9-rt12 fail on 62b1558.

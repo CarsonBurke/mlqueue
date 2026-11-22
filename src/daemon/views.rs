@@ -213,6 +213,12 @@ fn eligibility_reason(
         (Some(reason), Some(blocker)) if reason == "protected_drain" => {
             Some(format!("protected_drain: {}", blocker.code()))
         }
+        // A backfill candidate's own reason: what the fit refused it on.
+        (Some(reason), Some(blocker))
+            if reason.starts_with("backfill_window_open") || reason.starts_with("backfill_eligible") =>
+        {
+            Some(format!("{reason} ({})", blocker.code()))
+        }
         (reason, _) => reason,
     })
 }

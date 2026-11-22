@@ -176,6 +176,10 @@ enum Command {
         json: bool,
     },
     /// Change a queued or held job's resource declarations. `none` clears one.
+    ///
+    /// On a running job, `--memory` and `--vram` lower what admission
+    /// charges its attempt (never raise it); its cpuset and memory limit
+    /// stay as it started, and later attempts get the new declaration.
     SetResources {
         job: JobId,
         /// Hard memory cap (e.g. 6G): the attempt's MemoryMax.

@@ -489,17 +489,37 @@ pub fn learnable(usage: &Usage, ending: Ending, ramp_ms: u64) -> bool {
     }
 }
 
-/// Build the controller's view of one leased attempt.
+/// Slack past a time limit and its kill grace, for the runner's poll and
+/// the scope's teardown.
+const DEADLINE_SLACK_MS: u64 = 5_000;
+
+/// The longest a command may run: its time limit, the SIGTERM grace that
+/// follows it, and slack. The runner enforces it, so unlike a forecast wall
+/// it is a bound.
+pub fn bounded_wall(time_limit_ms: Option<i64>, grace_ms: u64) -> Option<u64> {
+    time_limit_ms
+        .and_then(|limit| u64::try_from(limit).ok())
+        .map(|limit| limit.saturating_add(grace_ms).saturating_add(DEADLINE_SLACK_MS))
+}
+
+/// Build the controller's view of one leased attempt. `bound_ms` is
+/// [`bounded_wall`] of its time limit: it ends by then at the latest.
+#[allow(clippy::too_many_arguments)]
 pub fn running(
     attempt: AttemptId,
     forecast: Option<Forecast>,
     started_at: Option<i64>,
     usage: Option<&Usage>,
     vram: Option<u64>,
+    bound_ms: Option<u64>,
     ramp_ms: u64,
     now: i64,
 ) -> Running {
     let forecast = forecast.map(demand).unwrap_or_default();
+    let wall = match (forecast.wall_ms, bound_ms) {
+        (Some(wall), Some(bound)) => Some(wall.min(bound)),
+        (wall, bound) => wall.or(bound),
+    };
     Running {
         attempt_id: attempt,
         forecast,
@@ -507,7 +527,7 @@ pub fn running(
         vram,
         // A tiny job's ramp cannot surprise anyone: it is not in the window.
         ramping: !forecast.tiny && started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64),
-        ends_at: started_at.zip(forecast.wall_ms).map(|(at, wall)| {
+        ends_at: started_at.zip(wall).map(|(at, wall)| {
             at.saturating_add(i64::try_from(wall).unwrap_or(i64::MAX))
         }),
     }
@@ -662,6 +682,20 @@ mod tests {
         adm
     }
 
+    /// A time limit bounds when an attempt ends, with its kill grace; a
+    /// forecast wall within it still decides.
+    #[test]
+    fn a_time_limit_bounds_the_end_of_a_running_attempt() {
+        let bound = bounded_wall(Some(900_000), 30_000);
+        assert_eq!(bound, Some(935_000));
+        let forecast = resources::forecast(&resources::Declared::default(), &[], &[], &resources::ForecastPolicy::default());
+        let end = |forecast: Forecast, bound| running(1, Some(forecast), Some(1_000), None, None, bound, 30_000, 2_000).ends_at;
+        assert_eq!(end(forecast, None), None);
+        assert_eq!(end(forecast, bound), Some(936_000));
+        let short = Forecast { wall_ms: Some(60_000), ..forecast };
+        assert_eq!(end(short, bound), Some(61_000));
+    }
+
     /// A tiny job holds no ramp-window slot, even just started.
     #[test]
     fn a_tiny_job_is_never_ramping() {
@@ -673,7 +707,7 @@ mod tests {
         };
         let forecast = resources::forecast(&declared, &[], &[], &resources::ForecastPolicy::default());
         assert!(forecast.tiny);
-        let just_started = |forecast| running(1, Some(forecast), Some(0), None, None, 30_000, 1_000).ramping;
+        let just_started = |forecast| running(1, Some(forecast), Some(0), None, None, None, 30_000, 1_000).ramping;
         assert!(!just_started(forecast));
         assert!(just_started(Forecast { tiny: false, ..forecast }));
     }

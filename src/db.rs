@@ -814,6 +814,16 @@ pub fn insert_attempt_resources(
     Ok(())
 }
 
+/// Replace a live attempt's charge: what admission holds for it. Its scope
+/// limits and cpuset are unchanged.
+pub fn set_attempt_forecast(conn: &Connection, attempt: AttemptId, forecast: &Forecast) -> Result<()> {
+    conn.execute(
+        "UPDATE attempt_resources SET forecast = ?2 WHERE attempt_id = ?1",
+        params![attempt, serde_json::to_string(forecast)?],
+    )?;
+    Ok(())
+}
+
 pub fn attempt_resources(conn: &Connection, attempt: AttemptId) -> Result<Option<AttemptResourcesRow>> {
     Ok(query_row_cached(
         conn,

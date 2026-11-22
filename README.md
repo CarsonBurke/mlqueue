@@ -72,6 +72,7 @@ mlq submit --vram 20G -- python finetune.py   # charged until VRAM is measured
 mlq submit --vram 0 -- python featurize.py    # uses no VRAM
 mlq submit --stall-timeout 1h -- python crawl.py
 mlq set-resources 42 --memory none --cpus 4
+mlq set-resources 43 --vram 2G                # running: lower a loose charge
 ```
 
 An attempt using under 1% of a CPU, with no output, no I/O and no GPU use,

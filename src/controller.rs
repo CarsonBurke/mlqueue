@@ -571,15 +571,44 @@ impl Fit for ResourceFit<'_> {
         // count cap), so no end time bounds its start.
         let mut start = None;
         if !fits(memory, cpu, vram) {
-            for release in &self.releases {
+            let (known, unknown) = self.releases.split_at(
+                self.releases.partition_point(|release| release.ends_at != i64::MAX),
+            );
+            let mut fitted = false;
+            for release in known {
                 memory += release.memory;
                 cpu += release.cpu;
                 if let Some(free) = &mut vram {
                     *free += release.vram;
                 }
                 if fits(memory, cpu, vram) {
-                    start = (release.ends_at != i64::MAX).then_some(release.ends_at);
+                    start = Some(release.ends_at);
+                    fitted = true;
                     break;
+                }
+            }
+            // Which attempt with no known end finishes first is anyone's
+            // guess, and crediting the wrong one lets backfill take room the
+            // head needs. Whichever k of them end, they free at least the k
+            // smallest of each dimension: that is credited, so the extra is
+            // the least the head could have left over.
+            if !fitted {
+                let ascending = |mut values: Vec<i128>| {
+                    values.sort_unstable();
+                    values
+                };
+                let memories = ascending(unknown.iter().map(|r| r.memory).collect());
+                let cpus = ascending(unknown.iter().map(|r| i128::from(r.cpu)).collect());
+                let vrams = ascending(unknown.iter().map(|r| r.vram).collect());
+                for k in 0..unknown.len() {
+                    memory += memories[k];
+                    cpu += i64::try_from(cpus[k]).unwrap_or(i64::MAX);
+                    if let Some(free) = &mut vram {
+                        *free += vrams[k];
+                    }
+                    if fits(memory, cpu, vram) {
+                        break;
+                    }
                 }
             }
         }
@@ -959,6 +988,64 @@ mod tests {
         let mut fit = ResourceFit::new(&host(8), &limits(), &[], &demands, 8);
         assert!(!fit.fits(&[u32::MAX], &cand(1, u32::MAX)));
         assert_eq!(fit.waits[&1], Blocker::WaitingForMemory);
+    }
+
+    /// 23071 (2 CPUs, 15-min limit) sat behind 23060 (8 CPUs, 7 free).
+    /// A wall bounded by a time limit that ends before the protected job's
+    /// start backfills. With no end known, the head's leftover is judged
+    /// at the smallest releases, whichever ends first.
+    #[test]
+    fn a_time_limited_job_backfills_before_the_protected_start() {
+        let mut head = demand(2, 8);
+        head.vram = 0;
+        let quick = Demand { wall_ms: Some(15 * 60_000), ..demand(2, 2) };
+        let demands = BTreeMap::from([(1, head), (2, quick), (3, demand(2, 2))]);
+        let hour = 3_600_000;
+        // The 1-CPU attempt ends first, at the hour; the head fits then
+        // with nothing to spare.
+        let run = |bounded: bool| {
+            [(100, 4), (101, 1), (102, 4), (103, 4)].map(|(attempt, cpus)| Running {
+                ends_at: bounded.then_some(if cpus == 1 { hour } else { 2 * hour }),
+                ..running(attempt, demand(1, cpus), 1)
+            })
+        };
+        let eligible = [cand(1, u32::MAX), cand(2, u32::MAX), cand(3, u32::MAX)];
+        let active: Vec<_> = (100..104).map(lease).collect();
+        let bounded = run(true);
+        let mut fit = ResourceFit::new(&host(40), &limits(), &bounded, &demands, 8).at(0);
+        let outcome = plan_pass_with(&active, &eligible, None, &mut fit);
+        assert_eq!(starts(&outcome), vec![2], "ends in the shadow; 3 has no bound");
+        assert_eq!(fit.waits[&3], Blocker::WaitingForCpus);
+        // No end known: the head is judged at the smallest release, the
+        // same 1-CPU one, so a job without a bound still waits.
+        let unbounded = run(false);
+        let mut fit = ResourceFit::new(&host(40), &limits(), &unbounded, &demands, 8).at(0);
+        let outcome = plan_pass_with(&active, &eligible, None, &mut fit);
+        assert!(starts(&outcome).is_empty());
+        assert_eq!(fit.waits[&2], Blocker::WaitingForCpus);
+    }
+
+    /// Red team: releases with no known end, A (1 CPU, 20G) and B (2 CPUs,
+    /// 1G), and a head short one CPU. Crediting A first left 40G of extra;
+    /// if B ended first a 25G backfill would leave the head 6G of the 10 it
+    /// needs. Each dimension is credited its least: 1G, so 21G of extra.
+    #[test]
+    fn unknown_ends_credit_the_least_of_each_dimension() {
+        let busy = [
+            running(100, demand(20, 1), 20),
+            running(101, demand(1, 2), 1),
+            running(102, demand(1, 16), 1),
+        ];
+        let leases = [lease(100), lease(101), lease(102)];
+        let demands = BTreeMap::from([(1, demand(10, 2)), (2, demand(25, 0)), (3, demand(20, 0))]);
+        let mut h = host(38);
+        h.mem_total = 64 * GIB;
+        let eligible = [cand(1, u32::MAX), cand(2, u32::MAX), cand(3, u32::MAX)];
+        let mut fit = ResourceFit::new(&h, &limits(), &busy, &demands, 8);
+        let outcome = plan_pass_with(&leases, &eligible, None, &mut fit);
+        assert_eq!(fit.waits[&1], Blocker::WaitingForCpus);
+        assert_eq!(fit.waits[&2], Blocker::WaitingForMemory);
+        assert_eq!(starts(&outcome), vec![3], "20G fits in the 21 the head surely leaves");
     }
 
     #[test]

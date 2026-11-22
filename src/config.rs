@@ -127,7 +127,7 @@ impl Default for Admission {
             default_memory: Size(2 * resources::GIB),
             vram_probe: None,
             vram_reserve: Size(3 * resources::GIB),
-            default_vram: Size(4 * resources::GIB),
+            default_vram: Size(0),
             ramp_ms: 30_000,
             initial_window: 2,
             max_window: 8,

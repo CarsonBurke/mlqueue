@@ -32,7 +32,7 @@ use crate::protocol::{
     self, DaemonStatusView, ErrorBody, JobUpdateView, LogPathsView, Op, Reply, Request, ResolveAs,
     Response, SubmitParams, error_codes,
 };
-use crate::scheduler::{self, ReservationSnapshot};
+use crate::scheduler::{self, Fit, ReservationSnapshot};
 
 use super::admission::{self, Admission};
 use super::views;
@@ -602,6 +602,14 @@ impl Coordinator {
             tx.commit().map_err(ApiError::from)?;
             (reply, actions)
         };
+        // A forecast is made from the declaration: a changed one is
+        // forecast again (23060, 23071: declared `--vram 0` after submit,
+        // still charged the 4G cold default, and waited for VRAM).
+        if let Op::SetResources { job, .. } = op
+            && let Some(adm) = &mut self.admission
+        {
+            adm.forget(*job);
+        }
         for action in actions {
             self.perform(action);
         }
@@ -1966,12 +1974,18 @@ impl Coordinator {
                 .command_started_at
                 .filter(|started| *started < probe_at)
                 .map(|_| vram_used.get(attempt_id).copied().unwrap_or(0));
+            // A quarantined attempt has no runner to enforce its limit.
+            let time_limit = match row.state {
+                AttemptState::Quarantined => None,
+                _ => db::job_time_limit(conn, row.job_id)?.and_then(|(limit, _)| limit),
+            };
             running.push(admission::running(
                 *attempt_id,
                 resources.forecast,
                 row.command_started_at,
                 usage.as_ref(),
                 vram,
+                admission::bounded_wall(time_limit, config.cancel_grace_ms),
                 config.admission.ramp_ms,
                 now,
             ));
@@ -2038,7 +2052,15 @@ impl Coordinator {
                     adm.forecast(conn, config, &job)?
                 }
             };
-            demands.insert(candidate.job_id, admission::demand(forecast));
+            let mut demand = admission::demand(forecast);
+            // A time limit bounds the wall the forecast only estimates, so a
+            // job limited to end before the protected job's start backfills
+            // even with no history.
+            let limit = db::job_time_limit(conn, candidate.job_id)?.and_then(|(limit, _)| limit);
+            if let Some(bound) = admission::bounded_wall(limit, config.cancel_grace_ms) {
+                demand.wall_ms = Some(demand.wall_ms.map_or(bound, |wall| wall.min(bound)));
+            }
+            demands.insert(candidate.job_id, demand);
         }
         let budget = adm.window.budget(ramping.len());
         if budget == 0 {
@@ -2056,21 +2078,32 @@ impl Coordinator {
                 view.gate = Some(reason.clone());
             }
             adm.gate = Some((Blocker::RampLimit, reason));
-            // Tiny jobs start outside the window, in their own order, with
-            // no reservation made for them: the window holds the others,
-            // not resources. Beside a protected job they wait, since only
-            // the full pass keeps its shadow.
-            let tiny: Vec<scheduler::Candidate> = eligible
-                .iter()
-                .filter(|candidate| demands.get(&candidate.job_id).is_some_and(|d| d.tiny))
-                .cloned()
-                .collect();
-            if tiny.is_empty() || snapshot.is_some() {
+            // Tiny jobs start outside the window, in queue order, each if it
+            // fits: the window holds the others, not resources. None is
+            // protected or bypasses anyone, so this makes no reservation
+            // (one in force keeps its shadow: beside it they wait), and
+            // only those at the head's priority start, so a stream of
+            // lower-priority tiny jobs cannot eat what the head will need.
+            if snapshot.is_some() {
                 return Ok(None);
             }
+            let head_priority = eligible[0].priority;
             let mut fit = ResourceFit::new(&host, &limits, &running, &demands, u32::MAX).at(now);
-            let mut outcome = scheduler::plan_pass_with(active, &tiny, None, &mut fit);
-            outcome.create_reservation = None;
+            let mut limits_held: Vec<u32> = active.iter().map(|lease| lease.limit).collect();
+            let mut outcome = scheduler::PassOutcome::default();
+            for candidate in eligible.iter().filter(|candidate| {
+                candidate.priority >= head_priority
+                    && demands.get(&candidate.job_id).is_some_and(|d| d.tiny)
+            }) {
+                if fit.fits(&limits_held, candidate) {
+                    fit.admit(candidate);
+                    limits_held.push(candidate.limit);
+                    outcome.starts.push(scheduler::Start {
+                        job_id: candidate.job_id,
+                        bypasses: None,
+                    });
+                }
+            }
             return Ok((!outcome.starts.is_empty()).then_some(outcome));
         }
         adm.gate = None;
@@ -2374,6 +2407,72 @@ fn invalidate_reservation_if_protected(
     Ok(())
 }
 
+/// An operator's lower charge for a running job: admission holds the new
+/// value for its live attempt from the next pass, and later attempts are
+/// declared it. Only memory and VRAM, and only down: the cpuset and the
+/// scope's memory limit stay as the attempt started with them, and the fit
+/// still charges at least what the attempt is measured holding. 23022
+/// declared 13G of VRAM, used 1.3G, and held ten GPU jobs for its run.
+fn lower_running_charge(
+    tx: &Transaction<'_>,
+    row: &db::JobRow,
+    change: &crate::resources::Declared,
+) -> ApiResult<()> {
+    let invalid = |message: String| Err(ApiError::new(error_codes::INVALID_ARGUMENT, message));
+    if change.cpu_millis.is_some() || change.stall_timeout_ms.is_some() {
+        return invalid(format!(
+            "job {} is {}: only --memory and --vram can change while it runs \
+             (its attempt keeps the CPUs and stall window it started with)",
+            row.id, row.state
+        ));
+    }
+    // `none` (memory 0, VRAM the clear sentinel) names no charge to hold.
+    if change.memory_bytes == Some(0) || change.vram_bytes == Some(crate::resources::VRAM_CLEAR) {
+        return invalid(format!("job {} is {}: a running charge needs a size, not none", row.id, row.state));
+    }
+    let Some(attempt) = db::live_attempt_for_job(tx, row.id)? else {
+        return Ok(());
+    };
+    let Some(mut forecast) = db::attempt_resources(tx, attempt.id)?.and_then(|r| r.forecast) else {
+        // Count admission: nothing is charged, so only the declaration changes.
+        return Ok(());
+    };
+    let before = forecast;
+    let lower = |current: &mut u64, new: Option<u64>, flag: &str| -> ApiResult<()> {
+        match new {
+            Some(new) if new > *current => invalid(format!(
+                "job {} runs charged {flag} {}; a running charge can only be lowered",
+                row.id,
+                crate::resources::format_bytes(*current)
+            )),
+            Some(new) => {
+                *current = new;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    };
+    lower(&mut forecast.memory_bytes, change.memory_bytes, "--memory")?;
+    lower(&mut forecast.vram_bytes, change.vram_bytes, "--vram")?;
+    forecast.memory_floor = forecast.memory_floor.min(forecast.memory_bytes);
+    db::set_attempt_forecast(tx, attempt.id, &forecast)?;
+    db::append_event(
+        tx,
+        Some(row.id),
+        Some(attempt.id),
+        "charge_lowered",
+        "client",
+        Some(
+            &json!({
+                "memoryBytes": { "from": before.memory_bytes, "to": forecast.memory_bytes },
+                "vramBytes": { "from": before.vram_bytes, "to": forecast.vram_bytes },
+            })
+            .to_string(),
+        ),
+    )?;
+    Ok(())
+}
+
 fn job_reply(tx: &Transaction<'_>, paths: &Paths, job: JobId) -> ApiResult<Reply> {
     let row = db::job_row(tx, job)?.ok_or_else(|| api_not_found(job))?;
     Ok(Reply::Job {
@@ -2391,16 +2490,6 @@ fn apply_mutation(
     match op {
         Op::SetResources { job, resources } => {
             let row = db::job_row(tx, *job)?.ok_or_else(|| api_not_found(*job))?;
-            if !matches!(row.state, JobState::Queued | JobState::Held) {
-                return Err(ApiError::new(
-                    error_codes::INVALID_STATE,
-                    format!(
-                        "resources can only change while a job waits; job {} is {} \
-                         (a running attempt keeps the grant it started with)",
-                        row.id, row.state
-                    ),
-                ));
-            }
             if resources.is_empty() {
                 return Err(ApiError::new(
                     error_codes::INVALID_ARGUMENT,
@@ -2408,6 +2497,14 @@ fn apply_mutation(
                 ));
             }
             validate_resources(resources, true)?;
+            if matches!(row.state, JobState::Starting | JobState::Running) {
+                lower_running_charge(tx, &row, resources)?;
+            } else if !matches!(row.state, JobState::Queued | JobState::Held) {
+                return Err(ApiError::new(
+                    error_codes::INVALID_STATE,
+                    format!("resources can only change while a job waits or runs; job {} is {}", row.id, row.state),
+                ));
+            }
             invalidate_reservation_if_protected(
                 tx,
                 row.id,

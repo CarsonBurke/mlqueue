@@ -157,9 +157,10 @@ pub struct ForecastPolicy {
     pub max_cpu_millis: u32,
     /// Margin over the largest measured peak, per mille (1250 = 1.25x).
     pub memory_margin_permille: u32,
-    /// VRAM charged to a command whose history never had its VRAM
-    /// measured: a cold command may be a GPU job, and the card cannot be
-    /// capped. Zero when no probe measures VRAM.
+    /// VRAM charged to an undeclared command whose history never had its
+    /// VRAM measured. Zero by default: a GPU job declares `--vram`, and a
+    /// guess charged to every CPU job held them off a busy card (23060,
+    /// 23071). Always zero when no probe measures VRAM.
     pub default_vram: u64,
 }
 
@@ -313,12 +314,18 @@ pub fn forecast(
     // with it, whatever lifted it.
     let learned_memory = memory_at_grant(samples, cpu_millis, policy.memory_margin_permille)
         .filter(|&peak| peak > 0);
-    let (memory_bytes, memory_basis) = match learned_memory {
-        Some(peak) => (
+    // The declaration is the floor until a run confirms a lower peak, as
+    // for VRAM: a run that failed, was cut short, or never reached its
+    // largest stage measures less than the job needs. 23060 declared 13G
+    // for a stage that peaks at 9G and was charged the 2G cold default.
+    let (memory_bytes, memory_basis) = match (learned_memory, declared.memory_bytes) {
+        (Some(_), Some(cap)) if confirming == 0 => (cap, Basis::Declared),
+        (Some(peak), _) => (
             unconfirmed_floor(peak.max(64 * MIB), declared.memory_bytes, confirming),
             learned,
         ),
-        None => (policy.default_memory, Basis::Default),
+        (None, Some(cap)) => (cap, Basis::Declared),
+        (None, None) => (policy.default_memory, Basis::Default),
     };
     let memory_floor = learned_memory.map_or(0, |peak| {
         (u128::from(peak) * 1000 / u128::from(policy.memory_margin_permille.max(1000))) as u64
@@ -668,25 +675,55 @@ mod tests {
         assert_eq!(f.wall_ms, Some(60_000));
     }
 
+    /// 23060 declared 13G for a stage that peaks at 9G, and was charged the
+    /// 2G default. The declaration is the floor until runs confirm lower.
     #[test]
-    fn a_declaration_alone_never_becomes_the_forecast() {
-        // A 40 GiB guess with no history is admitted at the optimistic
-        // default; the cap only enforces.
+    fn a_declaration_is_the_floor_until_runs_confirm_lower() {
         let declared = Declared {
-            memory_bytes: Some(40 * GIB),
+            memory_bytes: Some(13 * GIB),
             ..Declared::default()
         };
-        let f = forecast(&declared, &[], &[], &ForecastPolicy::default());
-        assert_eq!(f.memory_bytes, 2 * GIB);
-        assert_eq!(f.memory_basis, Basis::Default);
-        // A cap below the default bounds it.
-        let declared = Declared {
-            memory_bytes: Some(GIB),
-            ..Declared::default()
+        let policy = ForecastPolicy::default();
+        let f = forecast(&declared, &[], &[], &policy);
+        assert_eq!((f.memory_bytes, f.memory_basis), (13 * GIB, Basis::Declared), "cold");
+        // A run that did not confirm (it failed before its big stage) says
+        // nothing lower: still the declaration.
+        let early = Sample {
+            succeeded: false,
+            confirms: false,
+            ..sample(1)
         };
-        let f = forecast(&declared, &[], &[], &ForecastPolicy::default());
-        assert_eq!(f.memory_bytes, GIB);
-        assert_eq!(f.memory_basis, Basis::Declared);
+        assert_eq!(forecast(&declared, &[early], &[], &policy).memory_bytes, 13 * GIB);
+        // A confirmed 4G peak is charged with margin: 5G.
+        assert_eq!(forecast(&declared, &[sample(4)], &[], &policy).memory_bytes, 5 * GIB);
+        // A confirmed 1G peak, under a quarter of the declaration, is
+        // floored at 40% of it until a second run confirms.
+        let floored = forecast(&declared, &[sample(1)], &[], &policy).memory_bytes;
+        assert_eq!(floored, scaled(13 * GIB, UNCONFIRMED_FLOOR_PERMILLE));
+        let confirmed = forecast(&declared, &[sample(1), sample(1)], &[], &policy).memory_bytes;
+        assert_eq!(confirmed, GIB * 5 / 4);
+        // Undeclared and cold: the default.
+        let f = forecast(&Declared::default(), &[], &[], &policy);
+        assert_eq!((f.memory_bytes, f.memory_basis), (2 * GIB, Basis::Default));
+    }
+
+    /// 23060 and 23071, CPU-only and undeclared, were charged a 4G VRAM
+    /// guess and held off a busy card. A GPU job declares.
+    #[test]
+    fn an_undeclared_cold_job_is_charged_no_vram_by_default() {
+        let f = forecast(&Declared::default(), &[], &[], &ForecastPolicy::default());
+        assert_eq!(f.vram_bytes, 0);
+        let config = crate::config::Admission {
+            vram_probe: Some("nvidia-smi".into()),
+            ..crate::config::Admission::default()
+        };
+        assert_eq!(config.forecast_policy().default_vram, 0);
+        // A command whose history measured VRAM is charged that.
+        let gpu = Sample {
+            vram_peak: Some(10 * GIB),
+            ..sample(1)
+        };
+        assert_eq!(forecast(&Declared::default(), &[gpu], &[], &ForecastPolicy::default()).vram_bytes, 11 * GIB);
     }
 
     #[test]
