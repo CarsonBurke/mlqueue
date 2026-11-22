@@ -243,14 +243,30 @@ flag values, but keeps batch sizes and worker counts.
   or by half of proportional from a single grant, and never by more than
   proportional: weights and datasets do not grow with workers, and a
   saturated job's doubling grant must not compound its memory forecast.
-- **CPU:** the measured peak rounded up, doubled when the last run used its
-  whole grant on average, and clamped to `max_job_cpus`. `--cpus` replaces it.
+- **CPU:** the largest peak of runs that did not use their whole grant on
+  average, rounded up. A run that did (saturated) only says the job wanted
+  more: unless a run at a larger grant was unsaturated, the grant is at least
+  twice the saturated one and at least the cold default, so a grant the job
+  was starved at never sizes the next one down. Clamped to `max_job_cpus`;
+  `--cpus` replaces it. A single-threaded job settles at one CPU.
+- **Unconfirmed runs:** a learned memory or VRAM value below 25% of the
+  job's declaration, from fewer than two runs, is charged at least 40% of
+  the declaration (as casmi's cpujob floor does) until a second run agrees.
 - **VRAM:** the largest measured peak × 1.1, above or below the
   declaration: a job declared at 24 GiB that used 10 is charged 11, and one
   that used more than declared is charged that, since the card cannot be
   capped. A command never measured is charged its `--vram` (`0`: none), or
   `default_vram` (4G when a probe is configured) without one: two cold
   trainers charged less than they declared share a card that holds one.
+- **Which runs teach:** a sample is trusted over a declaration, so a wrong
+  one is worse than none. Learned: runs that succeeded, and failed runs past
+  the ramp (`ramp_ms`). Never learned: cancels, stall kills, and any run
+  that averaged under 5% of a CPU over its wall, which was mostly waiting.
+  An OOM always teaches its peak. On 2026-11-22, wrapper waiters cancelled
+  after ten minutes had taught their command 40 MB, no VRAM and a tenth of
+  a CPU; the resubmits, declared at 24G of VRAM, were charged none, started
+  beside two trainers, and hit CUDA OOM. The daemon forgets such samples
+  that older versions stored, at every start.
 - **VRAM learning:** each pass, every GPU process the probe lists is
   attributed by its cgroup, a cgroup an attempt's descendants escaped into,
   or its ancestry, so a trainer a wrapper put in a scope of its own is
@@ -303,8 +319,18 @@ admit.
 
 Before any fit, a pass starts nothing when any of these holds:
 - **pressure:** PSI avg10 crossed its threshold on the desktop cgroups
-  (`session.slice`, `app.slice`) or memory-full on the jobs slice. Host-wide
-  PSI is not used, because jobs throttling at their own limits inflate it.
+  (`session.slice`, `app.slice`), or jobs memory-full did. Host-wide PSI is
+  not used, because jobs throttling at their own limits inflate it. For the
+  same reason, jobs memory-full is the worst attempt scope that is not at
+  its own limit. A scope is at its limit when it is within 5% of its
+  memory.high or memory.max, or when its memory.events high or max count
+  climbed since the last reading; either is held for 30 s while avg10
+  decays. The slice's own memory-full counts only when the slice is within
+  5% of its MemoryMax, where every job reclaims. On 2026-11-22, one job
+  thrashing at an under-declared 3G cap pushed the slice to 75-91% full and
+  held every start while the host had 25 GB free. `mlq status` names such
+  jobs: `job N is thrashing at its memory cap (memory full X%): raise
+  --memory`.
 - **ramp_limit:** the slow-start window is full of ramping attempts.
 - **legacy_drain:** attempts started before scopes still hold leases. Their
   use says nothing about what a wrapper inside them may claim later.
