@@ -513,11 +513,18 @@ pub fn start_scope(spec: &ScopeSpec, pid: u32) -> io::Result<String> {
     loop {
         match process_cgroup(pid as i32) {
             Some(path) if path.ends_with(&wanted) => {
+                // A drop-in can move a scope elsewhere (this host sends
+                // `run-*` scopes to agents.slice). The slice's limits are
+                // what bound all jobs together, so a scope outside it must
+                // not run the command.
                 if !path.contains(&format!("/{}/", spec.slice)) {
-                    // A drop-in moved it elsewhere: its limits still apply,
-                    // but the slice-wide limits do not. Reported, not fatal.
-                    tracing::warn!("scope {} landed in {path}, not {}", spec.unit, spec.slice);
+                    stop_unit(&spec.unit);
+                    return Err(io::Error::other(format!(
+                        "scope {} landed in {path}, outside {}",
+                        spec.unit, spec.slice
+                    )));
                 }
+                verify_limits(spec, &path)?;
                 return Ok(path);
             }
             Some(_) if std::time::Instant::now() < deadline => {
@@ -531,6 +538,38 @@ pub fn start_scope(spec: &ScopeSpec, pid: u32) -> io::Result<String> {
             }
         }
     }
+}
+
+/// Read back what the kernel enforces: a limit systemd silently dropped
+/// would otherwise go unnoticed until the job outgrew it.
+fn verify_limits(spec: &ScopeSpec, path: &str) -> io::Result<()> {
+    let dir = absolute(path);
+    if let Some(max) = spec.memory_max {
+        let applied = fs::read_to_string(dir.join("memory.max"))?;
+        // The kernel rounds limits down to whole pages.
+        let applied: u64 = applied.trim().parse().unwrap_or(u64::MAX);
+        if applied > max || max - applied >= 1 << 16 {
+            return Err(io::Error::other(format!(
+                "{path}: memory.max is {applied}, wanted {max}"
+            )));
+        }
+    }
+    if !spec.cpus.is_empty()
+        && let Ok(text) = fs::read_to_string(dir.join("cpuset.cpus"))
+        && parse_cpu_list(text.trim()).is_some_and(|mut cpus| {
+            cpus.sort_unstable();
+            let mut wanted = spec.cpus.clone();
+            wanted.sort_unstable();
+            cpus != wanted
+        })
+    {
+        return Err(io::Error::other(format!(
+            "{path}: cpuset.cpus is {}, wanted {}",
+            text.trim(),
+            format_cpu_list(&spec.cpus)
+        )));
+    }
+    Ok(())
 }
 
 pub fn stop_unit(unit: &str) {

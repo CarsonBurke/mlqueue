@@ -29,6 +29,10 @@ pub const LIMIT_FILE: &str = "limit.json";
 /// Written once, when a supervisor commits to timeout termination.
 pub const TIMEOUT_FILE: &str = "timeout.json";
 pub const RESULT_FILE: &str = "result.json";
+/// The runner's latest measurement of the attempt's cgroup, rewritten in
+/// place about once a second. Not fsynced: it is telemetry, and the final
+/// figures are in `result.json`.
+pub const USAGE_FILE: &str = "usage.json";
 pub const RUNNER_LOCK_FILE: &str = "runner.lock";
 pub const RUNNER_LOG_FILE: &str = "runner.log";
 pub const STDOUT_LOG_FILE: &str = "stdout.log";
@@ -56,6 +60,63 @@ pub struct CommandFile {
     /// The job's cooperative-yield contract; absent for jobs that did not opt in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yield_policy: Option<YieldPolicy>,
+    /// Run the command in this transient scope. Absent without
+    /// `isolation.scopes`, and on artifacts that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::process::cgroup::ScopeSpec>,
+    /// How long after exec the attempt counts as ramping.
+    #[serde(default)]
+    pub ramp_ms: u64,
+}
+
+/// What the runner measured of an attempt: its scope plus any cgroup a
+/// descendant escaped into.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    /// Resident memory now and at peak: memory.current less page cache.
+    pub resident: u64,
+    pub resident_peak: u64,
+    pub anon_peak: u64,
+    /// memory.peak: the kernel's high-water mark, page cache included.
+    pub memory_peak: u64,
+    pub cpu_usage_usec: u64,
+    pub cpu_throttled_usec: u64,
+    /// Highest rate over one sampling window (about a second).
+    pub cpu_peak_millis: u32,
+    pub cpu_granted_millis: u32,
+    pub high_events: u64,
+    pub max_events: u64,
+    pub oom_kills: u64,
+    pub own_limit_ooms: u64,
+    pub wall_ms: u64,
+    /// Cgroups descendants escaped into, charged to this attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escaped: Vec<String>,
+    pub sampled_at: i64,
+}
+
+impl Usage {
+    /// The run used at least 80% of its CPU grant on average: the grant,
+    /// not the job, bounded what it could show.
+    pub fn cpu_saturated(&self) -> bool {
+        let granted = u128::from(self.cpu_granted_millis) * u128::from(self.wall_ms);
+        granted > 0 && u128::from(self.cpu_usage_usec) * 1000 >= granted * 800
+    }
+}
+
+/// How an attempt ran out of memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OomKind {
+    /// The kernel killed it at its own `--memory` cap.
+    OwnCap,
+    /// Killed by an OOM its own cap did not cause: the jobs slice or the
+    /// host ran out. Another job's growth, not this job's fault.
+    External,
+    /// The command reported CUDA running out of memory. The card cannot be
+    /// partitioned, so this is contention, like `External`.
+    Cuda,
 }
 
 /// Upgradable wall-clock limit for an attempt that is already supervised.
@@ -107,6 +168,11 @@ pub struct ExecFile {
     /// Wall-clock spawn timestamp for daemon-side orphan deadline recovery.
     #[serde(default)]
     pub started_at: Option<i64>,
+    /// The attempt's own cgroup when it runs in a scope. Its emptiness is
+    /// part of liveness: a member that left the process group is still the
+    /// attempt's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<String>,
 }
 
 /// Durable cancellation intent, published by the daemon.
@@ -164,6 +230,10 @@ pub struct ResultFile {
     pub term_signal: Option<i32>,
     pub message: Option<String>,
     pub finished_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom: Option<OomKind>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -230,6 +300,14 @@ pub fn write_artifact<T: Serialize>(
     }
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// Replace a telemetry file atomically but without fsync: readers see a
+/// whole old or new value, and losing the newest on a crash costs nothing.
+pub fn write_telemetry<T: Serialize>(dir: &Path, name: &str, value: &T) -> io::Result<()> {
+    let tmp_path = dir.join(format!(".tmp.{name}"));
+    fs::write(&tmp_path, serde_json::to_vec(value)?)?;
+    fs::rename(&tmp_path, dir.join(name))
 }
 
 /// Atomic publish that refuses to replace an existing file even against a

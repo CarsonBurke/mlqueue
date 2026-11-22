@@ -21,7 +21,10 @@ use crate::process::artifacts::{
     START_FILE, STDERR_LOG_FILE, STDOUT_LOG_FILE, StartFile, TIMEOUT_FILE, TimeoutFile, YIELD_FILE,
     YIELD_SENT_FILE, YieldFile, YieldSentFile,
 };
+use crate::process::artifacts::OomKind;
+use crate::process::cgroup::{self, ScopeSpec};
 use crate::process::identity;
+use crate::process::meter::{self, Meter};
 
 /// Entry point for `mlqd __runner --attempt-dir DIR`. Returns the process
 /// exit code; failures before `command.json` is readable cannot publish a
@@ -164,16 +167,22 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
+    let child = match &command.scope {
+        None => {
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
-            Ok(())
-        });
-    }
-    let child = match cmd.spawn() {
-        Ok(child) => child,
+            cmd.spawn().map(|child| (child, None))
+        }
+        Some(scope) => spawn_in_scope(cmd, scope, dir).map(|(child, cgroup)| (child, Some(cgroup))),
+    };
+    let (child, attempt_cgroup) = match child {
+        Ok(spawned) => spawned,
         Err(err) => {
             log_line(dir, &format!("launch failed: {err}"));
             return publish_result(
@@ -212,13 +221,33 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             start_time: child_start_time,
             boot_id: identity::boot_id()?.to_string(),
             started_at: Some(command_started_at),
+            cgroup: attempt_cgroup.clone(),
         },
         true,
     )?;
     log_line(
         dir,
-        &format!("command running: pid {child_pid} pgid {pgid}"),
+        &format!(
+            "command running: pid {child_pid} pgid {pgid}{}",
+            attempt_cgroup
+                .as_deref()
+                .map(|cgroup| format!(" cgroup {cgroup}"))
+                .unwrap_or_default()
+        ),
     );
+    let mut meter = attempt_cgroup.as_ref().zip(command.scope.as_ref()).map(|(cgroup, scope)| {
+        Meter::new(
+            cgroup.clone(),
+            scope.cpu_millis,
+            command.ramp_ms,
+            scope.settled_oom_score_adj,
+        )
+    });
+    let log = |message: &str| log_line(dir, message);
+    // Members that left the process group (setsid, daemonized helpers) are
+    // still the attempt's while they sit in its scope.
+    let mut leftovers_since: Option<Instant> = None;
+    let mut leftovers_term_sent = false;
 
     // Supervision loop. Linearization of cancellation against natural
     // completion: a signal delivered before the exit was observed makes the
@@ -252,7 +281,34 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         // Prove group completion before considering control requests or the
         // deadline. If the first empty scan lands at the deadline, wait for
         // the confirming scan instead of misreporting already-finished work.
-        let group_empty = exit_status.is_some() && identity::group_empty_except(pgid, child_pid);
+        if let Some(meter) = &mut meter {
+            meter.tick(dir, &log);
+        }
+        let mut group_empty =
+            exit_status.is_some() && identity::group_empty_except(pgid, child_pid);
+        if group_empty && let Some(meter) = &meter {
+            // The scope is the stronger liveness signal: it also holds what
+            // left the group. Leftovers of an exited command get a short
+            // grace, then SIGTERM, then cgroup.kill one cancel grace later.
+            if meter.populated() {
+                group_empty = false;
+                let since = *leftovers_since.get_or_insert_with(Instant::now);
+                if !leftovers_term_sent && since.elapsed() >= LEFTOVER_GRACE {
+                    log_line(
+                        dir,
+                        &format!(
+                            "command exited but {} still holds processes; delivering SIGTERM",
+                            meter.cgroup()
+                        ),
+                    );
+                    meter.signal_all(libc::SIGTERM);
+                    leftovers_term_sent = true;
+                } else if leftovers_term_sent && since.elapsed() >= LEFTOVER_GRACE + grace {
+                    log_line(dir, "leftover processes ignored SIGTERM; killing the scope");
+                    meter.signal_all(libc::SIGKILL);
+                }
+            }
+        }
         if group_empty {
             empty_scans += 1;
             if empty_scans >= 2 {
@@ -317,6 +373,9 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             }
             if !term_sent {
                 signal_group(pgid, libc::SIGTERM);
+                if let Some(meter) = &meter {
+                    meter.signal_all(libc::SIGTERM);
+                }
                 term_sent = true;
             }
             // Unlike a normal cancellation, a time limit is a hard bound:
@@ -336,6 +395,9 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             if !term_sent {
                 log_line(dir, &format!("delivering SIGTERM to group {pgid}"));
                 signal_group(pgid, libc::SIGTERM);
+                if let Some(meter) = &meter {
+                    meter.signal_all(libc::SIGTERM);
+                }
                 term_sent = true;
             }
             if cancel.force && kill_at.is_none() && !kill_sent {
@@ -402,6 +464,9 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 &format!("grace expired; delivering SIGKILL to group {pgid}"),
             );
             signal_group(pgid, libc::SIGKILL);
+            if let Some(meter) = &meter {
+                meter.signal_all(libc::SIGKILL);
+            }
             kill_sent = true;
             kill_at = None;
         }
@@ -461,7 +526,153 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             message,
         )
     };
-    publish_result(dir, &command, outcome, exit_code, term_signal, message)
+    let usage = meter.as_mut().map(Meter::finish);
+    let failed = outcome == ResultOutcome::Exited && !status.success();
+    let oom = usage
+        .as_ref()
+        .filter(|_| failed)
+        .and_then(|usage| meter::classify_oom(usage, &meter::log_tail(&dir.join(STDERR_LOG_FILE), 64 << 10)));
+    let message = match oom {
+        Some(OomKind::OwnCap) => Some(
+            "out of memory at its own --memory cap (or a nested scope's cap)".to_string(),
+        ),
+        Some(OomKind::External) => {
+            Some("killed by an OOM its own cap did not cause (jobs slice or host)".to_string())
+        }
+        Some(OomKind::Cuda) => Some("CUDA out of memory".to_string()),
+        None => message,
+    };
+    let result = ResultFile {
+        token: command.token.clone(),
+        outcome,
+        exit_code,
+        term_signal,
+        message,
+        finished_at: now_ms(),
+        usage,
+        oom,
+    };
+    write_result(dir, &result)
+}
+
+/// After the command exits with an empty process group, how long its scope
+/// may still hold processes before they are told to stop.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(2);
+
+/// Fork the command, move it into its scope while it waits, then let it
+/// exec. The child cannot run a single instruction of the command outside
+/// the scope, and if this runner dies before releasing it, the child sees
+/// EOF on its gate and exits instead of running unsupervised.
+///
+/// `Command::spawn` blocks until exec (it reads its own CLOEXEC error
+/// pipe), so it runs on a helper thread while this one creates the scope.
+fn spawn_in_scope(
+    mut cmd: Command,
+    scope: &ScopeSpec,
+    dir: &Path,
+) -> std::io::Result<(std::process::Child, String)> {
+    let (pid_read, pid_write) = cloexec_pipe()?;
+    let (go_read, go_write) = cloexec_pipe()?;
+    let adj = format!("{}\0", scope.oom_score_adj).into_bytes();
+    unsafe {
+        cmd.pre_exec(move || {
+            // Only async-signal-safe calls between fork and exec.
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(pid_read);
+            libc::close(go_write);
+            let pid = libc::getpid().to_ne_bytes();
+            if libc::write(pid_write, pid.as_ptr().cast(), pid.len()) != pid.len() as isize {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut go = 0u8;
+            if libc::read(go_read, (&raw mut go).cast(), 1) != 1 || go != b'1' {
+                return Err(std::io::Error::other("the runner did not release the command"));
+            }
+            // Raising oom_score_adj never needs privilege.
+            let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY);
+            if fd >= 0 {
+                libc::write(fd, adj.as_ptr().cast(), adj.len() - 1);
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+    let spawner = std::thread::spawn(move || cmd.spawn());
+    let close = |fd: i32| unsafe {
+        libc::close(fd);
+    };
+    let pid = read_child_pid(pid_read, &spawner);
+    close(pid_read);
+    close(pid_write);
+    close(go_read);
+    let release = |go: u8| unsafe { libc::write(go_write, (&raw const go).cast(), 1) };
+    let outcome = match pid {
+        Ok(pid) => match cgroup::start_scope(scope, pid as u32) {
+            Ok(path) => {
+                release(b'1');
+                Ok(path)
+            }
+            Err(err) => {
+                log_line(dir, &format!("creating scope {}: {err}", scope.unit));
+                release(b'0');
+                cgroup::stop_unit(&scope.unit);
+                Err(err)
+            }
+        },
+        Err(err) => Err(err),
+    };
+    close(go_write);
+    let spawned = spawner
+        .join()
+        .map_err(|_| std::io::Error::other("spawn thread panicked"))?;
+    match (spawned, outcome) {
+        (Ok(child), Ok(path)) => Ok((child, path)),
+        (Ok(mut child), Err(err)) => {
+            // Unreachable in practice: a child that was not released fails
+            // its pre_exec. Never leave one running unsupervised.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(err)
+        }
+        (Err(err), Ok(_)) => Err(err),
+        (Err(_), Err(err)) => Err(err),
+    }
+}
+
+fn cloexec_pipe() -> std::io::Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+/// The forked child's PID, or the spawn error if it failed before writing.
+fn read_child_pid(
+    fd: i32,
+    spawner: &std::thread::JoinHandle<std::io::Result<std::process::Child>>,
+) -> std::io::Result<i32> {
+    let mut buf = [0u8; 4];
+    loop {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, 50) };
+        if ready > 0 {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == 4 {
+                return Ok(i32::from_ne_bytes(buf));
+            }
+            return Err(std::io::Error::other("the forked command died before reporting"));
+        }
+        if spawner.is_finished() {
+            return Err(std::io::Error::other("spawn failed before the command forked"));
+        }
+    }
 }
 
 /// Non-destructive exit-status check: `WNOWAIT` reports the status while
@@ -569,11 +780,23 @@ fn publish_result(
         term_signal,
         message,
         finished_at: now_ms(),
+        usage: None,
+        oom: None,
     };
-    artifacts::write_artifact(dir, RESULT_FILE, &result, true)?;
+    write_result(dir, &result)
+}
+
+fn write_result(dir: &Path, result: &ResultFile) -> anyhow::Result<()> {
+    artifacts::write_artifact(dir, RESULT_FILE, result, true)?;
     log_line(
         dir,
-        &format!("result published: {outcome:?} code={exit_code:?} signal={term_signal:?}"),
+        &format!(
+            "result published: {:?} code={:?} signal={:?}{}",
+            result.outcome,
+            result.exit_code,
+            result.term_signal,
+            result.oom.map(|oom| format!(" oom={oom:?}")).unwrap_or_default()
+        ),
     );
     Ok(())
 }
@@ -596,6 +819,8 @@ mod tests {
             poll_ms: 10,
             time_limit_ms: limit,
             yield_policy: None,
+            scope: None,
+            ramp_ms: 0,
         }
     }
 
