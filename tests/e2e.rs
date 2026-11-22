@@ -3154,12 +3154,13 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
             "sh",
             "-c",
             "grep Cpus_allowed_list /proc/self/status; echo OMP=$OMP_NUM_THREADS; \
-             cat /proc/self/cgroup; python3 -c \"b=b'x'*(96<<20); import time; time.sleep(2.5)\"",
+             echo ADMISSION=$MLQ_ADMISSION; cat /proc/self/cgroup; python3 -c \"b=b'x'*(96<<20); import time; time.sleep(2.5)\"",
         ],
     );
     q.wait_state(job, "succeeded", Duration::from_secs(60));
     let stdout = q.cli(&["logs", &job.to_string()]);
     assert!(stdout.contains("OMP=2"), "{stdout}");
+    assert!(stdout.contains("ADMISSION=controlled"), "{stdout}");
     assert!(stdout.contains(&format!("/{}/mlq-", slice.0)), "{stdout}");
     let cpus = stdout
         .lines()

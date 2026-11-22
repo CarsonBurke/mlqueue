@@ -2154,6 +2154,12 @@ impl Coordinator {
                 // instead of dumping core.
                 env.entry("PYTHONFAULTHANDLER".to_string())
                     .or_insert_with(|| "1".to_string());
+                // Wrappers that admit by their own ledger (casmi's gpuscope
+                // and cpujob) step aside when mlq already admitted the job
+                // on its measured resources.
+                if admission::controlled(&self.config) {
+                    env.insert("MLQ_ADMISSION".to_string(), "controlled".to_string());
+                }
                 spec
             }),
             _ => None,
