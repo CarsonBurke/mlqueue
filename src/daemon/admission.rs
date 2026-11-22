@@ -399,6 +399,7 @@ pub fn demand(forecast: Forecast) -> Demand {
         memory: forecast.memory_bytes,
         vram: forecast.vram_bytes,
         cpu_millis: forecast.cpu_millis,
+        memory_floor: forecast.memory_floor,
         wall_ms: forecast.wall_ms,
     }
 }

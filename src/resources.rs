@@ -166,6 +166,10 @@ pub struct Forecast {
     pub memory_bytes: u64,
     pub memory_basis: Basis,
     pub vram_bytes: u64,
+    /// The measured memory peak behind `memory_bytes`, without the margin;
+    /// 0 when not learned. An idle queue charges no less than this.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub memory_floor: u64,
     /// The CPU grant: quota, affinity width and thread-pool size.
     pub cpu_millis: u32,
     pub cpu_basis: Basis,
@@ -179,6 +183,10 @@ impl Forecast {
     pub fn cpu_count(&self) -> u32 {
         self.cpu_millis.div_ceil(1000).max(1)
     }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn scaled(value: u64, permille: u32) -> u64 {
@@ -233,6 +241,9 @@ pub fn forecast(
         Some(peak) => (peak.max(64 * MIB), learned),
         None => (policy.default_memory, Basis::Default),
     };
+    let memory_floor = learned_memory.map_or(0, |peak| {
+        (u128::from(peak) * 1000 / u128::from(policy.memory_margin_permille.max(1000))) as u64
+    });
     // The cap is a hard limit: forecasting above it would hold room the job
     // can never use.
     let (memory_bytes, memory_basis) = match declared.memory_bytes {
@@ -258,10 +269,12 @@ pub fn forecast(
     Forecast {
         memory_bytes,
         memory_basis,
+        memory_floor: memory_floor.min(memory_bytes),
         vram_bytes,
         cpu_millis,
         cpu_basis,
-        wall_ms: exact.iter().map(|sample| sample.wall_ms).max(),
+        // Zero: the run did not finish, so its wall says nothing.
+        wall_ms: exact.iter().map(|sample| sample.wall_ms).filter(|&wall| wall > 0).max(),
     }
 }
 
@@ -668,6 +681,12 @@ mod tests {
         assert_eq!(f.memory_basis, Basis::LearnedFromSimilar);
         // Wall time is only learned from the same argv.
         assert_eq!(f.wall_ms, None);
+        // Nor from a run that did not finish (stored without a wall).
+        let mut cancelled = sample(1);
+        cancelled.wall_ms = 0;
+        let f = forecast(&Declared::default(), &[cancelled], &[], &ForecastPolicy::default());
+        assert_eq!(f.wall_ms, None);
+        assert_eq!(f.memory_floor, GIB);
     }
 
     #[test]

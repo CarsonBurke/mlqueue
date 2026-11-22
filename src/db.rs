@@ -848,6 +848,7 @@ pub fn set_attempt_usage(
     vram_peak: Option<u64>,
     oom: Option<OomKind>,
     learnable: bool,
+    succeeded: bool,
     now: i64,
 ) -> Result<()> {
     let oom = oom.map(|kind| {
@@ -874,7 +875,9 @@ pub fn set_attempt_usage(
             learnable.then_some(usage.cpu_peak_millis),
             usage.cpu_granted_millis,
             usage.cpu_saturated(),
-            i64::try_from(usage.wall_ms).unwrap_or(i64::MAX),
+            // Only a finished run says how long the command takes: a cancel
+            // at 20 minutes would let a 10-hour job backfill as a short one.
+            succeeded.then(|| i64::try_from(usage.wall_ms).unwrap_or(i64::MAX)),
             now
         ],
     )?;

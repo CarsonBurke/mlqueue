@@ -275,6 +275,8 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     // The stack dump runs beside the loop, which keeps honouring cancels
     // and limits meanwhile; SIGTERM follows once it is done or overdue.
     let mut dumping: Option<(std::thread::JoinHandle<String>, Instant)> = None;
+    // Whether the dump fell back to SIGABRT: then the stall killed it.
+    let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut yield_sent = false;
     let mut yield_record_failed = false;
     let mut empty_scans = 0u32;
@@ -313,9 +315,10 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 stalled = Some(reason);
                 let plan = meter.dump_plan(dir, child_pid);
                 let log_dir = dir.to_path_buf();
+                let aborted = aborted.clone();
                 dumping = Some((
                     std::thread::spawn(move || {
-                        meter::dump_stacks(plan, &|message| log_line(&log_dir, message))
+                        meter::dump_stacks(plan, &aborted, &|message| log_line(&log_dir, message))
                     }),
                     Instant::now() + STALL_DUMP_WAIT,
                 ));
@@ -557,7 +560,9 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             status.signal(),
             Some("cancelled by request".to_string()),
         )
-    } else if let Some(reason) = stalled {
+    } else if let Some(reason) = stalled
+        // Exited on its own before any stall signal: not killed for it.
+        .filter(|_| term_sent || aborted.load(std::sync::atomic::Ordering::SeqCst)) {
         // Whatever it exited with: a job that traps SIGTERM to checkpoint
         // and exits 0 did not succeed.
         (ResultOutcome::Stalled, status.code(), status.signal(), Some(reason))

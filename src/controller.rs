@@ -31,9 +31,16 @@ pub struct Demand {
     pub memory: u64,
     pub vram: u64,
     pub cpu_millis: u32,
+    /// The measured peak under `memory`'s margin; 0 if none was learned.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub memory_floor: u64,
     /// Forecast wall time, from runs of the same argv.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u64>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// A running (or launching) attempt as the controller sees it.
@@ -221,9 +228,11 @@ pub struct ResourceFit<'a> {
     /// Three quarters of what the host could offer at all: a job forecast
     /// above it runs alone, on an idle queue, and protects nothing.
     memory_ceiling: u64,
-    /// The card less its reserve. A job's VRAM charge never exceeds it:
-    /// a peak learned from a run that had the card nearly to itself must
-    /// not lock the job out of the card for good.
+    /// The card less twice its reserve: a job's VRAM charge never exceeds
+    /// it, so one learned at nearly the whole card runs once foreign use
+    /// (the desktop's) is within the reserve, rather than never. Capped at
+    /// the card less one reserve, it would need foreign use of zero, since
+    /// free VRAM is compared less the reserve too.
     vram_cap: Option<u64>,
     /// Without a probe VRAM is not admitted on at all.
     vram_probed: bool,
@@ -324,9 +333,9 @@ impl<'a> ResourceFit<'a> {
             vram,
             idle: running.is_empty(),
             memory_ceiling: host.mem_total.saturating_sub(limits.memory_reserve) / 4 * 3,
-            vram_cap: host
-                .vram_total
-                .map(|total| total.saturating_sub(limits.vram_reserve).max(1)),
+            vram_cap: host.vram_total.map(|total| {
+                total.saturating_sub(limits.vram_reserve.saturating_mul(2)).max(1)
+            }),
             vram_probed: host.vram_probed,
             budget,
             waits: BTreeMap::new(),
@@ -361,17 +370,22 @@ impl<'a> ResourceFit<'a> {
 }
 
 impl ResourceFit<'_> {
-    /// What `job` is charged. Memory is charged in full even on an idle
-    /// queue: a forecast above the headroom would push the desktop into its
-    /// reserve. VRAM is charged at most the card less its reserve. On an
-    /// idle queue the CPU budget is waived, since the cpuset enforces the
-    /// grant anyway.
+    /// What `job` is charged. VRAM is charged at most the card less twice
+    /// its reserve. On an idle queue (or judged as one, for protection),
+    /// memory is charged down to the measured peak if the margin above it
+    /// is what does not fit, but never below it: below the peak the job
+    /// would come out of the desktop's reserve. The CPU budget is waived
+    /// there too, since the cpuset enforces the grant anyway.
     fn charged(&self, job: JobId, idle: bool) -> Demand {
         let mut demand = self.demand(job);
         if let Some(cap) = self.vram_cap {
             demand.vram = demand.vram.min(cap);
         }
         if idle {
+            let drained = u64::try_from(self.drained_memory.max(0)).unwrap_or(u64::MAX);
+            if demand.memory_floor > 0 {
+                demand.memory = demand.memory.min(drained).max(demand.memory_floor);
+            }
             demand.cpu_millis = 0;
         }
         demand
@@ -481,7 +495,9 @@ impl Fit for ResourceFit<'_> {
         if self.reserved.is_some_and(|shadow| shadow.job == candidate.job_id) {
             return;
         }
-        let head = self.charged(candidate.job_id, false);
+        let mut head = self.charged(candidate.job_id, false);
+        // It is admitted at its idle charge at the latest, once all drains.
+        head.memory = head.memory.min(self.charged(candidate.job_id, true).memory);
         let fits = |memory: i128, cpu: i64, vram: Option<i128>| {
             i128::from(head.memory) <= memory
                 && i64::from(head.cpu_millis) <= cpu
@@ -549,6 +565,7 @@ mod tests {
             memory: memory_gib * GIB,
             vram: 0,
             cpu_millis: cpus * 1000,
+            memory_floor: 0,
             wall_ms: None,
         }
     }
@@ -658,6 +675,7 @@ mod tests {
             memory: GIB,
             vram: 10 * GIB,
             cpu_millis: 1000,
+            memory_floor: 0,
             wall_ms: None,
         };
         let demands = BTreeMap::from([(1, gpu)]);
@@ -757,6 +775,7 @@ mod tests {
             memory: GIB,
             vram: vram_gib * GIB,
             cpu_millis: 1000,
+            memory_floor: 0,
             wall_ms: None,
         };
         // Drained, 23 GiB would be free and the head takes 20: a 4 GiB job
@@ -820,6 +839,7 @@ mod tests {
             memory: GIB,
             vram: 8 * GIB,
             cpu_millis: 1000,
+            memory_floor: 0,
             wall_ms: None,
         };
         let demands = BTreeMap::from([(1, gpu)]);
@@ -1143,4 +1163,35 @@ mod redteam {
         assert!(starts(&outcome).is_empty());
         assert_eq!(fit.waits[&1], Blocker::ExceedsHost);
     }
+
+    /// Second pass, B-a: a trainer learned at 28 GiB on an idle card with
+    /// 1.5 GiB of desktop VRAM was capped at the card less its reserve, 29,
+    /// against 27.5 free less the reserve: passed over for good.
+    #[test]
+    fn rt7_a_trainer_that_fills_the_card_runs_once_it_is_ours() {
+        let trainer = Demand { memory: 8 * GIB, vram: 28 * GIB, cpu_millis: 4000, ..Demand::default() };
+        let demands = BTreeMap::from([(1, trainer)]);
+        let mut fit = ResourceFit::new(&gpu_host(32 * GIB - 3 * GIB / 2), &limits(), &[], &demands, 4);
+        let outcome = plan_pass_with(&[], &[cand(1)], None, &mut fit);
+        assert_eq!(starts(&outcome), vec![1]);
+        // Foreign use beyond the reserve still holds it back.
+        let mut fit = ResourceFit::new(&gpu_host(28 * GIB), &limits(), &[], &demands, 4);
+        assert!(starts(&plan_pass_with(&[], &[cand(1)], None, &mut fit)).is_empty());
+    }
+
+    /// Second pass, B-b: a job that peaked at 40 GiB, forecast 50 with the
+    /// margin, could never start with 50 available: the margin alone put it
+    /// out of reach. Its measured peak still must fit.
+    #[test]
+    fn rt8_an_idle_queue_charges_down_to_the_measured_peak_but_not_below() {
+        let big = Demand { memory: 50 * GIB, memory_floor: 40 * GIB, cpu_millis: 4000, ..Demand::default() };
+        let demands = BTreeMap::from([(1, big)]);
+        let host = |gib| Host { mem_available: gib * GIB, mem_total: 64 * GIB, ..Host::default() };
+        let mut fit = ResourceFit::new(&host(50), &limits(), &[], &demands, 4);
+        assert_eq!(starts(&plan_pass_with(&[], &[cand(1)], None, &mut fit)), vec![1]);
+        let mut fit = ResourceFit::new(&host(47), &limits(), &[], &demands, 4);
+        assert!(starts(&plan_pass_with(&[], &[cand(1)], None, &mut fit)).is_empty());
+        assert_eq!(fit.waits[&1], Blocker::ExceedsHost);
+    }
+
 }

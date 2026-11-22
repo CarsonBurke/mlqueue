@@ -51,7 +51,7 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
 - **OOMs** are classified as own-cap, external or CUDA. A contention OOM next to other leases is requeued without spending an attempt.
 
 ## Tested
-- 210 lib tests and 65 e2e tests pass; clippy (all targets) is clean. `passes_are_paced...` can flake at load averages above 30, and passes alone.
+- 212 lib tests and 65 e2e tests pass; clippy (all targets) is clean. `passes_are_paced...` can flake at load averages above 30, and passes alone.
 - The red team's proofs rt1-rt6 are kept as tests (`controller::redteam`, `resources::rt6`). Each was run against the previous commit (df67122) and failed there.
 - The e2e tests run on the real user bus, each in a throwaway slice:
   - **cpuset:** cpuset, thread env, `MLQ_ADMISSION`, measured peak and the status controller line;
@@ -61,7 +61,7 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
     - it is killed, with its stack, once an exclusive job waits;
     - a busy job, a quiet reader and an opted-out job survive;
   - **declarations:** round-trips including `--vram 0` and `none`.
-- A second red team of the fix commit is running.
+- A second red team of de2ccd5 found no over-admission and two under-admission blockers, both proven by scratch tests and fixed: a VRAM cap that a full-card trainer could only meet with zero desktop VRAM, now the card less twice the reserve (rt7); and an idle queue charging the memory margin, now charged down to the measured peak but never below it (rt8). Also fixed: wall time is learned only from succeeded runs; I/O under 64 KiB/s (a heartbeat) is not activity; a job that exits on its own before any stall signal is not recorded as stalled; a contention timestamp in the future is stale.
 
 ## Rollout (the lead decides; nothing deployed)
 `mlq daemon update` waits for an empty queue, which won't happen, so this is a manual swap with live runners. Runners are detached, the unit has KillMode=process, and the new daemon adopts the old runners. Old artifacts parse, and the protocol stays at 8. After the swap the database is v11, and the old mlqd can't open it.

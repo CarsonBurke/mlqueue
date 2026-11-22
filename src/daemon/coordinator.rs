@@ -1352,6 +1352,7 @@ impl Coordinator {
                     vram_peak,
                     measured.oom,
                     learnable,
+                    state == AttemptState::Succeeded,
                     now,
                 )?;
             }

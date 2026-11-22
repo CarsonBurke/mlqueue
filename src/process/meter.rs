@@ -33,6 +33,11 @@ const DUMP_MAX_PIDS: usize = 8;
 /// supervises work; an older one says nothing about now.
 const CONTENTION_FRESH_MS: i64 = 120_000;
 const CONTENTION_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// I/O below this rate is a heartbeat (a metrics logger, an nvml poll, a
+/// `/proc` read), not progress: a hung trainer keeps one.
+const IO_ACTIVE_BYTES_PER_SEC: u64 = 64 << 10;
+/// I/O is judged over this window, so slow but steady progress counts.
+const IO_WINDOW: Duration = Duration::from_secs(30);
 
 pub struct Meter {
     cgroup: String,
@@ -64,7 +69,7 @@ pub struct Meter {
     /// Bytes through io.stat and every process's rchar/wchar (files, pipes
     /// and sockets): a quiet download or a job blocked on a slow disk is
     /// not hung.
-    io_seen: Option<u64>,
+    io_seen: Option<(Instant, u64)>,
     next_gpu_check: Instant,
     attempt_id: AttemptId,
     contended: bool,
@@ -245,11 +250,24 @@ impl Meter {
         if self.stall.is_some() {
             let io = reading.io_bytes
                 + self.pids().into_iter().filter_map(process_io).sum::<u64>();
-            // Any change, not only growth: a process exiting is activity too.
-            if self.io_seen.is_some_and(|seen| seen != io) {
-                self.last_active = now;
+            match self.io_seen {
+                // Judged several times within the stall window, however short.
+                Some((since, seen))
+                    if now.duration_since(since)
+                        >= IO_WINDOW.min(Duration::from_millis(
+                            self.stall.as_ref().map_or(u64::MAX, |spec| spec.after_ms / 4),
+                        )) =>
+                {
+                    let window = now.duration_since(since).as_secs().max(1);
+                    // A process exiting lowers the sum: that is activity too.
+                    if io < seen || io - seen >= IO_ACTIVE_BYTES_PER_SEC * window {
+                        self.last_active = now;
+                    }
+                    self.io_seen = Some((now, io));
+                }
+                Some(_) => {}
+                None => self.io_seen = Some((now, io)),
             }
-            self.io_seen = Some(io);
         }
         let u = &mut self.usage;
         u.resident = reading.resident;
@@ -384,7 +402,8 @@ fn pmon_busy(text: &str, pids: &BTreeSet<i32>) -> bool {
 
 /// Whether the daemon's contention file, fresh, lists the attempt.
 fn contends(contention: &Contention, attempt: AttemptId, now: i64) -> bool {
-    now.saturating_sub(contention.at_ms) <= CONTENTION_FRESH_MS
+    // A timestamp from the future (a clock step) is not fresh either.
+    (0..=CONTENTION_FRESH_MS).contains(&now.saturating_sub(contention.at_ms))
         && contention.attempts.contains(&attempt)
 }
 
@@ -402,7 +421,11 @@ pub struct DumpPlan {
 /// is zeroed first: a CUDA process's core runs to tens of GiB. Returns what
 /// was done, for the result message. Blocks; run it off the supervision
 /// loop.
-pub fn dump_stacks(plan: DumpPlan, log: &dyn Fn(&str)) -> String {
+pub fn dump_stacks(
+    plan: DumpPlan,
+    aborted: &std::sync::atomic::AtomicBool,
+    log: &dyn Fn(&str),
+) -> String {
     use std::io::Write;
     let started = Instant::now();
     let mut dumped = 0;
@@ -438,6 +461,7 @@ pub fn dump_stacks(plan: DumpPlan, log: &dyn Fn(&str)) -> String {
     }
     log(&format!("no stack dump attached; SIGABRT to {targets:?} with cores disabled"));
     let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    aborted.store(true, std::sync::atomic::Ordering::SeqCst);
     for &pid in &targets {
         unsafe {
             libc::prlimit(pid, libc::RLIMIT_CORE, &no_core, std::ptr::null_mut());
