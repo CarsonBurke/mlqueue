@@ -384,8 +384,11 @@ pub fn status_view(
     paths: &Paths,
     admission_blocked: bool,
     live: Option<&Admission>,
+    controlled: bool,
 ) -> Result<StatusView> {
-    let leases = db::active_leases(conn)?;
+    // As admission counts them: under controlled admission a job without
+    // `--max-parallel-runs` limits no one.
+    let leases = db::active_leases_with(conn, controlled)?;
     let reservation = db::active_reservation(conn)?;
     let mut jobs = db::status_jobs(conn, 25)?
         .iter()
@@ -398,7 +401,12 @@ pub fn status_view(
     Ok(StatusView {
         jobs,
         active_leases: leases.len() as u32,
-        effective_limit: leases.iter().map(|(_, lease)| lease.limit).min(),
+        effective_limit: leases
+            .iter()
+            .map(|(_, lease)| lease.limit)
+            .filter(|&limit| limit != u32::MAX)
+            .min(),
+        controlled,
         reservation: match reservation {
             Some(res) => {
                 let (window_open, cutoff) = match db::backfill_frontier(conn, &res)? {

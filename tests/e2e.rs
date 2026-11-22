@@ -3219,7 +3219,9 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
     let slice = TestSlice::new("grant");
     let q = scoped_queue(
         &slice,
-        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n",
+        // No desktop cgroups: the real desktop's PSI must not gate a test.
+        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n\
+         [admission.pressure]\ndesktop_cgroups = []\n",
     );
     let job = q.submit(
         &["--cpus", "2", "--memory", "512M"],

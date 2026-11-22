@@ -1321,7 +1321,13 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
             view.active_leases, limit
         )
         .unwrap(),
-        None => writeln!(output, "active leases: 0").unwrap(),
+        None if view.active_leases > 0 && view.controlled => writeln!(
+            output,
+            "active leases: {} (effective limit: none (controlled))",
+            view.active_leases
+        )
+        .unwrap(),
+        None => writeln!(output, "active leases: {}", view.active_leases).unwrap(),
     }
     if let Some(c) = &view.controller {
         use crate::resources::{format_bytes, format_cpus};
@@ -2562,10 +2568,27 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: true,
         };
         let shown = render_status(&view, false);
         assert!(shown.contains("paused: new runs will not start"), "{shown}");
+    }
+
+    #[test]
+    fn controlled_status_with_only_auto_leases_has_no_effective_limit() {
+        let view = StatusView {
+            controller: None,
+            jobs: vec![],
+            active_leases: 4,
+            effective_limit: None,
+            controlled: true,
+            reservation: None,
+            admission_blocked: false,
+            paused: false,
+        };
+        let shown = render_status(&view, false);
+        assert!(shown.contains("active leases: 4 (effective limit: none (controlled))"), "{shown}");
     }
 
     #[test]
@@ -2580,6 +2603,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         let shown = render_status(&view, false);
@@ -2603,6 +2627,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         let (_, queued, _, _) = status_sections(&view);
@@ -2663,6 +2688,7 @@ mod tests {
             effective_limit: Some(1),
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
 
@@ -2729,6 +2755,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         assert_eq!(render_status(&empty, true).trim(), "no finished runs");
@@ -2740,6 +2767,7 @@ mod tests {
             effective_limit: Some(1),
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         assert_eq!(render_status(&live_only, true).trim(), "no finished runs");
@@ -2751,6 +2779,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         let shown = render_status(&history, true);

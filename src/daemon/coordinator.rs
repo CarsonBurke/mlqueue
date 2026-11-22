@@ -411,6 +411,7 @@ impl Coordinator {
                 &self.paths,
                 self.admission_blocked.is_some(),
                 self.admission.as_ref(),
+                admission::controlled(&self.config),
             )?)),
             Op::SubscribeJob { job, after } => {
                 if after.is_some_and(|cursor| cursor < 0) {
@@ -3394,6 +3395,39 @@ mod tests {
         assert_eq!(db::forget_unlearnable(&conn).unwrap(), 0);
     }
 
+    /// Live, 2026-11-22: status said "effective limit 1" whenever a job
+    /// without --max-parallel-runs ran under controlled admission, which
+    /// correctly ignores its count.
+    #[test]
+    fn status_counts_leases_as_controlled_admission_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        let lease = |limit: u32, auto: bool| {
+            let mut params = submission(dir.path());
+            params.max_parallel_runs = limit;
+            let now = now_ms();
+            let job = db::insert_job(&conn, &params, now).unwrap();
+            db::set_job_max_parallel_auto(&conn, job, auto, now).unwrap();
+            let row = db::job_row(&conn, job).unwrap().unwrap();
+            db::create_attempt_with_lease(&conn, &row, "token", now).unwrap();
+        };
+        lease(1, true);
+        let view = views::status_view(&conn, &paths, false, None, true).unwrap();
+        assert_eq!((view.active_leases, view.effective_limit, view.controlled), (1, None, true));
+        // Count mode: the auto job is exclusive.
+        let view = views::status_view(&conn, &paths, false, None, false).unwrap();
+        assert_eq!(view.effective_limit, Some(1));
+        // An explicit limit still binds under controlled admission.
+        lease(3, false);
+        let view = views::status_view(&conn, &paths, false, None, true).unwrap();
+        assert_eq!((view.active_leases, view.effective_limit), (2, Some(3)));
+    }
+
     #[test]
     fn retry_delays_outside_the_persisted_range_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -3773,7 +3807,7 @@ mod tests {
             coordinator.publish_revision();
         });
         time("status", 200, &mut || {
-            views::status_view(&coordinator.conn, &paths, false, None).unwrap();
+            views::status_view(&coordinator.conn, &paths, false, None, false).unwrap();
         });
     }
 }

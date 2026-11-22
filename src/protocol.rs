@@ -597,8 +597,14 @@ pub struct StatusView {
     pub jobs: Vec<JobView>,
     pub active_leases: u32,
     /// `min` of active lease limits: the strictest declaration in force.
+    /// Under controlled admission, leases of jobs without
+    /// `--max-parallel-runs` impose none, so it may be absent while leases
+    /// are held.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_limit: Option<u32>,
+    /// Admission is controlled: resources, not lease counts, pace starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controlled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reservation: Option<ReservationView>,
     pub admission_blocked: bool,
