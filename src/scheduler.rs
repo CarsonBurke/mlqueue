@@ -28,6 +28,10 @@ pub struct Candidate {
     pub limit: u32,
     /// Higher values rank first. Readiness sequence is the FIFO tiebreaker.
     pub priority: i64,
+    /// Submitted by a running job that waits on it (`MLQ_PARENT_JOB`): the
+    /// parent holds its resources until this runs, so a reservation never
+    /// holds it back, whatever its priority or bypass.
+    pub urgent: bool,
 }
 
 /// The persisted protected-job reservation, if one is active.
@@ -250,12 +254,13 @@ pub fn plan_pass_with(
                 // only pre-cutoff jobs once frozen — whose single bypass is
                 // unconsumed.
                 let backfill = eligible.iter().find(|c| {
-                    r.cutoff_seq.is_none_or(|cutoff| c.ready_seq <= cutoff)
-                        && c.job_id != r.job_id
+                    c.job_id != r.job_id
                         && !passed_over.contains(&c.job_id)
-                        && c.priority == protected.priority
-                        && !r.consumed.contains(&c.job_id)
                         && !started.contains(&c.job_id)
+                        && (c.urgent
+                            || (r.cutoff_seq.is_none_or(|cutoff| c.ready_seq <= cutoff)
+                                && c.priority == protected.priority
+                                && !r.consumed.contains(&c.job_id)))
                         && fit.fits(&shadow_limits, c)
                 });
                 match backfill {
@@ -345,6 +350,7 @@ mod tests {
             ready_seq: job_id,
             limit,
             priority: 0,
+            urgent: false,
         }
     }
 
@@ -354,6 +360,7 @@ mod tests {
             ready_seq: job_id,
             limit,
             priority,
+            urgent: false,
         }
     }
 
@@ -427,6 +434,26 @@ mod tests {
         let eligible = vec![prioritized(1, 1, 1), prioritized(2, 3, 0)];
         let outcome = plan_pass(&active, &eligible, Some(&res));
         assert!(outcome.starts.is_empty());
+        assert!(outcome.invalidate_reservation.is_none());
+    }
+
+    /// np-rank held 13G and 6 CPUs for 17 min while its GPU child queued
+    /// behind a backfill window. A child its running parent waits on is
+    /// not held by a reservation: not by priority, cutoff, or a consumed
+    /// bypass.
+    #[test]
+    fn a_child_its_parent_waits_on_passes_any_reservation() {
+        let active = vec![ActiveLease { job_id: 100, limit: 3 }, ActiveLease { job_id: 101, limit: 3 }];
+        let res = ReservationSnapshot {
+            job_id: 1,
+            cutoff_seq: Some(1),
+            consumed: BTreeSet::from([100, 101, 2]),
+        };
+        let child = Candidate { urgent: true, ..prioritized(2, 3, 0) };
+        let eligible = vec![prioritized(1, 1, 1), child, prioritized(3, 3, 0)];
+        let outcome = plan_pass(&active, &eligible, Some(&res));
+        assert_eq!(outcome.starts.len(), 1);
+        assert_eq!(outcome.starts[0].job_id, 2);
         assert!(outcome.invalidate_reservation.is_none());
     }
 
@@ -591,18 +618,21 @@ mod tests {
                 ready_seq: 1,
                 limit: 1,
                 priority: 0,
+                urgent: false,
             },
             Candidate {
                 job_id: 200,
                 ready_seq: 5,
                 limit: 3,
                 priority: 0,
+                urgent: false,
             },
             Candidate {
                 job_id: 1,
                 ready_seq: 11,
                 limit: 3,
                 priority: 0,
+                urgent: false,
             },
         ];
         let reservation = ReservationSnapshot {
@@ -722,6 +752,7 @@ mod tests {
                                 ready_seq: next_seq,
                                 limit,
                                 priority,
+                                urgent: false,
                             });
                         }
                     }

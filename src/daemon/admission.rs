@@ -80,6 +80,10 @@ pub struct Admission {
     memory_reserve: u64,
     /// The last reading of each scope in the slice.
     pub scopes: Vec<ScopePressure>,
+    /// Queued children the last pass found could start beside their
+    /// running parent. A parent waiting on any other queued child is left
+    /// to the stall detector: that child waits on the parent's end.
+    pub fits_beside_parent: HashSet<JobId>,
 }
 
 impl Admission {
@@ -128,6 +132,7 @@ impl Admission {
             limit_seen: HashMap::new(),
             scopes: Vec::new(),
             memory_reserve: config.admission.limits().memory_reserve,
+            fits_beside_parent: HashSet::new(),
         }
     }
 

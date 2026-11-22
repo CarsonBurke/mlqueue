@@ -359,6 +359,8 @@ pub fn job_view(
         id: job.id,
         name: job.name.clone(),
         state: job.state.as_str().to_string(),
+        parent: job.env.get(db::PARENT_ENV).and_then(|id| id.parse().ok()),
+        children: if include_attempts { db::children_of(conn, job.id)? } else { Vec::new() },
         eligibility: eligibility_reason(conn, job, reservation.as_ref(), now_ms(), live)?,
         state_reason: job.state_reason.clone(),
         max_parallel_runs: job.max_parallel_runs,

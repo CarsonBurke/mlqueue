@@ -398,6 +398,12 @@ struct SubmitArgs {
     /// Capture this variable from the submitting environment (repeatable).
     #[arg(long = "inherit-env")]
     inherit_env: Vec<String>,
+    /// Inside a job, don't make this its child. A child (the default when
+    /// MLQ_JOB_ID is set) ranks at least as high as its parent, is never
+    /// held back by a reservation, and keeps the waiting parent from being
+    /// killed as stalled.
+    #[arg(long)]
+    no_parent: bool,
     #[arg(long)]
     json: bool,
     /// The command to run, after `--`.
@@ -821,6 +827,12 @@ fn submit(paths: &Paths, args: SubmitArgs, key: String) -> Result<()> {
         if let Ok(value) = std::env::var(name) {
             env.insert((*name).to_string(), value);
         }
+    }
+    // Submitted from inside a job: that job waits on this one.
+    if !args.no_parent
+        && let Ok(parent) = std::env::var("MLQ_JOB_ID")
+    {
+        env.insert(crate::db::PARENT_ENV.to_string(), parent);
     }
     for name in &args.inherit_env {
         let value = std::env::var(name)
@@ -1558,6 +1570,13 @@ fn print_job_detail(job: &JobView) {
         println!("  yield requested:  {delivered}{hold}");
     }
     println!("  priority:         {}", job.priority);
+    if let Some(parent) = job.parent {
+        println!("  parent:           job {parent} (waits on this one)");
+    }
+    if !job.children.is_empty() {
+        let children: Vec<String> = job.children.iter().map(|id| format!("job {id}")).collect();
+        println!("  children:         {}", children.join(", "));
+    }
     match &job.resources {
         Some(resources) if resources.max_parallel_auto => {
             println!("  maxParallelRuns:  auto");
@@ -2270,6 +2289,8 @@ mod tests {
             id,
             name: format!("{state}-{id}"),
             state: state.into(),
+            parent: None,
+            children: Vec::new(),
             eligibility: None,
             state_reason: None,
             max_parallel_runs: 1,

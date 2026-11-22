@@ -904,6 +904,47 @@ pub fn set_attempt_usage(
     Ok(())
 }
 
+/// The env variable naming the running job that submitted this one and
+/// waits on it. Kept in the persisted environment, so the child sees it and
+/// no schema change is needed.
+pub const PARENT_ENV: &str = "MLQ_PARENT_JOB";
+
+/// Every live (queued, starting or running) child, with its parent.
+pub fn live_children(conn: &Connection) -> Result<Vec<LiveChild>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER), state FROM jobs \
+         WHERE state IN ('queued','starting','running') \
+           AND json_extract(env, '$.MLQ_PARENT_JOB') IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(LiveChild {
+            job: row.get(0)?,
+            parent: row.get(1)?,
+            queued: row.get::<_, String>(2)? == JobState::Queued.as_str(),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A job submitted from inside another, not yet finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveChild {
+    pub job: JobId,
+    pub parent: JobId,
+    /// Still queued; otherwise starting or running.
+    pub queued: bool,
+}
+
+/// The children of `parent`, oldest first.
+pub fn children_of(conn: &Connection, parent: JobId) -> Result<Vec<JobId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM jobs WHERE CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?1 \
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map([parent], |row| row.get::<_, JobId>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Recompute every job's similar key under the current masking, so runs
 /// recorded before a masking change still teach their successors. Exact
 /// keys never change. Returns how many changed.
@@ -1371,7 +1412,14 @@ pub fn eligible_candidates_with(
     let mut stmt = conn.prepare_cached(
         "SELECT j.id, j.ready_seq, \
          CASE WHEN ?2 AND j.max_parallel_auto THEN 4294967295 ELSE j.max_parallel_runs END, \
-         j.priority FROM jobs j
+         j.priority, EXISTS (SELECT 1 FROM jobs p \
+           WHERE p.id = CAST(json_extract(j.env, '$.MLQ_PARENT_JOB') AS INTEGER) \
+             AND p.state IN ('starting','running')) \
+         AND NOT EXISTS (SELECT 1 FROM jobs s \
+           WHERE s.state IN ('queued','starting','running') AND s.id <> j.id \
+             AND json_extract(s.env, '$.MLQ_PARENT_JOB') = json_extract(j.env, '$.MLQ_PARENT_JOB') \
+             AND (s.state <> 'queued' OR s.id < j.id)) \
+         FROM jobs j
          WHERE j.state = 'queued'
            AND j.ready_seq IS NOT NULL
            AND (j.retry_not_before IS NULL OR j.retry_not_before <= ?1)
@@ -1383,6 +1431,7 @@ pub fn eligible_candidates_with(
             ready_seq: row.get(1)?,
             limit: row.get(2)?,
             priority: row.get(3)?,
+            urgent: row.get(4)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

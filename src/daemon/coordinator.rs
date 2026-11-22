@@ -1630,6 +1630,38 @@ impl Coordinator {
         if eligible.iter().all(|candidate| started.contains(&candidate.job_id)) {
             return Vec::new();
         }
+        // A job waiting on its own child is idle because of the queue, not
+        // stalled: killing it wastes the child's purpose (np-rank, 13G and
+        // 6 CPUs, killed after 17 min while its GPU child queued). Unless
+        // the child can never start beside it: then only the parent's end
+        // frees the child, and the stall detector breaks the cycle.
+        let limit_of: HashMap<JobId, u32> = leases.iter().map(|(_, lease)| (lease.job_id, lease.limit)).collect();
+        let parents: HashSet<JobId> = db::live_children(&self.conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|child| {
+                !child.queued
+                    || eligible.iter().any(|candidate| {
+                        candidate.job_id == child.job
+                            && candidate.urgent
+                            && limit_of
+                                .get(&child.parent)
+                                .is_some_and(|&limit| scheduler::can_admit(&[limit], candidate.limit))
+                            && (!controlled
+                                || self
+                                    .admission
+                                    .as_ref()
+                                    .is_some_and(|adm| adm.fits_beside_parent.contains(&child.job)))
+                    })
+            })
+            .map(|child| child.parent)
+            .collect();
+        let leases: Vec<_> = leases
+            .iter()
+            .filter(|(_, lease)| !parents.contains(&lease.job_id))
+            .cloned()
+            .collect();
+        let leases = leases.as_slice();
         let all = || leases.iter().map(|(attempt, _)| *attempt).collect();
         if !controlled {
             return all();
@@ -2070,6 +2102,17 @@ impl Coordinator {
             }
             demands.insert(candidate.job_id, demand);
         }
+        let children = db::live_children(conn)?;
+        let probe = ResourceFit::new(&host, &limits, &running, &demands, 0);
+        adm.fits_beside_parent = eligible
+            .iter()
+            .filter(|candidate| candidate.urgent)
+            .filter_map(|candidate| {
+                let parent = children.iter().find(|child| child.job == candidate.job_id)?.parent;
+                let (attempt, _) = leases.iter().find(|(_, lease)| lease.job_id == parent)?;
+                probe.fits_beside(candidate.job_id, *attempt).then_some(candidate.job_id)
+            })
+            .collect();
         let budget = adm.window.budget(ramping.len());
         if budget == 0 {
             let reason = format!(
@@ -2481,6 +2524,31 @@ fn lower_running_charge(
     Ok(())
 }
 
+/// A submission naming a parent (`MLQ_PARENT_JOB`, set by `mlq submit`
+/// inside a job) keeps it only while that job runs: the parent waits on it.
+/// It then ranks at least as high as the parent, so it is never behind work
+/// the parent itself outranks. A parent that is gone or not running is
+/// dropped: there is nothing to wait on it.
+fn adopt_parent(tx: &Transaction<'_>, params: &SubmitParams) -> ApiResult<SubmitParams> {
+    let mut params = params.clone();
+    let Some(parent) = params.env.get(db::PARENT_ENV) else {
+        return Ok(params);
+    };
+    let parent = parent
+        .parse::<JobId>()
+        .ok()
+        .and_then(|id| db::job_row(tx, id).transpose())
+        .transpose()?
+        .filter(|row| matches!(row.state, JobState::Starting | JobState::Running));
+    match parent {
+        Some(parent) => params.priority = params.priority.max(parent.priority),
+        None => {
+            params.env.remove(db::PARENT_ENV);
+        }
+    }
+    Ok(params)
+}
+
 fn job_reply(tx: &Transaction<'_>, paths: &Paths, job: JobId) -> ApiResult<Reply> {
     let row = db::job_row(tx, job)?.ok_or_else(|| api_not_found(job))?;
     Ok(Reply::Job {
@@ -2533,6 +2601,7 @@ fn apply_mutation(
         Op::Submit(params) => {
             validate_resources(&params.resources, false)?;
             validate_submission_parents(tx, params)?;
+            let params = &adopt_parent(tx, params)?;
             let job = db::insert_job(tx, params, now)?;
             db::set_job_context(tx, job, context)?;
             db::append_event(
@@ -3421,6 +3490,77 @@ mod tests {
         db::resource_history(&coordinator.conn, db::HistoryKey::Name, "test-job", 5)
             .unwrap()
             .len()
+    }
+
+    /// np-rank, idle in `mlq follow` on its queued GPU child, was killed
+    /// as stalled after 17 min. A job with a live child is never offered
+    /// to the stall detector; the others still are.
+    #[test]
+    fn a_job_waiting_on_its_live_child_is_not_contended() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        let now = now_ms();
+        let start = |name: &str| {
+            let mut params = submission(dir.path());
+            params.name = name.into();
+            let job = db::insert_job(&conn, &params, now).unwrap();
+            let row = db::job_row(&conn, job).unwrap().unwrap();
+            (job, db::create_attempt_with_lease(&conn, &row, name, now).unwrap().id)
+        };
+        let (parent, parent_attempt) = start("parent");
+        let (other, other_attempt) = start("other");
+        let mut child = submission(dir.path());
+        child.env.insert(db::PARENT_ENV.into(), parent.to_string());
+        let child = db::insert_job(&conn, &child, now).unwrap();
+        let coordinator = Coordinator::new(conn, Config::default(), paths).unwrap();
+        let lease = |job_id, limit| scheduler::ActiveLease { job_id, limit };
+        let contended = |limit| {
+            let leases = [(parent_attempt, lease(parent, limit)), (other_attempt, lease(other, limit))];
+            let waiting = [scheduler::Candidate { job_id: child, ready_seq: 1, limit, priority: 0, urgent: true }];
+            coordinator.contended_attempts(&leases, &waiting, &scheduler::PassOutcome::default(), false)
+        };
+        assert_eq!(contended(u32::MAX), vec![other_attempt]);
+        // A child that can never start beside its parent (one run at a
+        // time) waits on the parent's end: exempting the parent would
+        // deadlock them, so the stall detector still sees it.
+        assert_eq!(contended(1), vec![parent_attempt, other_attempt]);
+    }
+
+    /// Only one child of a parent at a time passes reservations: the
+    /// oldest queued one, while no other is starting or running. A sweep
+    /// driver's two hundred children otherwise refill the protected job's
+    /// room for as long as the driver lives.
+    #[test]
+    fn only_a_parents_oldest_waiting_child_is_urgent() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open_in_memory().unwrap();
+        let now = now_ms();
+        let parent = db::insert_job(&conn, &submission(dir.path()), now).unwrap();
+        let row = db::job_row(&conn, parent).unwrap().unwrap();
+        db::create_attempt_with_lease(&conn, &row, "parent", now).unwrap();
+        let child = || {
+            let mut params = submission(dir.path());
+            params.env.insert(db::PARENT_ENV.into(), parent.to_string());
+            db::insert_job(&conn, &params, now).unwrap()
+        };
+        let (first, second) = (child(), child());
+        let urgent = || -> Vec<JobId> {
+            db::eligible_candidates(&conn, now)
+                .unwrap()
+                .into_iter()
+                .filter(|candidate| candidate.urgent)
+                .map(|candidate| candidate.job_id)
+                .collect()
+        };
+        assert_eq!(urgent(), vec![first]);
+        let row = db::job_row(&conn, first).unwrap().unwrap();
+        db::create_attempt_with_lease(&conn, &row, "first", now).unwrap();
+        assert_eq!(urgent(), Vec::<JobId>::new(), "{second} waits for its sibling");
     }
 
     /// A ten-minute run at `avg_millis` of CPU on average.

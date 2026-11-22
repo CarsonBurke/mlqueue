@@ -373,6 +373,12 @@ pub struct JobView {
     pub id: JobId,
     pub name: String,
     pub state: String,
+    /// The running job that submitted this one and waits on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<JobId>,
+    /// Jobs this one submitted from inside its run (detail views only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<JobId>,
     /// Why a non-terminal job is not running right now (derived, not stored).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eligibility: Option<String>,

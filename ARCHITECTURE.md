@@ -186,6 +186,41 @@ limits, it becomes the **protected** job. One global reservation is persisted.
 Orphaned/quarantined blockers keep their leases (containment) but count as
 drained for the window so they cannot hold it open forever.
 
+**Children.** `mlq submit` inside a job (`MLQ_JOB_ID` set, no
+`--no-parent`) records the job as the child's parent, in its persisted
+environment as `MLQ_PARENT_JOB`. That needs no schema change, and the child
+can read it. The daemon keeps the parent only while that job is starting or
+running.
+- **Priority:** the child ranks at least as high as its parent.
+- **Reservations:** while its parent runs, the parent's oldest queued child
+  is *urgent*, as long as no other child of it is starting or running. It
+  may start past any reservation regardless of priority, cutoff or a
+  consumed bypass, and the fit doesn't hold it out of the protected job's
+  shadow. One child at a time keeps EASY's bound: a sweep driver's two
+  hundred children would otherwise refill the protected job's room for as
+  long as the driver lives. Its parent
+  already holds more than the protected job could gain by waiting, and can't
+  progress without it. That is a priority inversion the reservation would
+  otherwise cause: np-rank held 13G and 6 CPUs for 17 min while its GPU
+  child queued behind a backfill window.
+- **Stalls:** a job with a starting or running child, or an urgent queued
+  child that could start beside it, is never offered to the stall
+  detector. "Beside it" means every other attempt of ours ended and the
+  parent still holding what it holds, in memory, CPU and VRAM (count mode:
+  both run-count limits allow two). A child that can never fit beside its
+  parent waits on the parent's end, and the parent on the child: the stall
+  detector still breaks that cycle.
+- **Shown:** `mlq show` lists `parent` and `children`.
+- **Lending (a note, not built):**
+  - CPU is lent already: an idle parent's measured use is about 0, so it's
+    charged a quarter CPU rather than its grant.
+  - Memory could be lent by capping a waiting parent's forecast growth at
+    what it holds. But a parent resumes when its child ends, and may then
+    grow into what it was forecast. Lending is sound only if the child must
+    end first, which a `follow` with a timeout doesn't guarantee.
+  - Under count admission, a parent at `--max-parallel-runs 1` still keeps
+    its child out. Controlled admission has no count cap by default.
+
 ### Live mutations
 
 | Mutation | Allowed when | Notes |

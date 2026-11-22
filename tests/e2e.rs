@@ -3344,6 +3344,43 @@ fn set_resources_recharges_queued_and_running_jobs() {
     q.cli(&["cancel", &id]);
 }
 
+/// A driver job that submits a child and waits on it: the child records
+/// its parent, ranks at least as high, and both show the link.
+#[test]
+fn a_job_submitted_from_inside_a_job_is_its_child() {
+    let q = TestQueue::new();
+    let dir = q.dir.path();
+    let script = format!(
+        "\"$MLQ\" submit --name child --priority 0 --json -- true > {out}/child.json; \
+         \"$MLQ\" submit --name loose --no-parent --json -- true > {out}/loose.json; sleep 1",
+        out = dir.display()
+    );
+    let mlq = format!("MLQ={}", env!("CARGO_BIN_EXE_mlq"));
+    let state = format!("MLQUEUE_STATE_DIR={}", q.state_dir().display());
+    let runtime = format!("MLQUEUE_RUNTIME_DIR={}", dir.join("runtime").display());
+    let config = format!("MLQUEUE_CONFIG_FILE={}", dir.join("config.toml").display());
+    let parent = q.submit(
+        &["--priority", "5", "--max-parallel-runs", "4", "--env", &mlq, "--env", &state, "--env", &runtime, "--env", &config],
+        &["sh", "-c", &script],
+    );
+    q.wait_state(parent, "succeeded", Duration::from_secs(30));
+    let id = |file: &str| -> i64 {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"].as_i64().unwrap()
+    };
+    let (child, loose) = (id("child.json"), id("loose.json"));
+    let child_view = q.job(child);
+    assert_eq!(child_view["parent"], parent, "{child_view}");
+    assert_eq!(child_view["priority"], 5, "inherits the parent's priority");
+    assert!(q.job(loose).get("parent").is_none());
+    assert_eq!(q.job(parent)["children"], serde_json::json!([child]));
+    let human = q.cli(&["show", &child.to_string()]);
+    assert!(human.contains(&format!("parent:           job {parent}")), "{human}");
+    // Submitted from outside a running job, the variable names nothing.
+    let orphan = q.submit(&["--env", &format!("MLQ_PARENT_JOB={parent}")], &["true"]);
+    assert!(q.job(orphan).get("parent").is_none(), "the parent is no longer running");
+}
+
 #[test]
 fn a_nested_systemd_run_scope_is_charged_to_the_attempt() {
     if !user_bus() {

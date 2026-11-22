@@ -102,6 +102,7 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
   - The similar key masks hex digests and the cwd. casmi's per-submission `.snap/<hash>` had kept 41 of the last day's 66 attempts on defaults. Jobs are re-keyed at daemon start.
   - Status reads `CPUs 6.25/22 in use (granted 18/48)`.
   - Design note: ARCHITECTURE.md, "CPU on measured use".
+- **Parent and child jobs (G):** `mlq submit` inside a job records `MLQ_PARENT_JOB` in the child's env (no schema change). The child inherits max(own, parent) priority. While its parent runs, the parent's oldest queued child (none of its siblings starting or running) starts past any reservation. The parent is exempt from stall kills while a child runs, or while its urgent child could start beside it; a child that can never fit beside its parent leaves the parent to the stall detector, which breaks the deadlock. `mlq show` lists parent and children. CPU lending already falls out of the measured CPU charge. Memory lending is a note in ARCHITECTURE.md, "Children".
 - **follow (32a4245):** it reconnects across daemon restarts for `--reconnect-timeout` (5m), then exits 200 ("daemon gone"); otherwise it exits only on a terminal state.
 - **Regression tests:**
   - rt9-rt12 fail on 62b1558.
