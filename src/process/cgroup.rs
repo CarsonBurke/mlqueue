@@ -588,6 +588,76 @@ fn verify_limits(spec: &ScopeSpec, path: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// What a bounded child run produced. `success` is `None` when the exit
+/// status was lost: mlqd ignores SIGCHLD so detached runners reap
+/// themselves, and the kernel then reaps every child, so waiting for one
+/// fails with ECHILD. Callers judge such a run by its output.
+pub struct Finished {
+    pub success: Option<bool>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Finished {
+    /// Succeeded, or exited with an unknown status and printed no error.
+    pub fn ok(&self) -> bool {
+        self.success.unwrap_or(self.stderr.trim().is_empty())
+    }
+}
+
+/// Run `program` with a deadline, draining its pipes on threads so a large
+/// output cannot block it. Works under an ignored SIGCHLD.
+pub fn run_bounded(
+    program: &str,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> io::Result<Finished> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = std::time::Instant::now() + timeout;
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status.success()),
+            Ok(None) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {
+                // Auto-reaped: it has exited, and its pipes close with it.
+                break None;
+            }
+            Err(err) => return Err(err),
+        }
+        if std::time::Instant::now() >= deadline {
+            // A wedged tool (a hung driver, a stuck bus) costs a reading,
+            // never the caller.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Ok(Finished {
+        success,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
 pub fn stop_unit(unit: &str) {
     let _ = Command::new("systemctl")
         .args(["--user", "stop", "--no-block", unit])
@@ -598,51 +668,49 @@ pub fn stop_unit(unit: &str) {
 /// unit if no unit file defines it. `properties` are `Name=value` pairs as
 /// `systemctl set-property` takes them.
 pub fn configure_slice(slice: &str, properties: &[String]) -> io::Result<()> {
+    const BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     if properties.is_empty() {
         return Ok(());
     }
-    let set = Command::new("systemctl")
-        .args(["--user", "set-property", "--runtime", slice])
-        .args(properties)
-        .output()?;
-    if set.status.success() {
+    let set_args: Vec<String> = ["--user", "set-property", "--runtime", slice]
+        .iter()
+        .map(|arg| arg.to_string())
+        .chain(properties.iter().cloned())
+        .collect();
+    if run_bounded("systemctl", &set_args, BUS_TIMEOUT)?.ok() {
         return Ok(());
     }
     // Not loaded: start it as a transient slice, then set the properties.
-    let start = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "StartTransientUnit",
-            "ssa(sv)a(sa(sv))",
-            slice,
-            "fail",
-            "1",
-            "Description",
-            "s",
-            "mlqueue jobs",
-            "0",
-        ])
-        .output()?;
-    if !start.status.success() {
-        return Err(io::Error::other(format!(
-            "creating {slice}: {}",
-            String::from_utf8_lossy(&start.stderr).trim()
-        )));
+    let start_args: Vec<String> = [
+        "--user",
+        "call",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        slice,
+        "fail",
+        "1",
+        "Description",
+        "s",
+        "mlqueue jobs",
+        "0",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    let start = run_bounded("busctl", &start_args, BUS_TIMEOUT)?;
+    if !start.ok() {
+        return Err(io::Error::other(format!("creating {slice}: {}", start.stderr.trim())));
     }
-    let set = Command::new("systemctl")
-        .args(["--user", "set-property", "--runtime", slice])
-        .args(properties)
-        .output()?;
-    if set.status.success() {
+    let set = run_bounded("systemctl", &set_args, BUS_TIMEOUT)?;
+    if set.ok() {
         Ok(())
     } else {
         Err(io::Error::other(format!(
             "setting {slice} properties: {}",
-            String::from_utf8_lossy(&set.stderr).trim()
+            set.stderr.trim()
         )))
     }
 }
@@ -650,6 +718,24 @@ pub fn configure_slice(slice: &str, properties: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bounded_run_survives_an_ignored_sigchld() {
+        // Fork a helper so the test process's own SIGCHLD stays untouched.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+            let args = vec!["-c".to_string(), "echo hi".to_string()];
+            let code = match run_bounded("sh", &args, std::time::Duration::from_secs(10)) {
+                Ok(done) if done.ok() && done.stdout == "hi\n" => 0,
+                _ => 1,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
 
     #[test]
     fn psi_reads_ten_second_averages_in_hundredths() {

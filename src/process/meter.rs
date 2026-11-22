@@ -363,45 +363,9 @@ fn run_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> std::io::Result<(bool, String)> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Drain both pipes on threads so a large dump cannot block the child.
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
-        buf
-    });
-    let err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-    text.push_str(&String::from_utf8_lossy(&err.join().unwrap_or_default()));
-    match status {
-        Some(status) => Ok((status.success(), text)),
-        None => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out")),
-    }
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let done = cgroup::run_bounded(program, &args, timeout)?;
+    Ok((done.ok(), done.stdout + &done.stderr))
 }
 
 /// Resident memory of one process: anonymous plus shared memory pages.

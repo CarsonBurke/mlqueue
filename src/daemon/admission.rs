@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -355,30 +355,13 @@ fn vram_probe_loop(probe: &str, shared: &Mutex<VramReading>) {
 }
 
 fn run_with_timeout(probe: &str, args: &[&str]) -> std::io::Result<String> {
-    let mut child = Command::new(probe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + VRAM_PROBE_TIMEOUT;
-    loop {
-        if child.try_wait()?.is_some() {
-            let mut out = String::new();
-            use std::io::Read;
-            if let Some(mut stdout) = child.stdout.take() {
-                stdout.read_to_string(&mut out)?;
-            }
-            return Ok(out);
-        }
-        if Instant::now() >= deadline {
-            // A wedged driver makes the reading stale, never the daemon.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::other("probe timed out"));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let done = cgroup::run_bounded(probe, &args, VRAM_PROBE_TIMEOUT)?;
+    // An unknown status (auto-reaped) is judged by the parse that follows.
+    if done.success == Some(false) {
+        return Err(std::io::Error::other(format!("{probe} failed: {}", done.stderr.trim())));
     }
+    Ok(done.stdout)
 }
 
 fn probe_once(probe: &str) -> std::io::Result<VramReading> {
