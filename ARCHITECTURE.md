@@ -273,9 +273,11 @@ Headroom per pass:
   yet is charged its whole forecast. A stale probe (older than 15 s) holds
   back jobs that need VRAM.
 
-On an idle queue the CPU budget is waived; memory never is, since it would
-come out of the desktop's reserve. VRAM is charged at most the card less its
-reserve.
+On an idle queue the CPU budget is waived, and memory is charged down to the
+measured peak when only the margin above it does not fit, never below it:
+below, the job would come out of the desktop's reserve. VRAM is charged at
+most the card less twice its reserve, so a trainer learned at nearly the
+whole card runs once foreign use is within the reserve.
 
 **EASY backfill.** The head that does not fit is protected. Its shadow start
 is when, releasing running attempts in order of forecast end (start plus
