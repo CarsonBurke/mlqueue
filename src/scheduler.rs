@@ -103,6 +103,42 @@ pub fn plan_pass(
     eligible: &[Candidate],
     reservation: Option<&ReservationSnapshot>,
 ) -> PassOutcome {
+    plan_pass_with(active, eligible, reservation, &mut CountFit)
+}
+
+/// What "fits" means for one pass. Count mode is the formula alone;
+/// controlled admission adds measured memory, CPU and VRAM headroom
+/// (`crate::controller`). The protection and backfill rules above are the
+/// same for both, which holds only if a fit is monotone within a pass:
+/// admitting a job may never make another job fit that did not fit before.
+pub trait Fit {
+    /// Whether `candidate` may start next, given the shadow set's limits.
+    fn fits(&mut self, shadow_limits: &[u32], candidate: &Candidate) -> bool;
+    /// `candidate` was admitted: charge it to the shadow state.
+    fn admit(&mut self, _candidate: &Candidate) {}
+    /// No further start is allowed this pass, whatever fits. Ends the pass
+    /// without protecting anyone: a full start budget is not a fit failure.
+    fn exhausted(&self) -> bool {
+        false
+    }
+}
+
+/// The count formula alone: `maxParallelRuns` semantics v4.
+pub struct CountFit;
+
+impl Fit for CountFit {
+    fn fits(&mut self, shadow_limits: &[u32], candidate: &Candidate) -> bool {
+        can_admit(shadow_limits, candidate.limit)
+    }
+}
+
+/// [`plan_pass`] under an arbitrary [`Fit`].
+pub fn plan_pass_with(
+    active: &[ActiveLease],
+    eligible: &[Candidate],
+    reservation: Option<&ReservationSnapshot>,
+    fit: &mut dyn Fit,
+) -> PassOutcome {
     debug_assert!(eligible.windows(2).all(|w| {
         w[0].priority > w[1].priority
             || (w[0].priority == w[1].priority && w[0].ready_seq < w[1].ready_seq)
@@ -158,6 +194,9 @@ pub fn plan_pass(
     }
 
     loop {
+        if fit.exhausted() {
+            break;
+        }
         match &mut res {
             Some(r) => {
                 // Step 2: the protected job starts the moment it fits,
@@ -166,7 +205,8 @@ pub fn plan_pass(
                     .iter()
                     .find(|c| c.job_id == r.job_id)
                     .expect("protected job verified eligible");
-                if can_admit(&shadow_limits, protected.limit) {
+                if fit.fits(&shadow_limits, protected) {
+                    fit.admit(protected);
                     outcome.starts.push(Start {
                         job_id: protected.job_id,
                         bypasses: None,
@@ -196,10 +236,11 @@ pub fn plan_pass(
                         && c.priority == protected.priority
                         && !r.consumed.contains(&c.job_id)
                         && !started.contains(&c.job_id)
-                        && can_admit(&shadow_limits, c.limit)
+                        && fit.fits(&shadow_limits, c)
                 });
                 match backfill {
                     Some(c) => {
+                        fit.admit(c);
                         outcome.starts.push(Start {
                             job_id: c.job_id,
                             bypasses: Some(r.job_id),
@@ -220,7 +261,8 @@ pub fn plan_pass(
                 let Some(head) = eligible.iter().find(|c| !started.contains(&c.job_id)) else {
                     break;
                 };
-                if can_admit(&shadow_limits, head.limit) {
+                if fit.fits(&shadow_limits, head) {
+                    fit.admit(head);
                     outcome.starts.push(Start {
                         job_id: head.job_id,
                         bypasses: None,

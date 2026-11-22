@@ -1,0 +1,638 @@
+//! Controlled admission: a feedback controller over measured host state.
+//! Pure; the coordinator gathers the readings and commits the decisions.
+//!
+//! Each pass has two layers. Pass-level gates decide whether anything may
+//! start at all: desktop pressure, jobs-slice pressure and the slow-start
+//! window. A closed gate starts nothing and protects no one, because the
+//! head failing a gate says nothing about whether it fits. When the gates
+//! are open, [`ResourceFit`] generalises the count formula's fit check to
+//! measured headroom, and the scheduler's protection and backfill rules run
+//! unchanged on top of it.
+//!
+//! The two failure modes it exists to prevent pull in opposite directions:
+//! over-admission (jobs that together exceed RAM, so the kernel or the
+//! desktop pays) and under-admission (idle hardware behind reservations
+//! sized from guesses). Headroom is therefore measured, not declared: the
+//! kernel's MemAvailable already counts what running jobs hold, and only
+//! their forecast growth beyond what they hold now is reserved on top.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{AttemptId, JobId};
+use crate::process::cgroup::Pressure;
+use crate::scheduler::{Candidate, Fit, can_admit};
+
+/// What a job is forecast to need.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Demand {
+    pub memory: u64,
+    pub vram: u64,
+    pub cpu_millis: u32,
+}
+
+/// A running (or launching) attempt as the controller sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub attempt_id: AttemptId,
+    pub forecast: Demand,
+    /// Resident memory now, including cgroups it escaped into.
+    pub resident: u64,
+    /// VRAM the latest probe attributed to it; `None` if the probe predates
+    /// the attempt or never saw it.
+    pub vram: Option<u64>,
+    /// Started within the ramp window, or not yet started.
+    pub ramping: bool,
+}
+
+/// One reading of the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Host {
+    pub mem_available: u64,
+    /// The jobs slice's MemoryMax less its memory.current, if it has one.
+    pub slice_room: Option<u64>,
+    /// Free VRAM per the latest probe, if a probe is configured and fresh.
+    pub vram_free: Option<u64>,
+    /// A probe is configured. When it is but `vram_free` is `None`, the
+    /// reading is stale and jobs that need VRAM wait.
+    pub vram_probed: bool,
+    /// Worst PSI over the protected desktop cgroups.
+    pub desktop: Pressure,
+    /// PSI of the jobs slice itself.
+    pub jobs: Pressure,
+}
+
+/// Thresholds and budgets, from `[admission]`. PSI values are avg10 in
+/// hundredths of a percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_reserve: u64,
+    pub cpu_budget_millis: u32,
+    pub vram_reserve: u64,
+    pub desktop_memory_some: u32,
+    pub desktop_cpu_some: u32,
+    pub desktop_io_full: u32,
+    pub jobs_memory_full: u32,
+}
+
+/// Why a pass starts nothing, or why one job waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocker {
+    /// A desktop cgroup or the jobs slice is under pressure.
+    PressureBackoff,
+    /// The slow-start window is full of ramping attempts.
+    RampLimit,
+    WaitingForMemory,
+    WaitingForCpus,
+    WaitingForVram,
+}
+
+impl Blocker {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::PressureBackoff => "pressure_backoff",
+            Self::RampLimit => "ramp_limit",
+            Self::WaitingForMemory => "waiting_for_memory",
+            Self::WaitingForCpus => "waiting_for_cpus",
+            Self::WaitingForVram => "waiting_for_vram",
+        }
+    }
+}
+
+/// Which pressure threshold tripped, for status and logs.
+pub fn pressure_trip(host: &Host, limits: &Limits) -> Option<String> {
+    let checks = [
+        ("desktop memory some", host.desktop.memory_some, limits.desktop_memory_some),
+        ("desktop cpu some", host.desktop.cpu_some, limits.desktop_cpu_some),
+        ("desktop io full", host.desktop.io_full, limits.desktop_io_full),
+        ("jobs memory full", host.jobs.memory_full, limits.jobs_memory_full),
+    ];
+    checks
+        .into_iter()
+        .find(|&(_, value, limit)| value >= limit)
+        .map(|(name, value, limit)| {
+            format!(
+                "{name} {:.2}% >= {:.2}%",
+                f64::from(value) / 100.0,
+                f64::from(limit) / 100.0
+            )
+        })
+}
+
+/// Slow start with multiplicative back-off (AIMD) on the number of
+/// attempts allowed to ramp at once. Most jobs reach their peak within two
+/// minutes (72% of CASMI's), and PSI avg10 lags by about ten seconds, so a
+/// burst of admissions shows its cost only after the fact; the window
+/// bounds how much can be in flight when it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    pub size: u32,
+    pub max: u32,
+    /// Inside a pressure episode: the window was already halved for it.
+    pub in_episode: bool,
+    /// Ramping attempts last pass, with whether a back-off hit them.
+    ramping: BTreeMap<AttemptId, bool>,
+}
+
+impl Window {
+    pub fn new(initial: u32, max: u32) -> Self {
+        Self {
+            size: initial.clamp(1, max.max(1)),
+            max: max.max(1),
+            in_episode: false,
+            ramping: BTreeMap::new(),
+        }
+    }
+
+    /// Fold one pass's observations in. `ramping` lists the attempts in the
+    /// ramp window now, `running` whether any attempt holds a lease, and
+    /// `backoff` whether a back-off event happened (pressure, or an OOM kill
+    /// the job's own cap did not cause). One episode halves the window once,
+    /// however many passes it spans.
+    pub fn observe(&mut self, ramping: &[AttemptId], running: bool, backoff: bool) {
+        let starts_episode = backoff && !self.in_episode && running;
+        if starts_episode {
+            self.size = (self.size / 2).max(1);
+            for hit in self.ramping.values_mut() {
+                *hit = true;
+            }
+        }
+        self.in_episode = backoff && (self.in_episode || running);
+        let now: BTreeSet<AttemptId> = ramping.iter().copied().collect();
+        // An attempt that left the ramp without a back-off proves one more
+        // concurrent ramp safe. Attempts that ended inside it prove nothing.
+        let mut grew = 0;
+        self.ramping.retain(|attempt, hit| {
+            if now.contains(attempt) {
+                return true;
+            }
+            if !*hit {
+                grew += 1;
+            }
+            false
+        });
+        for attempt in now {
+            self.ramping.entry(attempt).or_insert(starts_episode);
+        }
+        self.size = (self.size + grew).min(self.max);
+    }
+
+    /// Ended inside the ramp window: forget it without growing.
+    pub fn forget(&mut self, attempt: AttemptId) {
+        self.ramping.remove(&attempt);
+    }
+
+    /// How many attempts may start this pass.
+    pub fn budget(&self, ramping: usize) -> u32 {
+        self.size.saturating_sub(u32::try_from(ramping).unwrap_or(u32::MAX))
+    }
+}
+
+/// The resource-vector fit for one pass.
+pub struct ResourceFit<'a> {
+    demands: &'a BTreeMap<JobId, Demand>,
+    memory: i128,
+    cpu: i64,
+    vram: Option<i128>,
+    /// Nothing runs and nothing was admitted yet: the head runs alone.
+    idle: bool,
+    budget: u32,
+    /// Why each candidate that did not fit waited, in check order.
+    pub waits: BTreeMap<JobId, Blocker>,
+}
+
+impl<'a> ResourceFit<'a> {
+    /// `demands` holds the forecast of every eligible job; `running` every
+    /// attempt holding a lease. `budget` is the window's start budget.
+    pub fn new(
+        host: &Host,
+        limits: &Limits,
+        running: &[Running],
+        demands: &'a BTreeMap<JobId, Demand>,
+        budget: u32,
+    ) -> Self {
+        // Memory a running attempt is forecast to grow into, beyond what
+        // MemAvailable already shows it holding.
+        let growth: i128 = running
+            .iter()
+            .map(|a| i128::from(a.forecast.memory.saturating_sub(a.resident)))
+            .sum();
+        let mut memory = i128::from(host.mem_available) - i128::from(limits.memory_reserve);
+        if let Some(room) = host.slice_room {
+            memory = memory.min(i128::from(room));
+        }
+        let vram = host.vram_free.map(|free| {
+            let growth: i128 = running
+                .iter()
+                .map(|a| i128::from(a.forecast.vram.saturating_sub(a.vram.unwrap_or(0))))
+                .sum();
+            i128::from(free) - i128::from(limits.vram_reserve) - growth
+        });
+        let cpu = i64::from(limits.cpu_budget_millis)
+            - running
+                .iter()
+                .map(|a| i64::from(a.forecast.cpu_millis))
+                .sum::<i64>();
+        Self {
+            demands,
+            memory: memory - growth,
+            cpu,
+            vram,
+            idle: running.is_empty(),
+            budget,
+            waits: BTreeMap::new(),
+        }
+    }
+
+    fn demand(&self, job: JobId) -> Demand {
+        self.demands.get(&job).copied().unwrap_or_default()
+    }
+
+    fn shortfall(&self, demand: &Demand) -> Option<Blocker> {
+        if i128::from(demand.memory) > self.memory {
+            return Some(Blocker::WaitingForMemory);
+        }
+        if i64::from(demand.cpu_millis) > self.cpu {
+            return Some(Blocker::WaitingForCpus);
+        }
+        if demand.vram > 0 {
+            match self.vram {
+                Some(free) if i128::from(demand.vram) <= free => {}
+                _ => return Some(Blocker::WaitingForVram),
+            }
+        }
+        None
+    }
+}
+
+impl Fit for ResourceFit<'_> {
+    fn fits(&mut self, shadow_limits: &[u32], candidate: &Candidate) -> bool {
+        if !can_admit(shadow_limits, candidate.limit) {
+            return false;
+        }
+        // An idle host starts the head whatever its forecast: a job larger
+        // than any headroom would otherwise wait forever, and alone it can
+        // only hurt itself (its cap, then the slice's).
+        if self.idle {
+            return true;
+        }
+        match self.shortfall(&self.demand(candidate.job_id)) {
+            None => true,
+            Some(blocker) => {
+                self.waits.entry(candidate.job_id).or_insert(blocker);
+                false
+            }
+        }
+    }
+
+    fn admit(&mut self, candidate: &Candidate) {
+        let demand = self.demand(candidate.job_id);
+        self.memory -= i128::from(demand.memory);
+        self.cpu -= i64::from(demand.cpu_millis);
+        if let Some(vram) = &mut self.vram {
+            *vram -= i128::from(demand.vram);
+        }
+        self.idle = false;
+        self.budget = self.budget.saturating_sub(1);
+    }
+
+    fn exhausted(&self) -> bool {
+        self.budget == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::GIB;
+    use crate::scheduler::{ActiveLease, ReservationSnapshot, plan_pass_with};
+
+    fn limits() -> Limits {
+        Limits {
+            memory_reserve: 8 * GIB,
+            cpu_budget_millis: 20_000,
+            vram_reserve: 3 * GIB,
+            desktop_memory_some: 200,
+            desktop_cpu_some: 2000,
+            desktop_io_full: 500,
+            jobs_memory_full: 1000,
+        }
+    }
+
+    fn host(mem_available_gib: u64) -> Host {
+        Host {
+            mem_available: mem_available_gib * GIB,
+            ..Host::default()
+        }
+    }
+
+    fn demand(memory_gib: u64, cpus: u32) -> Demand {
+        Demand {
+            memory: memory_gib * GIB,
+            vram: 0,
+            cpu_millis: cpus * 1000,
+        }
+    }
+
+    fn running(attempt: AttemptId, forecast: Demand, resident_gib: u64) -> Running {
+        Running {
+            attempt_id: attempt,
+            forecast,
+            resident: resident_gib * GIB,
+            vram: None,
+            ramping: false,
+        }
+    }
+
+    fn cand(job_id: JobId, limit: u32) -> Candidate {
+        Candidate {
+            job_id,
+            ready_seq: job_id,
+            limit,
+            priority: 0,
+        }
+    }
+
+    fn lease(job_id: JobId) -> ActiveLease {
+        ActiveLease {
+            job_id,
+            limit: u32::MAX,
+        }
+    }
+
+    fn starts(outcome: &crate::scheduler::PassOutcome) -> Vec<JobId> {
+        outcome.starts.iter().map(|s| s.job_id).collect()
+    }
+
+    #[test]
+    fn pressure_trips_name_the_threshold() {
+        let mut h = host(40);
+        assert_eq!(pressure_trip(&h, &limits()), None);
+        h.desktop.memory_some = 200;
+        assert!(pressure_trip(&h, &limits()).unwrap().starts_with("desktop memory some 2.00%"));
+        let mut h = host(40);
+        h.desktop.memory_some = 199;
+        h.jobs.memory_full = 1000;
+        assert!(pressure_trip(&h, &limits()).unwrap().starts_with("jobs memory full"));
+        // Jobs-slice memory *some* is the jobs' own reclaim, not a trip.
+        let mut h = host(40);
+        h.jobs.memory_some = 9000;
+        assert_eq!(pressure_trip(&h, &limits()), None);
+    }
+
+    #[test]
+    fn headroom_is_measured_availability_less_reserve_and_forecast_growth() {
+        // 30 GiB available, 8 reserved; a running job forecast at 10 holds
+        // 4 now, so 6 more are spoken for: 16 GiB of headroom.
+        let demands = BTreeMap::from([(1, demand(16, 1)), (2, demand(17, 1))]);
+        let run = [running(100, demand(10, 1), 4)];
+        let mut fit = ResourceFit::new(&host(30), &limits(), &run, &demands, 8);
+        assert!(fit.fits(&[u32::MAX], &cand(1, u32::MAX)));
+        assert!(!fit.fits(&[u32::MAX], &cand(2, u32::MAX)));
+        assert_eq!(fit.waits[&2], Blocker::WaitingForMemory);
+        // A job past its forecast reserves nothing more: MemAvailable
+        // already shows what it holds, so 22 GiB are free.
+        let run = [running(100, demand(2, 1), 9)];
+        let mut fit = ResourceFit::new(&host(30), &limits(), &run, &demands, 8);
+        assert!(fit.fits(&[u32::MAX], &cand(2, u32::MAX)));
+    }
+
+    #[test]
+    fn the_slice_bounds_headroom_too() {
+        let demands = BTreeMap::from([(1, demand(5, 1))]);
+        let mut h = host(40);
+        h.slice_room = Some(4 * GIB);
+        let run = [running(100, demand(1, 1), 1)];
+        let mut fit = ResourceFit::new(&h, &limits(), &run, &demands, 8);
+        assert!(!fit.fits(&[u32::MAX], &cand(1, u32::MAX)));
+    }
+
+    #[test]
+    fn admissions_in_one_pass_are_cumulative() {
+        // 20 GiB of headroom and three 8 GiB jobs: two start.
+        let demands: BTreeMap<_, _> = (1..=3).map(|j| (j, demand(8, 2))).collect();
+        let run = [running(100, demand(1, 1), 1)];
+        let mut fit = ResourceFit::new(&host(28), &limits(), &run, &demands, 8);
+        let eligible = [cand(1, u32::MAX), cand(2, u32::MAX), cand(3, u32::MAX)];
+        let outcome = plan_pass_with(&[lease(-1)], &eligible, None, &mut fit);
+        assert_eq!(starts(&outcome), vec![1, 2]);
+        // The third waits on memory and is protected.
+        assert_eq!(outcome.create_reservation.unwrap().job_id, 3);
+        assert_eq!(fit.waits[&3], Blocker::WaitingForMemory);
+    }
+
+    #[test]
+    fn cpu_grants_are_budgeted() {
+        let demands = BTreeMap::from([(1, demand(1, 8)), (2, demand(1, 4))]);
+        let run = [running(100, demand(1, 10), 1)];
+        let mut fit = ResourceFit::new(&host(60), &limits(), &run, &demands, 8);
+        assert!(fit.fits(&[], &cand(1, u32::MAX)));
+        fit.admit(&cand(1, u32::MAX));
+        assert!(!fit.fits(&[], &cand(2, u32::MAX)));
+        assert_eq!(fit.waits[&2], Blocker::WaitingForCpus);
+    }
+
+    #[test]
+    fn vram_counts_unattributed_growth_and_waits_on_a_stale_probe() {
+        let gpu = Demand {
+            memory: GIB,
+            vram: 10 * GIB,
+            cpu_millis: 1000,
+        };
+        let demands = BTreeMap::from([(1, gpu)]);
+        // 24 GiB free, 3 reserved; a just-started job forecast at 12 that
+        // the probe has not attributed yet holds all 12: 9 left.
+        let mut h = host(60);
+        h.vram_free = Some(24 * GIB);
+        h.vram_probed = true;
+        let mut fresh = running(100, gpu, 1);
+        fresh.forecast.vram = 12 * GIB;
+        let mut fit = ResourceFit::new(&h, &limits(), &[fresh.clone()], &demands, 8);
+        assert!(!fit.fits(&[], &cand(1, u32::MAX)));
+        assert_eq!(fit.waits[&1], Blocker::WaitingForVram);
+        // Once the probe sees it at 8, only 4 more are reserved: 13 left.
+        fresh.vram = Some(8 * GIB);
+        let mut fit = ResourceFit::new(&h, &limits(), &[fresh.clone()], &demands, 8);
+        assert!(fit.fits(&[], &cand(1, u32::MAX)));
+        // No fresh reading: a job that needs VRAM waits; one that does not
+        // is unaffected.
+        h.vram_free = None;
+        let mut fit = ResourceFit::new(&h, &limits(), &[fresh], &demands, 8);
+        assert!(!fit.fits(&[], &cand(1, u32::MAX)));
+        let cpu_only = BTreeMap::from([(2, demand(1, 1))]);
+        let mut fit = ResourceFit::new(&h, &limits(), &[running(100, gpu, 1)], &cpu_only, 8);
+        assert!(fit.fits(&[], &cand(2, u32::MAX)));
+    }
+
+    #[test]
+    fn an_idle_host_runs_a_head_larger_than_any_headroom() {
+        let demands = BTreeMap::from([(1, demand(200, 64)), (2, demand(1, 1))]);
+        let mut fit = ResourceFit::new(&host(30), &limits(), &[], &demands, 8);
+        let eligible = [cand(1, u32::MAX), cand(2, u32::MAX)];
+        let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
+        // It runs alone; the job behind it waits for room.
+        assert_eq!(starts(&outcome), vec![1]);
+    }
+
+    #[test]
+    fn explicit_count_caps_still_bind() {
+        let demands = BTreeMap::from([(1, demand(1, 1))]);
+        let mut fit = ResourceFit::new(&host(60), &limits(), &[], &demands, 8);
+        // An exclusive job running: nothing joins it, however much room.
+        assert!(!fit.fits(&[1], &cand(1, u32::MAX)));
+        assert!(!fit.fits(&[u32::MAX], &cand(1, 1)));
+    }
+
+    #[test]
+    fn the_start_budget_ends_a_pass_without_protecting_anyone() {
+        let demands: BTreeMap<_, _> = (1..=4).map(|j| (j, demand(1, 1))).collect();
+        let mut fit = ResourceFit::new(&host(60), &limits(), &[], &demands, 2);
+        let eligible: Vec<_> = (1..=4).map(|j| cand(j, u32::MAX)).collect();
+        let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
+        assert_eq!(starts(&outcome), vec![1, 2]);
+        assert!(outcome.create_reservation.is_none());
+    }
+
+    #[test]
+    fn a_protected_head_blocks_lower_priority_and_starts_when_room_returns() {
+        // Head needs 20 GiB, 10 available after the reserve: protected.
+        let demands = BTreeMap::from([(1, demand(20, 1)), (2, demand(2, 1))]);
+        let run = [running(100, demand(4, 1), 4)];
+        let mut low = cand(2, u32::MAX);
+        low.priority = -1;
+        let mut head = cand(1, u32::MAX);
+        head.priority = 0;
+        let eligible = [head.clone(), low.clone()];
+        let mut fit = ResourceFit::new(&host(18), &limits(), &run, &demands, 8);
+        let outcome = plan_pass_with(&[lease(-1)], &eligible, None, &mut fit);
+        assert!(starts(&outcome).is_empty(), "lower priority never backfills");
+        let protected = outcome.create_reservation.unwrap();
+        assert_eq!(protected.job_id, 1);
+        // Room returns: the protected head starts first.
+        let snapshot = ReservationSnapshot {
+            job_id: 1,
+            cutoff_seq: None,
+            consumed: protected.initial_consumed,
+        };
+        let mut fit = ResourceFit::new(&host(40), &limits(), &run, &demands, 8);
+        let outcome = plan_pass_with(&[lease(-1)], &eligible, Some(&snapshot), &mut fit);
+        assert_eq!(starts(&outcome), vec![1, 2]);
+        assert!(outcome.satisfy_reservation);
+    }
+
+    #[test]
+    fn equal_priority_small_jobs_backfill_once_while_the_head_waits() {
+        let demands = BTreeMap::from([(1, demand(20, 1)), (2, demand(2, 1)), (3, demand(2, 1))]);
+        let run = [running(100, demand(4, 1), 4)];
+        let eligible = [cand(1, u32::MAX), cand(2, u32::MAX), cand(3, u32::MAX)];
+        let mut fit = ResourceFit::new(&host(18), &limits(), &run, &demands, 8);
+        let outcome = plan_pass_with(&[lease(-1)], &eligible, None, &mut fit);
+        assert_eq!(starts(&outcome), vec![2, 3]);
+        assert!(outcome.starts.iter().all(|s| s.bypasses == Some(1)));
+    }
+
+    #[test]
+    fn one_pressure_episode_halves_the_window_once() {
+        let mut w = Window::new(8, 16);
+        w.observe(&[1, 2], true, true);
+        assert_eq!(w.size, 4);
+        w.observe(&[1, 2], true, true);
+        w.observe(&[1, 2], true, true);
+        assert_eq!(w.size, 4, "the same episode does not halve again");
+        w.observe(&[1, 2], true, false);
+        w.observe(&[1, 2], true, true);
+        assert_eq!(w.size, 2, "a new episode does");
+        // No back-off while nothing runs: the pressure is not the jobs'.
+        let mut idle = Window::new(8, 16);
+        idle.observe(&[], false, true);
+        assert_eq!(idle.size, 8);
+    }
+
+    #[test]
+    fn clean_ramps_grow_the_window_and_hit_ones_do_not() {
+        let mut w = Window::new(2, 4);
+        w.observe(&[1, 2], true, false);
+        assert_eq!(w.budget(2), 0);
+        // 1 leaves the ramp cleanly: +1.
+        w.observe(&[2], true, false);
+        assert_eq!(w.size, 3);
+        // A back-off while 2 and 3 ramp marks them; their exits add nothing.
+        w.observe(&[2, 3], true, true);
+        assert_eq!(w.size, 1);
+        w.observe(&[], true, false);
+        assert_eq!(w.size, 1);
+        // Growth is bounded by the maximum.
+        let mut w = Window::new(4, 4);
+        w.observe(&[1], true, false);
+        w.observe(&[], true, false);
+        assert_eq!(w.size, 4);
+        // An attempt that ended inside its ramp is forgotten without growth.
+        let mut w = Window::new(2, 8);
+        w.observe(&[7], true, false);
+        w.forget(7);
+        w.observe(&[], true, false);
+        assert_eq!(w.size, 2);
+    }
+
+    /// Randomized oracle over the fit: no pass admits a set whose summed
+    /// forecasts exceed the headroom, except a lone head on an idle host;
+    /// every admitted job satisfies the count formula; and the number of
+    /// starts never exceeds the budget.
+    #[test]
+    fn randomized_passes_never_over_admit() {
+        let mut seed: u64 = 0x5eed_cafe;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..3000 {
+            let n_run = next(4) as usize;
+            let run: Vec<Running> = (0..n_run)
+                .map(|i| running(100 + i as i64, demand(next(10), 1 + next(4) as u32), next(10)))
+                .collect();
+            let leases: Vec<ActiveLease> = (0..n_run)
+                .map(|i| ActiveLease {
+                    job_id: -(i as i64 + 1),
+                    limit: [1, 3, u32::MAX][next(3) as usize],
+                })
+                .collect();
+            let n = 1 + next(6) as i64;
+            let demands: BTreeMap<_, _> =
+                (1..=n).map(|j| (j, demand(next(16), 1 + next(8) as u32))).collect();
+            let eligible: Vec<Candidate> = (1..=n)
+                .map(|j| cand(j, [1, 2, 4, u32::MAX][next(4) as usize]))
+                .collect();
+            let h = host(next(64));
+            let budget = next(5) as u32;
+            let mut fit = ResourceFit::new(&h, &limits(), &run, &demands, budget);
+            let outcome = plan_pass_with(&leases, &eligible, None, &mut fit);
+            assert!(outcome.starts.len() as u32 <= budget);
+            let started: Vec<Demand> = outcome.starts.iter().map(|s| demands[&s.job_id]).collect();
+            let lone_head = run.is_empty() && started.len() == 1;
+            if !lone_head && !started.is_empty() {
+                let growth: i128 = run
+                    .iter()
+                    .map(|a| i128::from(a.forecast.memory.saturating_sub(a.resident)))
+                    .sum();
+                let room = i128::from(h.mem_available) - i128::from(8 * GIB) - growth;
+                // A lone head may exceed the room, but then nothing joins it.
+                let used: i128 = started.iter().map(|d| i128::from(d.memory)).sum();
+                assert!(used <= room, "over-admitted {used} into {room}");
+                let cpu: i64 = run.iter().map(|a| i64::from(a.forecast.cpu_millis)).sum::<i64>()
+                    + started.iter().map(|d| i64::from(d.cpu_millis)).sum::<i64>();
+                assert!(cpu <= 20_000, "over-granted {cpu} millicores");
+            }
+            let mut limits_now: Vec<u32> = leases.iter().map(|l| l.limit).collect();
+            for start in &outcome.starts {
+                let c = eligible.iter().find(|c| c.job_id == start.job_id).unwrap();
+                assert!(can_admit(&limits_now, c.limit));
+                limits_now.push(c.limit);
+            }
+        }
+    }
+}

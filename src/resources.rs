@@ -1,0 +1,554 @@
+//! Resource vocabulary for controlled admission: optional declarations, the
+//! history a forecast is learned from, CPU grants, and the thread-pool
+//! environment derived from a grant. Pure: no I/O.
+//!
+//! Declarations are hints and caps, never the basis of correctness. Agents
+//! guess resources badly (CASMI's declarations ran 3-10x real use) and size
+//! worker pools from the machine, so the daemon forecasts each job from what
+//! the same command measured before, and bounds parallelism inside a job by
+//! the CPUs it grants rather than by what the job asks for.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub const MIB: u64 = 1 << 20;
+pub const GIB: u64 = 1 << 30;
+
+/// Optional per-job declarations. `memory_bytes` is a hard cap (the scope's
+/// MemoryMax) and an upper bound on the forecast; `vram_bytes` is a hint
+/// that only raises the forecast; `cpu_millis` replaces the learned grant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Declared {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millis: Option<u32>,
+}
+
+impl Declared {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `6G`, `512M`, `1.5G`, `2T`, `4096K` (binary units) or plain bytes.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let scale = match unit.trim().to_ascii_uppercase().trim_end_matches("IB").trim_end_matches('B')
+    {
+        "" => 1u64,
+        "K" => 1 << 10,
+        "M" => MIB,
+        "G" => GIB,
+        "T" => 1 << 40,
+        _ => return Err(format!("expected a size like 6G, 512M or bytes, got {text:?}")),
+    };
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("expected a size like 6G, 512M or bytes, got {text:?}"))?;
+    let bytes = value * scale as f64;
+    if !bytes.is_finite() || bytes < 1.0 || bytes > u64::MAX as f64 {
+        return Err(format!("size {text:?} is out of range"));
+    }
+    Ok(bytes as u64)
+}
+
+/// `4`, `0.5`, `2.25` CPUs as millicores.
+pub fn parse_cpus(text: &str) -> Result<u32, String> {
+    let value: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("expected a CPU count like 4 or 0.5, got {text:?}"))?;
+    let millis = (value * 1000.0).round();
+    if !(1.0..=1_000_000.0).contains(&millis) {
+        return Err(format!("CPU count {text:?} is out of range"));
+    }
+    Ok(millis as u32)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1}G", bytes as f64 / GIB as f64)
+    } else {
+        format!("{}M", bytes.div_ceil(MIB))
+    }
+}
+
+pub fn format_cpus(millis: u32) -> String {
+    if millis % 1000 == 0 {
+        (millis / 1000).to_string()
+    } else {
+        format!("{:.2}", f64::from(millis) / 1000.0)
+    }
+}
+
+/// What one finished attempt measured: the unit a forecast learns from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sample {
+    /// Peak of memory.current less reclaimable page cache.
+    pub resident_peak: u64,
+    pub vram_peak: Option<u64>,
+    /// Highest CPU rate over a sampling window, in millicores.
+    pub cpu_peak_millis: u32,
+    /// The grant the attempt ran under.
+    pub cpu_granted_millis: u32,
+    /// Its CPU use averaged at least `saturation_permille` of its grant:
+    /// the grant, not the job, bounded what it could show.
+    pub saturated: bool,
+    pub wall_ms: u64,
+}
+
+/// Knobs for turning history into a forecast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForecastPolicy {
+    /// Forecast for a command with no history and no declaration.
+    pub default_memory: u64,
+    pub default_cpu_millis: u32,
+    pub max_cpu_millis: u32,
+    /// Margin over the largest measured peak, per mille (1250 = 1.25x).
+    pub memory_margin_permille: u32,
+}
+
+impl Default for ForecastPolicy {
+    fn default() -> Self {
+        Self {
+            default_memory: 2 * GIB,
+            default_cpu_millis: 4000,
+            max_cpu_millis: 16_000,
+            memory_margin_permille: 1250,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// The job's own declaration decided.
+    Declared,
+    /// Runs of the same argv in the same directory.
+    Learned,
+    /// Runs of a similar command: same directory and argv up to numbers
+    /// (seeds, run indices, output suffixes), or else the same job name.
+    LearnedFromSimilar,
+    /// No history and no declaration.
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Forecast {
+    pub memory_bytes: u64,
+    pub memory_basis: Basis,
+    pub vram_bytes: u64,
+    /// The CPU grant: quota, affinity width and thread-pool size.
+    pub cpu_millis: u32,
+    pub cpu_basis: Basis,
+    /// Expected wall time, from runs of the same argv only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<u64>,
+}
+
+impl Forecast {
+    /// CPUs in the affinity mask: the quota rounded up to whole CPUs.
+    pub fn cpu_count(&self) -> u32 {
+        self.cpu_millis.div_ceil(1000).max(1)
+    }
+}
+
+fn scaled(value: u64, permille: u32) -> u64 {
+    (u128::from(value) * u128::from(permille)).div_ceil(1000) as u64
+}
+
+/// Forecast a job from its declarations and the history of its command.
+/// `exact` holds the newest runs of the same command key, newest first;
+/// `similar` those of similar commands, used only when `exact` is empty.
+///
+/// A declaration never becomes the forecast on its own: agents' guesses ran
+/// 3-10x real use, and admitting against them rebuilt the idle-but-reserved
+/// ledger the controller replaces. Memory is the measured peak plus margin,
+/// bounded by the cap; without history it is the optimistic default, and
+/// the ramp window, the cap and the OOM victim order bound the damage of a
+/// wrong guess.
+pub fn forecast(
+    declared: &Declared,
+    exact: &[Sample],
+    similar: &[Sample],
+    policy: &ForecastPolicy,
+) -> Forecast {
+    let (samples, learned) = if !exact.is_empty() {
+        (exact, Basis::Learned)
+    } else {
+        (similar, Basis::LearnedFromSimilar)
+    };
+
+    let learned_memory = samples
+        .iter()
+        .map(|sample| scaled(sample.resident_peak, policy.memory_margin_permille))
+        .max()
+        .filter(|&peak| peak > 0);
+    let (memory_bytes, memory_basis) = match learned_memory {
+        Some(peak) => (peak.max(64 * MIB), learned),
+        None => (policy.default_memory, Basis::Default),
+    };
+    // The cap is a hard limit: forecasting above it would hold room the job
+    // can never use.
+    let (memory_bytes, memory_basis) = match declared.memory_bytes {
+        Some(cap) if cap <= memory_bytes => (cap, Basis::Declared),
+        _ => (memory_bytes, memory_basis),
+    };
+
+    let learned_cpu = samples.first().map(|newest| {
+        let mut millis = samples
+            .iter()
+            .map(|sample| sample.cpu_peak_millis)
+            .max()
+            .unwrap_or(0);
+        // A grant caps what the next run can show, so a saturated run would
+        // otherwise teach the controller its own too-small grant forever.
+        if newest.saturated {
+            millis = millis.max(newest.cpu_granted_millis.saturating_mul(2));
+        }
+        millis
+    });
+    let (cpu_millis, cpu_basis) = match (declared.cpu_millis, learned_cpu) {
+        (Some(millis), _) => (millis, Basis::Declared),
+        (None, Some(millis)) => (millis.div_ceil(1000) * 1000, learned),
+        (None, None) => (policy.default_cpu_millis, Basis::Default),
+    };
+    let cpu_millis = cpu_millis.clamp(1, policy.max_cpu_millis.max(1));
+
+    let learned_vram = samples
+        .iter()
+        .filter_map(|sample| sample.vram_peak)
+        .max()
+        .map(|peak| scaled(peak, 1100));
+    let vram_bytes = learned_vram
+        .unwrap_or(0)
+        .max(declared.vram_bytes.unwrap_or(0));
+
+    Forecast {
+        memory_bytes,
+        memory_basis,
+        vram_bytes,
+        cpu_millis,
+        cpu_basis,
+        wall_ms: exact.iter().map(|sample| sample.wall_ms).max(),
+    }
+}
+
+/// History keys for a command: `exact` names the same argv in the same
+/// directory; `similar` masks every run of digits, so `--seed 3 --out
+/// runs/exp12` and `--seed 4 --out runs/exp13` share a key. Hex digests, so
+/// argv never lands in an index verbatim twice.
+pub fn command_keys(argv: &[String], cwd: &str) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let digest = |parts: &mut dyn Iterator<Item = String>| {
+        let mut hasher = Sha256::new();
+        hasher.update(cwd.as_bytes());
+        for part in parts {
+            hasher.update([0]);
+            hasher.update(part.as_bytes());
+        }
+        hex::encode(&hasher.finalize()[..16])
+    };
+    let mask = |arg: &String| {
+        let mut out = String::with_capacity(arg.len());
+        let mut digits = false;
+        for c in arg.chars() {
+            if c.is_ascii_digit() {
+                if !digits {
+                    out.push('#');
+                }
+                digits = true;
+            } else {
+                out.push(c);
+                digits = false;
+            }
+        }
+        out
+    };
+    (
+        digest(&mut argv.iter().cloned()),
+        digest(&mut argv.iter().map(mask)),
+    )
+}
+
+/// Environment variables that size native thread pools, and Python's
+/// `os.cpu_count()` override (3.13+). Affinity bounds pools sized from
+/// `sched_getaffinity` (nproc, `os.process_cpu_count`, joblib, torch);
+/// these bound the ones sized from the machine's CPU count.
+pub const THREAD_POOL_VARS: &[&str] = &[
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMEXPR_MAX_THREADS",
+    "NUMBA_NUM_THREADS",
+    "RAYON_NUM_THREADS",
+    "POLARS_MAX_THREADS",
+    "TORCHINDUCTOR_COMPILE_THREADS",
+    "TF_NUM_INTRAOP_THREADS",
+    "GOMAXPROCS",
+    "PYTHON_CPU_COUNT",
+];
+
+/// Size every thread pool to the grant. A smaller positive value the job
+/// set itself (one thread per worker, say) is kept; a larger one is capped.
+pub fn apply_thread_env(env: &mut BTreeMap<String, String>, cpus: u32) {
+    for name in THREAD_POOL_VARS {
+        let keep = env
+            .get(*name)
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|value| value > 0 && value <= cpus);
+        if !keep {
+            env.insert((*name).to_string(), cpus.to_string());
+        }
+    }
+    env.insert("MLQ_CPUS".into(), cpus.to_string());
+}
+
+/// Choose `count` CPUs for a new attempt. `cores` lists the online CPUs by
+/// physical core; `load` counts the running attempts already pinned to each.
+/// Least-loaded CPUs win, so pins overlap only once every CPU is taken; among
+/// equals, the sibling of a CPU already chosen comes first, so a job fills
+/// whole cores and leaves other cores to other jobs.
+pub fn allocate_cpus(cores: &[Vec<u32>], load: &BTreeMap<u32, u32>, count: u32) -> Vec<u32> {
+    let all: Vec<(usize, u32)> = cores
+        .iter()
+        .enumerate()
+        .flat_map(|(core, cpus)| cpus.iter().map(move |&cpu| (core, cpu)))
+        .collect();
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let mut load = load.clone();
+    let mut chosen: Vec<(usize, u32)> = Vec::new();
+    let count = (count as usize).max(1);
+    while chosen.len() < count {
+        let core_load = |core: usize| -> u32 {
+            cores[core]
+                .iter()
+                .map(|cpu| load.get(cpu).copied().unwrap_or(0))
+                .sum()
+        };
+        let candidates = all.iter().filter(|entry| {
+            // A CPU is chosen twice only when the grant exceeds the host.
+            chosen.len() >= all.len() || !chosen.contains(entry)
+        });
+        let &(core, cpu) = candidates
+            .min_by_key(|&&(core, cpu)| {
+                (
+                    load.get(&cpu).copied().unwrap_or(0),
+                    !chosen.iter().any(|&(c, _)| c == core),
+                    core_load(core),
+                    cpu,
+                )
+            })
+            .expect("at least one CPU");
+        chosen.push((core, cpu));
+        *load.entry(cpu).or_default() += 1;
+    }
+    let mut cpus: Vec<u32> = chosen.into_iter().map(|(_, cpu)| cpu).collect();
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(resident_gib: u64) -> Sample {
+        Sample {
+            resident_peak: resident_gib * GIB,
+            cpu_peak_millis: 2000,
+            cpu_granted_millis: 4000,
+            wall_ms: 60_000,
+            ..Sample::default()
+        }
+    }
+
+    #[test]
+    fn sizes_and_cpus_parse() {
+        assert_eq!(parse_size("6G"), Ok(6 * GIB));
+        assert_eq!(parse_size("1.5g"), Ok(3 * GIB / 2));
+        assert_eq!(parse_size("512MiB"), Ok(512 * MIB));
+        assert_eq!(parse_size("4096"), Ok(4096));
+        assert!(parse_size("6Q").is_err());
+        assert!(parse_size("0").is_err());
+        assert_eq!(parse_cpus("4"), Ok(4000));
+        assert_eq!(parse_cpus("0.5"), Ok(500));
+        assert!(parse_cpus("0").is_err());
+    }
+
+    #[test]
+    fn an_unknown_command_gets_the_defaults() {
+        let f = forecast(&Declared::default(), &[], &[], &ForecastPolicy::default());
+        assert_eq!(f.memory_bytes, 2 * GIB);
+        assert_eq!(f.memory_basis, Basis::Default);
+        assert_eq!(f.cpu_millis, 4000);
+        assert_eq!(f.vram_bytes, 0);
+        assert_eq!(f.wall_ms, None);
+    }
+
+    #[test]
+    fn history_beats_an_overstated_declaration() {
+        // Declared 12 GiB, measured 2 and 3 GiB: the forecast is 1.25 x 3.
+        let declared = Declared {
+            memory_bytes: Some(12 * GIB),
+            ..Declared::default()
+        };
+        let f = forecast(
+            &declared,
+            &[sample(2), sample(3)],
+            &[],
+            &ForecastPolicy::default(),
+        );
+        assert_eq!(f.memory_bytes, 3 * GIB * 5 / 4);
+        assert_eq!(f.memory_basis, Basis::Learned);
+        assert_eq!(f.wall_ms, Some(60_000));
+    }
+
+    #[test]
+    fn a_declaration_alone_never_becomes_the_forecast() {
+        // A 40 GiB guess with no history is admitted at the optimistic
+        // default; the cap only enforces.
+        let declared = Declared {
+            memory_bytes: Some(40 * GIB),
+            ..Declared::default()
+        };
+        let f = forecast(&declared, &[], &[], &ForecastPolicy::default());
+        assert_eq!(f.memory_bytes, 2 * GIB);
+        assert_eq!(f.memory_basis, Basis::Default);
+        // A cap below the default bounds it.
+        let declared = Declared {
+            memory_bytes: Some(GIB),
+            ..Declared::default()
+        };
+        let f = forecast(&declared, &[], &[], &ForecastPolicy::default());
+        assert_eq!(f.memory_bytes, GIB);
+        assert_eq!(f.memory_basis, Basis::Declared);
+    }
+
+    #[test]
+    fn similar_commands_share_history_but_not_exact_keys() {
+        let cwd = "/repo";
+        let argv = |seed: &str| -> Vec<String> {
+            ["python", "train.py", "--seed", seed, "--out", &format!("runs/s{seed}")]
+                .map(String::from)
+                .to_vec()
+        };
+        let (exact3, similar3) = command_keys(&argv("3"), cwd);
+        let (exact41, similar41) = command_keys(&argv("41"), cwd);
+        assert_ne!(exact3, exact41);
+        assert_eq!(similar3, similar41);
+        let (_, elsewhere) = command_keys(&argv("3"), "/other");
+        assert_ne!(similar3, elsewhere);
+        let other: Vec<String> = ["python", "eval.py", "--seed", "3"].map(String::from).to_vec();
+        assert_ne!(command_keys(&other, cwd).1, similar3);
+    }
+
+    #[test]
+    fn the_cap_bounds_the_forecast() {
+        let declared = Declared {
+            memory_bytes: Some(3 * GIB),
+            ..Declared::default()
+        };
+        let f = forecast(&declared, &[sample(3)], &[], &ForecastPolicy::default());
+        assert_eq!(f.memory_bytes, 3 * GIB);
+        assert_eq!(f.memory_basis, Basis::Declared);
+    }
+
+    #[test]
+    fn exact_history_wins_over_the_name_family() {
+        let f = forecast(
+            &Declared::default(),
+            &[sample(1)],
+            &[sample(10)],
+            &ForecastPolicy::default(),
+        );
+        assert_eq!(f.memory_bytes, GIB * 5 / 4);
+        let f = forecast(&Declared::default(), &[], &[sample(10)], &ForecastPolicy::default());
+        assert_eq!(f.memory_bytes, 10 * GIB * 5 / 4);
+        assert_eq!(f.memory_basis, Basis::LearnedFromSimilar);
+        // Wall time is only learned from the same argv.
+        assert_eq!(f.wall_ms, None);
+    }
+
+    #[test]
+    fn a_saturated_run_doubles_its_grant() {
+        let mut starved = sample(1);
+        starved.cpu_peak_millis = 4000;
+        starved.saturated = true;
+        let f = forecast(&Declared::default(), &[starved], &[], &ForecastPolicy::default());
+        assert_eq!(f.cpu_millis, 8000);
+        // An unsaturated run keeps its measured peak, rounded up to a CPU.
+        let mut calm = sample(1);
+        calm.cpu_peak_millis = 1400;
+        let f = forecast(&Declared::default(), &[calm], &[], &ForecastPolicy::default());
+        assert_eq!(f.cpu_millis, 2000);
+        // Bounded by the per-job maximum.
+        starved.cpu_granted_millis = 16_000;
+        let f = forecast(&Declared::default(), &[starved], &[], &ForecastPolicy::default());
+        assert_eq!(f.cpu_millis, 16_000);
+    }
+
+    #[test]
+    fn declared_cpus_and_vram_are_honoured() {
+        let declared = Declared {
+            cpu_millis: Some(500),
+            vram_bytes: Some(8 * GIB),
+            ..Declared::default()
+        };
+        let mut s = sample(1);
+        s.vram_peak = Some(10 * GIB);
+        let f = forecast(&declared, &[s], &[], &ForecastPolicy::default());
+        assert_eq!(f.cpu_millis, 500);
+        assert_eq!(f.cpu_count(), 1);
+        // A measured VRAM peak above the declaration wins: the card cannot
+        // throttle, so an overrun takes room promised to other jobs.
+        assert_eq!(f.vram_bytes, 11 * GIB);
+    }
+
+    #[test]
+    fn thread_env_caps_pools_and_keeps_smaller_values() {
+        let mut env = BTreeMap::from([
+            ("OMP_NUM_THREADS".to_string(), "1".to_string()),
+            ("MKL_NUM_THREADS".to_string(), "64".to_string()),
+        ]);
+        apply_thread_env(&mut env, 4);
+        assert_eq!(env["OMP_NUM_THREADS"], "1");
+        assert_eq!(env["MKL_NUM_THREADS"], "4");
+        assert_eq!(env["PYTHON_CPU_COUNT"], "4");
+        assert_eq!(env["MLQ_CPUS"], "4");
+    }
+
+    #[test]
+    fn cpus_fill_whole_idle_cores_before_sharing() {
+        let cores = vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]];
+        let first = allocate_cpus(&cores, &BTreeMap::new(), 4);
+        assert_eq!(first, vec![0, 1, 4, 5]);
+        let load: BTreeMap<u32, u32> = first.iter().map(|&cpu| (cpu, 1)).collect();
+        let second = allocate_cpus(&cores, &load, 4);
+        assert_eq!(second, vec![2, 3, 6, 7], "a second job gets the idle cores");
+        let mut load = load;
+        for cpu in &second {
+            load.insert(*cpu, 1);
+        }
+        // Fully pinned: a third job overlaps, still filling whole cores.
+        let third = allocate_cpus(&cores, &load, 2);
+        assert_eq!(third, vec![0, 4]);
+        // A grant larger than the host gets every CPU once.
+        assert_eq!(allocate_cpus(&cores, &BTreeMap::new(), 12).len(), 8);
+    }
+}

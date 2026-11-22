@@ -1,0 +1,714 @@
+//! Kernel readings and systemd scopes for controlled admission.
+//!
+//! Everything here reads kernel counters (cgroup v2 files, `/proc/meminfo`,
+//! PSI) or asks the user manager for a transient scope. The policy that
+//! interprets the readings is pure and lives in `crate::controller`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// The ten-second PSI averages of one cgroup (or the host), in hundredths of
+/// a percent so the policy stays in integers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pressure {
+    pub memory_some: u32,
+    pub memory_full: u32,
+    pub cpu_some: u32,
+    pub io_full: u32,
+}
+
+impl Pressure {
+    /// The worst of each field across several cgroups.
+    pub fn max(self, other: Pressure) -> Pressure {
+        Pressure {
+            memory_some: self.memory_some.max(other.memory_some),
+            memory_full: self.memory_full.max(other.memory_full),
+            cpu_some: self.cpu_some.max(other.cpu_some),
+            io_full: self.io_full.max(other.io_full),
+        }
+    }
+}
+
+/// `avg10` of the `some` and `full` lines of a PSI file, in hundredths.
+fn parse_psi(text: &str) -> (u32, u32) {
+    let mut some = 0;
+    let mut full = 0;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let kind = fields.next();
+        let avg10 = fields
+            .find_map(|field| field.strip_prefix("avg10="))
+            .and_then(|value| value.parse::<f64>().ok())
+            .map(|value| (value * 100.0).round().max(0.0) as u32)
+            .unwrap_or(0);
+        match kind {
+            Some("some") => some = avg10,
+            Some("full") => full = avg10,
+            _ => {}
+        }
+    }
+    (some, full)
+}
+
+/// PSI of a cgroup directory (or `/proc/pressure` for the host). Missing
+/// files read as zero pressure: a cgroup that does not exist stalls nobody.
+pub fn pressure(dir: &Path, host: bool) -> Pressure {
+    let read = |name: &str| {
+        let path = if host {
+            dir.join(name)
+        } else {
+            dir.join(format!("{name}.pressure"))
+        };
+        fs::read_to_string(path).map(|text| parse_psi(&text)).unwrap_or((0, 0))
+    };
+    let (memory_some, memory_full) = read("memory");
+    let (cpu_some, _) = read("cpu");
+    let (_, io_full) = read("io");
+    Pressure {
+        memory_some,
+        memory_full,
+        cpu_some,
+        io_full,
+    }
+}
+
+pub fn host_pressure() -> Pressure {
+    pressure(Path::new("/proc/pressure"), true)
+}
+
+/// `/proc/meminfo` fields in bytes: (MemTotal, MemAvailable).
+pub fn meminfo() -> io::Result<(u64, u64)> {
+    let text = fs::read_to_string("/proc/meminfo")?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map(|kib| kib * 1024)
+    };
+    match (field("MemTotal:"), field("MemAvailable:")) {
+        (Some(total), Some(available)) => Ok((total, available)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MemTotal or MemAvailable missing from /proc/meminfo",
+        )),
+    }
+}
+
+/// The cgroup v2 path of a process, relative to the cgroup root (leading
+/// slash, as `/proc/PID/cgroup` prints it).
+pub fn process_cgroup(pid: i32) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(|path| path.trim().to_string())
+}
+
+pub fn absolute(cgroup: &str) -> PathBuf {
+    Path::new(CGROUP_ROOT).join(cgroup.trim_start_matches('/'))
+}
+
+/// The user manager's cgroup (`.../user@UID.service`), found from our own
+/// cgroup. Desktop slices named in the config are relative to it.
+pub fn user_manager_cgroup() -> Option<String> {
+    let own = process_cgroup(std::process::id() as i32)?;
+    let marker = own.find("/user@")?;
+    let end = own[marker..].find(".service")? + marker + ".service".len();
+    Some(own[..end].to_string())
+}
+
+/// Whether a cgroup still holds a live process. A removed cgroup is empty;
+/// an unreadable one is treated as populated, so a lease is never released
+/// on a reading error.
+pub fn populated(cgroup: &str) -> bool {
+    match fs::read_to_string(absolute(cgroup).join("cgroup.events")) {
+        Ok(text) => text.lines().any(|line| line.trim() == "populated 1"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+pub fn procs(cgroup: &str) -> Vec<i32> {
+    fs::read_to_string(absolute(cgroup).join("cgroup.procs"))
+        .map(|text| text.lines().filter_map(|line| line.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// SIGKILL every process in the cgroup, including ones forked while the
+/// kill runs (`cgroup.kill`, Linux 5.14+). Errors are ignored: an absent
+/// cgroup is already empty, and emptiness is re-checked by the caller.
+pub fn kill(cgroup: &str) {
+    let _ = fs::write(absolute(cgroup).join("cgroup.kill"), "1");
+}
+
+/// One reading of an attempt's scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// memory.current less reclaimable page cache: anon, shmem, kernel.
+    pub resident: u64,
+    pub anon: u64,
+    /// The kernel's high-water mark of memory.current (page cache included).
+    pub memory_peak: u64,
+    pub cpu_usage_usec: u64,
+    pub cpu_throttled_usec: u64,
+    /// memory.events: reclaim at MemoryHigh, hits of MemoryMax, OOM kills.
+    pub high_events: u64,
+    pub max_events: u64,
+    pub oom_kills: u64,
+    /// memory.events.local `oom`: this cgroup's own MemoryMax could not be
+    /// met by reclaim. Zero with `oom_kills > 0` means an ancestor (the
+    /// jobs slice) or the whole host ran out, not the job's own cap.
+    pub own_limit_ooms: u64,
+}
+
+impl Reading {
+    /// Fold the reading of a cgroup the job escaped into (a nested
+    /// `systemd-run --scope`) into the attempt's own.
+    pub fn absorb(&mut self, other: &Reading) {
+        self.resident += other.resident;
+        self.anon += other.anon;
+        self.memory_peak += other.memory_peak;
+        self.cpu_usage_usec += other.cpu_usage_usec;
+        self.cpu_throttled_usec += other.cpu_throttled_usec;
+        self.high_events += other.high_events;
+        self.max_events += other.max_events;
+        self.oom_kills += other.oom_kills;
+        self.own_limit_ooms += other.own_limit_ooms;
+    }
+}
+
+fn keyed(text: &str) -> impl Iterator<Item = (&str, u64)> {
+    text.lines().filter_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        Some((key, value.trim().parse().ok()?))
+    })
+}
+
+pub fn read(cgroup: &str) -> Option<Reading> {
+    let dir = absolute(cgroup);
+    let number = |name: &str| -> Option<u64> {
+        fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok()
+    };
+    let current = number("memory.current")?;
+    let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
+    let (mut file, mut shmem, mut anon) = (0, 0, 0);
+    for (key, value) in keyed(&stat) {
+        match key {
+            "file" => file = value,
+            "shmem" => shmem = value,
+            "anon" => anon = value,
+            _ => {}
+        }
+    }
+    let mut reading = Reading {
+        resident: current.saturating_sub(file.saturating_sub(shmem)),
+        anon,
+        memory_peak: number("memory.peak").unwrap_or(current),
+        ..Reading::default()
+    };
+    if let Ok(cpu) = fs::read_to_string(dir.join("cpu.stat")) {
+        for (key, value) in keyed(&cpu) {
+            match key {
+                "usage_usec" => reading.cpu_usage_usec = value,
+                "throttled_usec" => reading.cpu_throttled_usec = value,
+                _ => {}
+            }
+        }
+    }
+    if let Ok(events) = fs::read_to_string(dir.join("memory.events")) {
+        for (key, value) in keyed(&events) {
+            match key {
+                "high" => reading.high_events = value,
+                "max" => reading.max_events = value,
+                "oom_kill" => reading.oom_kills = value,
+                _ => {}
+            }
+        }
+    }
+    if let Ok(events) = fs::read_to_string(dir.join("memory.events.local")) {
+        reading.own_limit_ooms = keyed(&events)
+            .find(|(key, _)| *key == "oom")
+            .map_or(0, |(_, value)| value);
+    }
+    Some(reading)
+}
+
+/// One process as `/proc` shows it: enough to follow descendants across
+/// cgroups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcEntry {
+    pub pid: i32,
+    pub ppid: i32,
+    pub cgroup: String,
+}
+
+/// Every process on the host. About 1-3 ms for a desktop's thousand
+/// processes; the runner calls it about once a second.
+pub fn process_table() -> Vec<ProcEntry> {
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.filter_map(|entry| {
+        let pid: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // comm may contain spaces and parentheses; fields resume after the
+        // last ')'.
+        let rest = &stat[stat.rfind(')')? + 2..];
+        let ppid = rest.split(' ').nth(1)?.parse().ok()?;
+        Some(ProcEntry {
+            pid,
+            ppid,
+            cgroup: process_cgroup(pid)?,
+        })
+    })
+    .collect()
+}
+
+fn within(cgroup: &str, root: &str) -> bool {
+    cgroup == root
+        || cgroup
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The cgroups that descendants of the attempt live in outside the attempt's
+/// own cgroup, with the descendant PIDs found there. A job escapes its scope
+/// by asking systemd for another (`systemd-run --scope`, a wrapper such as
+/// CASMI's cpujob): such a child stays a descendant, so the process tree
+/// still names it, and its cgroup is charged to the attempt. A cgroup that
+/// contains the attempt's own (an ancestor) is never reported.
+pub fn escaped_cgroups(table: &[ProcEntry], attempt_cgroup: &str) -> BTreeMap<String, Vec<i32>> {
+    let mut children: HashMap<i32, Vec<&ProcEntry>> = HashMap::new();
+    for entry in table {
+        children.entry(entry.ppid).or_default().push(entry);
+    }
+    let mut stack: Vec<&ProcEntry> = table
+        .iter()
+        .filter(|entry| within(&entry.cgroup, attempt_cgroup))
+        .collect();
+    let mut seen: HashSet<i32> = stack.iter().map(|entry| entry.pid).collect();
+    let mut escaped: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    while let Some(entry) = stack.pop() {
+        for &child in children.get(&entry.pid).into_iter().flatten() {
+            if !seen.insert(child.pid) {
+                continue;
+            }
+            if !within(&child.cgroup, attempt_cgroup) && !within(attempt_cgroup, &child.cgroup) {
+                escaped
+                    .entry(child.cgroup.clone())
+                    .or_default()
+                    .push(child.pid);
+            }
+            stack.push(child);
+        }
+    }
+    escaped
+}
+
+/// The online CPUs grouped by physical core (SMT siblings together), sorted.
+pub fn cpu_topology() -> Vec<Vec<u32>> {
+    let online = fs::read_to_string("/sys/devices/system/cpu/online")
+        .ok()
+        .and_then(|text| parse_cpu_list(text.trim()))
+        .unwrap_or_else(|| {
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+            (0..n).collect()
+        });
+    let mut cores: Vec<Vec<u32>> = Vec::new();
+    for &cpu in &online {
+        if cores.iter().any(|core| core.contains(&cpu)) {
+            continue;
+        }
+        let siblings = fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        ))
+        .ok()
+        .and_then(|text| parse_cpu_list(text.trim()))
+        .unwrap_or_else(|| vec![cpu]);
+        let mut core: Vec<u32> = siblings.into_iter().filter(|c| online.contains(c)).collect();
+        if core.is_empty() {
+            core.push(cpu);
+        }
+        core.sort_unstable();
+        cores.push(core);
+    }
+    cores.sort();
+    cores
+}
+
+/// `0-3,8,10-11` -> [0, 1, 2, 3, 8, 10, 11].
+pub fn parse_cpu_list(text: &str) -> Option<Vec<u32>> {
+    let mut cpus = Vec::new();
+    for part in text.split(',').filter(|part| !part.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+                if a > b {
+                    return None;
+                }
+                cpus.extend(a..=b);
+            }
+            None => cpus.push(part.parse().ok()?),
+        }
+    }
+    Some(cpus)
+}
+
+/// What a transient scope for one attempt enforces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeSpec {
+    /// `mlq-<job>-<attempt>-<token>.scope`.
+    pub unit: String,
+    pub slice: String,
+    /// MemoryMax; MemoryHigh is derived (`memory_high`); swap is disabled.
+    #[serde(default)]
+    pub memory_max: Option<u64>,
+    /// The grant in millicores. A whole-CPU grant is enforced by
+    /// `cpus` alone; a fractional one adds a CPUQuota.
+    pub cpu_millis: u32,
+    /// AllowedCPUs: the cgroup cpuset. Unlike a quota it shrinks what
+    /// `sched_getaffinity`, `nproc` and `os.process_cpu_count` report, so
+    /// pools sized from the machine see the grant; unlike an affinity mask
+    /// the job cannot widen it. Empty means unrestricted.
+    pub cpus: Vec<u32>,
+    /// The command's oom_score_adj while it ramps; the runner lowers it to
+    /// `settled_oom_score_adj` once the attempt is past its ramp, so a
+    /// host-wide OOM kills the newest job before a long-running one.
+    pub oom_score_adj: i32,
+    #[serde(default)]
+    pub settled_oom_score_adj: i32,
+}
+
+/// The systemd `ay` bitmask for a CPU set: bit `c % 8` of byte `c / 8`.
+pub fn cpu_mask(cpus: &[u32]) -> Vec<u8> {
+    let Some(&top) = cpus.iter().max() else {
+        return Vec::new();
+    };
+    let mut mask = vec![0u8; top as usize / 8 + 1];
+    for &cpu in cpus {
+        mask[cpu as usize / 8] |= 1 << (cpu % 8);
+    }
+    mask
+}
+
+/// `0-3,8` for the cpu list, the form `cpuset.cpus` and `taskset` take.
+pub fn format_cpu_list(cpus: &[u32]) -> String {
+    let mut sorted = cpus.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let start = sorted[i];
+        let mut end = start;
+        while i + 1 < sorted.len() && sorted[i + 1] == end + 1 {
+            i += 1;
+            end = sorted[i];
+        }
+        parts.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        });
+        i += 1;
+    }
+    parts.join(",")
+}
+
+/// MemoryHigh for a MemoryMax: 5% below it, and at least 128 MiB below. A
+/// fraction like 80% throttled jobs at their real peak (CASMI, 2026-11-22);
+/// the soft limit is only there to drop page cache before the kernel kills.
+pub fn memory_high(memory_max: u64) -> u64 {
+    let slack = (memory_max / 20).max(128 << 20);
+    memory_max.saturating_sub(slack)
+}
+
+/// `busctl` arguments for `StartTransientUnit(unit, "fail", props, [])`.
+pub fn transient_scope_args(spec: &ScopeSpec, pid: u32) -> Vec<String> {
+    let mut props: Vec<Vec<String>> = vec![
+        vec!["PIDs".into(), "au".into(), "1".into(), pid.to_string()],
+        vec!["Slice".into(), "s".into(), spec.slice.clone()],
+        vec![
+            "Description".into(),
+            "s".into(),
+            format!("mlqueue attempt {}", spec.unit),
+        ],
+        // A scope the kernel OOM-killed would otherwise stay listed as
+        // failed until reset; its counters were already sampled.
+        vec!["CollectMode".into(), "s".into(), "inactive-or-failed".into()],
+        // One OOM kill ends the whole job rather than leaving it half-alive.
+        vec!["OOMPolicy".into(), "s".into(), "kill".into()],
+    ];
+    if !spec.cpus.is_empty() {
+        let mask = cpu_mask(&spec.cpus);
+        let mut prop = vec!["AllowedCPUs".into(), "ay".into(), mask.len().to_string()];
+        prop.extend(mask.iter().map(u8::to_string));
+        props.push(prop);
+    }
+    // A quota stalls a job that bursts above it even when CPUs sit idle, and
+    // GPU feeders suffer most; whole-CPU grants rely on the cpuset instead.
+    let whole = u64::try_from(spec.cpus.len()).unwrap_or(0) * 1000;
+    if spec.cpus.is_empty() || u64::from(spec.cpu_millis) < whole {
+        props.push(vec![
+            "CPUQuotaPerSecUSec".into(),
+            "t".into(),
+            (u64::from(spec.cpu_millis) * 1000).to_string(),
+        ]);
+    }
+    if let Some(max) = spec.memory_max {
+        props.push(vec!["MemoryMax".into(), "t".into(), max.to_string()]);
+        props.push(vec![
+            "MemoryHigh".into(),
+            "t".into(),
+            memory_high(max).to_string(),
+        ]);
+        props.push(vec!["MemorySwapMax".into(), "t".into(), "0".into()]);
+    }
+    let mut args: Vec<String> = [
+        "--user",
+        "call",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    args.push(spec.unit.clone());
+    args.push("fail".into());
+    args.push(props.len().to_string());
+    for prop in props {
+        args.extend(prop);
+    }
+    args.push("0".into());
+    args
+}
+
+/// Ask the user manager to move `pid` into a new scope, then confirm from
+/// the kernel that it moved. Returns the scope's cgroup path.
+pub fn start_scope(spec: &ScopeSpec, pid: u32) -> io::Result<String> {
+    let output = Command::new("busctl")
+        .args(transient_scope_args(spec, pid))
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "StartTransientUnit {} failed: {}",
+            spec.unit,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    // The manager attaches the PIDs while starting the unit; the reply
+    // normally arrives after that. Poll briefly in case it does not.
+    let wanted = format!("/{}.scope", spec.unit.trim_end_matches(".scope"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match process_cgroup(pid as i32) {
+            Some(path) if path.ends_with(&wanted) => {
+                if !path.contains(&format!("/{}/", spec.slice)) {
+                    // A drop-in moved it elsewhere: its limits still apply,
+                    // but the slice-wide limits do not. Reported, not fatal.
+                    tracing::warn!("scope {} landed in {path}, not {}", spec.unit, spec.slice);
+                }
+                return Ok(path);
+            }
+            Some(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => {
+                return Err(io::Error::other(format!(
+                    "process {pid} is in {other:?}, not scope {}",
+                    spec.unit
+                )));
+            }
+        }
+    }
+}
+
+pub fn stop_unit(unit: &str) {
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "--no-block", unit])
+        .output();
+}
+
+/// Apply runtime properties to the jobs slice, creating it as a transient
+/// unit if no unit file defines it. `properties` are `Name=value` pairs as
+/// `systemctl set-property` takes them.
+pub fn configure_slice(slice: &str, properties: &[String]) -> io::Result<()> {
+    if properties.is_empty() {
+        return Ok(());
+    }
+    let set = Command::new("systemctl")
+        .args(["--user", "set-property", "--runtime", slice])
+        .args(properties)
+        .output()?;
+    if set.status.success() {
+        return Ok(());
+    }
+    // Not loaded: start it as a transient slice, then set the properties.
+    let start = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            slice,
+            "fail",
+            "1",
+            "Description",
+            "s",
+            "mlqueue jobs",
+            "0",
+        ])
+        .output()?;
+    if !start.status.success() {
+        return Err(io::Error::other(format!(
+            "creating {slice}: {}",
+            String::from_utf8_lossy(&start.stderr).trim()
+        )));
+    }
+    let set = Command::new("systemctl")
+        .args(["--user", "set-property", "--runtime", slice])
+        .args(properties)
+        .output()?;
+    if set.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "setting {slice} properties: {}",
+            String::from_utf8_lossy(&set.stderr).trim()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psi_reads_ten_second_averages_in_hundredths() {
+        let text = "some avg10=17.17 avg60=15.21 avg300=26.16 total=1\n\
+                    full avg10=0.05 avg60=14.34 avg300=21.78 total=2\n";
+        assert_eq!(parse_psi(text), (1717, 5));
+        assert_eq!(parse_psi(""), (0, 0));
+    }
+
+    #[test]
+    fn memory_high_is_five_percent_below_but_at_least_128_mib() {
+        let gib = 1u64 << 30;
+        assert_eq!(memory_high(12 * gib), 12 * gib - 12 * gib / 20);
+        // 5% of 1 GiB is 51 MiB, so the 128 MiB floor applies.
+        assert_eq!(memory_high(gib), gib - (128 << 20));
+        // Never the 80% that throttled jobs at their own peak.
+        assert!(memory_high(20 * gib) > 20 * gib * 9 / 10);
+    }
+
+    #[test]
+    fn cpu_lists_parse_ranges_and_reject_garbage() {
+        assert_eq!(parse_cpu_list("0-3,8,10-11"), Some(vec![0, 1, 2, 3, 8, 10, 11]));
+        assert_eq!(parse_cpu_list("3-1"), None);
+        assert_eq!(parse_cpu_list("x"), None);
+    }
+
+    #[test]
+    fn scope_arguments_carry_every_limit() {
+        let spec = ScopeSpec {
+            unit: "mlq-1-2-ab.scope".into(),
+            slice: "mlqueue.slice".into(),
+            memory_max: Some(1 << 30),
+            cpu_millis: 2500,
+            cpus: vec![0, 1, 9],
+            oom_score_adj: 800,
+            settled_oom_score_adj: 300,
+        };
+        let args = transient_scope_args(&spec, 42);
+        let joined = args.join(" ");
+        assert!(joined.contains("PIDs au 1 42"));
+        // CPUs 0, 1 and 9: bits 0 and 1 of byte 0, bit 1 of byte 1.
+        assert!(joined.contains("AllowedCPUs ay 2 3 2"));
+        // 2.5 CPUs on a 3-CPU set is fractional, so a quota enforces it.
+        assert!(joined.contains("CPUQuotaPerSecUSec t 2500000"));
+        assert!(joined.contains(&format!("MemoryMax t {}", 1u64 << 30)));
+        assert!(joined.contains(&format!("MemoryHigh t {}", memory_high(1 << 30))));
+        assert!(joined.contains("MemorySwapMax t 0"));
+        // The property count matches the properties that follow it.
+        let count: usize = args[9].parse().unwrap();
+        assert_eq!(count, 10);
+        assert_eq!(args.last().unwrap(), "0");
+        // A whole-CPU grant is the cpuset alone, with no quota to stall it.
+        let whole = ScopeSpec {
+            memory_max: None,
+            cpu_millis: 3000,
+            ..spec
+        };
+        let args = transient_scope_args(&whole, 42);
+        assert_eq!(args[9], "6");
+        let joined = args.join(" ");
+        assert!(!joined.contains("MemoryMax"));
+        assert!(!joined.contains("CPUQuota"));
+    }
+
+    #[test]
+    fn cpu_lists_format_as_ranges() {
+        assert_eq!(format_cpu_list(&[3, 0, 1, 2, 8, 10, 11]), "0-3,8,10-11");
+        assert_eq!(format_cpu_list(&[5]), "5");
+        assert_eq!(cpu_mask(&[0, 7, 8]), vec![0x81, 0x01]);
+    }
+
+    #[test]
+    fn descendants_in_other_cgroups_are_charged_to_the_attempt() {
+        let attempt = "/user.slice/mlqueue.slice/mlq-1-1-ab.scope";
+        let entry = |pid, ppid, cgroup: &str| ProcEntry {
+            pid,
+            ppid,
+            cgroup: cgroup.into(),
+        };
+        let table = vec![
+            entry(1, 0, "/init.scope"),
+            // The runner, in the daemon's service; the job's leader in the
+            // attempt scope, and a worker under it.
+            entry(10, 1, "/user.slice/mlqd.service"),
+            entry(11, 10, attempt),
+            entry(12, 11, attempt),
+            // The worker ran `systemd-run --scope`: the child stays a
+            // descendant but lives in a scope of its own, and its own child
+            // with it.
+            entry(13, 12, "/user.slice/agents.slice/run-x.scope"),
+            entry(14, 13, "/user.slice/agents.slice/run-x.scope"),
+            // A sub-cgroup the job made inside its own scope is not escape.
+            entry(15, 11, &format!("{attempt}/worker")),
+            // A process that merely shares the slice is not the job's.
+            entry(20, 1, "/user.slice/agents.slice/run-x.scope"),
+            entry(21, 1, "/user.slice/other.scope"),
+        ];
+        let escaped = escaped_cgroups(&table, attempt);
+        assert_eq!(
+            escaped,
+            BTreeMap::from([("/user.slice/agents.slice/run-x.scope".to_string(), vec![13, 14])])
+        );
+        assert!(escaped_cgroups(&table, "/no/such.scope").is_empty());
+    }
+
+    #[test]
+    fn own_cgroup_and_user_manager_are_found() {
+        let own = process_cgroup(std::process::id() as i32).unwrap();
+        assert!(own.starts_with('/'));
+        if let Some(manager) = user_manager_cgroup() {
+            assert!(own.starts_with(&manager));
+            assert!(manager.ends_with(".service"));
+        }
+        assert!(populated(&own));
+        assert!(!populated("/definitely/not/a/cgroup"));
+    }
+}

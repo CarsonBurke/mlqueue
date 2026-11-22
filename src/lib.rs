@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod controller;
 pub mod daemon;
 pub mod db;
 pub mod domain;
@@ -10,6 +11,7 @@ pub mod job_context;
 pub mod paths;
 pub mod process;
 pub mod protocol;
+pub mod resources;
 pub mod scheduler;
 pub mod systemd;
 pub mod update;
