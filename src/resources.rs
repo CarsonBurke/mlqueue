@@ -38,6 +38,9 @@ pub struct Declared {
 
 /// `stall_timeout_ms` meaning "never kill this job for stalling".
 pub const STALL_NEVER: u64 = i64::MAX as u64;
+/// `set-resources --vram none` on the wire: clears the declaration, where
+/// 0 declares that the job uses no VRAM.
+pub const VRAM_CLEAR: u64 = u64::MAX;
 
 impl Declared {
     pub fn is_empty(&self) -> bool {
@@ -224,22 +227,7 @@ pub fn forecast(
     };
     let cpu_millis = cpu_millis.clamp(1, policy.max_cpu_millis.max(1));
 
-    // Memory was measured at the grant each run had. Worker pools sized
-    // from the grant grow with it, so a sample taken at fewer CPUs than the
-    // job will get now is scaled up in proportion: four workers in 4 GiB is
-    // weak evidence that eight fit in 5.
-    let learned_memory = samples
-        .iter()
-        .map(|sample| {
-            let peak = scaled(sample.resident_peak, policy.memory_margin_permille);
-            match sample.cpu_granted_millis {
-                granted if granted > 0 && cpu_millis > granted => {
-                    (u128::from(peak) * u128::from(cpu_millis) / u128::from(granted)) as u64
-                }
-                _ => peak,
-            }
-        })
-        .max()
+    let learned_memory = memory_at_grant(samples, cpu_millis, policy.memory_margin_permille)
         .filter(|&peak| peak > 0);
     let (memory_bytes, memory_basis) = match learned_memory {
         Some(peak) => (peak.max(64 * MIB), learned),
@@ -253,7 +241,10 @@ pub fn forecast(
     };
 
     // `Some(0)`: measured, used none. All `None`: never measured, so a
-    // cold command is charged the default until a probed run says better.
+    // cold command is charged its declaration, or the default without one:
+    // charging a declared trainer less lets two onto a card that holds
+    // one, and the CUDA OOM kills whichever allocates next. An
+    // over-declaration costs one cold run.
     let learned_vram = samples
         .iter()
         .filter_map(|sample| sample.vram_peak)
@@ -261,11 +252,8 @@ pub fn forecast(
         .map(|peak| scaled(peak, 1100));
     // A measured peak wins even over a smaller declaration: the card cannot
     // be capped, so the job will take that much again.
-    let vram_bytes = learned_vram.unwrap_or_else(|| {
-        policy
-            .default_vram
-            .min(declared.vram_bytes.unwrap_or(u64::MAX))
-    });
+    let vram_bytes =
+        learned_vram.unwrap_or_else(|| declared.vram_bytes.unwrap_or(policy.default_vram));
 
     Forecast {
         memory_bytes,
@@ -275,6 +263,53 @@ pub fn forecast(
         cpu_basis,
         wall_ms: exact.iter().map(|sample| sample.wall_ms).max(),
     }
+}
+
+/// Peak memory forecast at a grant of `cpu_millis`, with margin.
+///
+/// Memory was measured at the grant each run had, and worker pools sized
+/// from the grant grow with it, but rarely in proportion: model weights,
+/// datasets and the interpreter do not. With runs at two or more grants the
+/// growth per CPU is measured: the steepest slope from a smaller grant to
+/// the largest. With one grant, half of proportional growth is assumed. A
+/// forecast never falls below the largest peak, and never grows beyond
+/// proportional, so a saturated job's doubling grant cannot compound its
+/// memory forecast run over run.
+fn memory_at_grant(samples: &[Sample], cpu_millis: u32, margin_permille: u32) -> Option<u64> {
+    let points: Vec<(u32, u64)> = samples
+        .iter()
+        .map(|sample| (sample.cpu_granted_millis, scaled(sample.resident_peak, margin_permille)))
+        .collect();
+    let top = points.iter().map(|&(_, peak)| peak).max()?;
+    let Some(reference) = points.iter().map(|&(granted, _)| granted).max().filter(|&g| g > 0)
+    else {
+        return Some(top);
+    };
+    if cpu_millis <= reference {
+        return Some(top);
+    }
+    let at_reference = points
+        .iter()
+        .filter(|&&(granted, _)| granted == reference)
+        .map(|&(_, peak)| peak)
+        .max()
+        .unwrap_or(top);
+    let slopes: Vec<f64> = points
+        .iter()
+        .filter(|&&(granted, _)| granted > 0 && granted < reference)
+        .map(|&(granted, peak)| {
+            (at_reference as f64 - peak as f64).max(0.0) / f64::from(reference - granted)
+        })
+        .collect();
+    let per_milli = if slopes.is_empty() {
+        at_reference as f64 / f64::from(reference) / 2.0
+    } else {
+        slopes.into_iter().fold(0.0, f64::max)
+    };
+    let extra = per_milli * f64::from(cpu_millis - reference);
+    let proportional = u128::from(at_reference) * u128::from(cpu_millis) / u128::from(reference);
+    let grown = (at_reference as f64 + extra).min(proportional as f64) as u64;
+    Some(top.max(grown))
 }
 
 /// History keys for a command: `exact` names the same argv in the same
@@ -548,14 +583,49 @@ mod tests {
 
     #[test]
     fn memory_learned_at_a_smaller_grant_scales_with_the_new_one() {
-        // 2 GiB at 4 CPUs, saturated: the grant doubles to 8, and so does
-        // the memory forecast (2 x 1.25 x 2).
+        // 2 GiB at 4 CPUs, saturated: the grant doubles to 8, and with one
+        // grant measured, memory grows by half of proportional
+        // (2 x 1.25 x 1.5).
         let mut s = sample(2);
         s.cpu_peak_millis = 4000;
         s.saturated = true;
         let f = forecast(&Declared::default(), &[s], &[], &ForecastPolicy::default());
         assert_eq!(f.cpu_millis, 8000);
-        assert_eq!(f.memory_bytes, 5 * GIB);
+        assert_eq!(f.memory_bytes, 15 * GIB / 4);
+        // Runs at two grants measure the growth per CPU: 2 GiB more per 4.
+        let mut wider = sample(4);
+        wider.cpu_granted_millis = 8000;
+        wider.cpu_peak_millis = 8000;
+        wider.saturated = true;
+        let mut narrow = sample(2);
+        narrow.cpu_granted_millis = 4000;
+        let f = forecast(&Declared::default(), &[wider, narrow], &[], &ForecastPolicy::default());
+        assert_eq!(f.cpu_millis, 16_000);
+        // 5 GiB at 8 CPUs, 2.5 at 4: 7.5 more at 16.
+        assert_eq!(f.memory_bytes, 10 * GIB);
+    }
+
+    /// Red team rt6: a saturated CPU-bound 6 GiB job was forecast 15 GiB
+    /// after one run and 30 after two, as the doubling grant compounded
+    /// into memory.
+    #[test]
+    fn rt6_a_saturated_job_does_not_compound_its_memory_forecast() {
+        let policy = ForecastPolicy::default();
+        let run = |granted: u32| Sample {
+            resident_peak: 6 * GIB,
+            vram_peak: Some(0),
+            cpu_peak_millis: granted,
+            cpu_granted_millis: granted,
+            saturated: true,
+            wall_ms: 60_000,
+        };
+        let one = forecast(&Declared::default(), &[run(4000)], &[], &policy);
+        assert_eq!(one.cpu_millis, 8000);
+        assert!(one.memory_bytes <= 12 * GIB, "after one run: {}", one.memory_bytes);
+        let two = forecast(&Declared::default(), &[run(8000), run(4000)], &[], &policy);
+        assert_eq!(two.cpu_millis, 16_000);
+        // Flat across 4 and 8 CPUs: no growth per CPU to extrapolate.
+        assert_eq!(two.memory_bytes, 6 * GIB * 5 / 4);
     }
 
     #[test]
@@ -639,18 +709,24 @@ mod tests {
             ..Declared::default()
         };
         assert_eq!(forecast(&big, &[s], &[], &ForecastPolicy::default()).vram_bytes, 11 * GIB);
-        // Cold: the default guess, which a smaller declaration lowers and a
-        // larger one never raises.
+        // Cold: the declaration, either way, and the default without one.
         let policy = ForecastPolicy {
             default_vram: 4 * GIB,
             ..ForecastPolicy::default()
         };
-        assert_eq!(forecast(&big, &[], &[], &policy).vram_bytes, 4 * GIB);
+        assert_eq!(forecast(&big, &[], &[], &policy).vram_bytes, 24 * GIB);
         let small = Declared {
             vram_bytes: Some(GIB),
             ..Declared::default()
         };
         assert_eq!(forecast(&small, &[], &[], &policy).vram_bytes, GIB);
+        // Declared none: a CPU-only job opts out of the cold charge.
+        let none = Declared {
+            vram_bytes: Some(0),
+            ..Declared::default()
+        };
+        assert_eq!(forecast(&none, &[], &[], &policy).vram_bytes, 0);
+        assert_eq!(forecast(&Declared::default(), &[], &[], &policy).vram_bytes, 4 * GIB);
     }
 
     #[test]

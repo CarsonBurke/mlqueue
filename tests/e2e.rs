@@ -3118,6 +3118,14 @@ fn declarations_round_trip_through_submit_set_resources_and_show() {
     assert!(declared.get("memoryBytes").is_none(), "{declared}");
     assert_eq!(declared["vramBytes"], 3u64 << 30, "untouched fields keep their value");
     assert_eq!(declared["stallTimeoutMs"], i64::MAX);
+    // 0 declares a CPU-only job; `none` clears the declaration.
+    q.cli(&["set-resources", &job.to_string(), "--vram", "0"]);
+    assert_eq!(q.job(job)["resources"]["declared"]["vramBytes"], 0);
+    q.cli(&["set-resources", &job.to_string(), "--vram", "none"]);
+    let declared = q.job(job)["resources"]["declared"].clone();
+    assert!(declared.get("vramBytes").is_none(), "{declared}");
+    let cpu_only = q.submit(&["--vram", "0"], &["true"]);
+    assert_eq!(q.job(cpu_only)["resources"]["declared"]["vramBytes"], 0);
 
     // An explicit 1 is exclusive, not auto.
     let exclusive = q.submit(&["--max-parallel-runs", "1"], &["true"]);
@@ -3230,7 +3238,7 @@ fn a_stalled_attempt_is_killed_with_its_stack_and_an_active_one_is_not() {
         return;
     }
     let slice = TestSlice::new("stall");
-    let q = scoped_queue(&slice, "stall_timeout_ms = 3000\n");
+    let q = scoped_queue(&slice, "stall_timeout_ms = 3000\nstall_contention_ms = 2000\n");
     // py-spy lags new Pythons: dump through one it supports when installed,
     // else the SIGABRT fallback is what gets tested.
     let pyspy = std::env::var_os("HOME")
@@ -3253,8 +3261,11 @@ fn a_stalled_attempt_is_killed_with_its_stack_and_an_active_one_is_not() {
     let python = supported
         .as_ref()
         .map_or("python3".to_string(), |path| path.display().to_string());
+    // Count mode: without a limit a job runs alone, and the rest would
+    // genuinely wait on it.
+    let parallel: &[&str] = &["--max-parallel-runs", "8"];
     let hung = q.submit(
-        &[],
+        parallel,
         &[
             &python,
             "-c",
@@ -3263,11 +3274,32 @@ fn a_stalled_attempt_is_killed_with_its_stack_and_an_active_one_is_not() {
         ],
     );
     let busy = q.submit(
-        &[],
-        &["sh", "-c", "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.5; done"],
+        parallel,
+        &["sh", "-c", "for i in $(seq 40); do echo $i; sleep 0.5; done"],
     );
-    let opted_out = q.submit(&["--stall-timeout", "never"], &["sleep", "6"]);
+    // Quiet on stdout and near zero CPU, but reading: not hung.
+    let reader = q.submit(
+        parallel,
+        &[
+            &python,
+            "-c",
+            "import time\nf = open('/dev/zero', 'rb')\nfor _ in range(40):\n    f.read(1 << 20)\n    time.sleep(0.5)",
+        ],
+    );
+    let opted_out = q.submit(&["--stall-timeout", "never", "--max-parallel-runs", "8"], &["sleep", "25"]);
+    // Idle past its window, but nothing waits for what it holds: kept.
+    q.wait_state(hung, "running", Duration::from_secs(30));
+    std::thread::sleep(Duration::from_secs(7));
+    let early = q.job(hung);
+    assert_eq!(
+        early["state"], "running",
+        "an uncontended idle job is not killed: {}",
+        early["attempts"][0]["message"]
+    );
+    // A job that cannot start beside them makes every lease contended.
+    let waiter = q.submit(&["--max-parallel-runs", "1"], &["true"]);
     q.wait_state(hung, "failed", Duration::from_secs(60));
+    assert_eq!(q.job(waiter)["state"], "queued");
     let detail = q.job(hung);
     let message = detail["attempts"][0]["message"].as_str().unwrap_or_default().to_string();
     assert!(message.contains("stalled: under 1% of a CPU"), "{message}");
@@ -3283,5 +3315,7 @@ fn a_stalled_attempt_is_killed_with_its_stack_and_an_active_one_is_not() {
     );
     assert!(stderr.contains("sleep") || stderr.contains("Current thread"), "{stderr}");
     q.wait_state(busy, "succeeded", Duration::from_secs(60));
+    q.wait_state(reader, "succeeded", Duration::from_secs(60));
     q.wait_state(opted_out, "succeeded", Duration::from_secs(60));
+    q.wait_state(waiter, "succeeded", Duration::from_secs(60));
 }

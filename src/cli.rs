@@ -179,8 +179,9 @@ enum Command {
         /// Hard memory cap (e.g. 6G): the attempt's MemoryMax.
         #[arg(long, value_parser = parse_size_or_none)]
         memory: Option<u64>,
-        /// Expected VRAM (e.g. 8G): bounds the guess before VRAM is measured.
-        #[arg(long, value_parser = parse_size_or_none)]
+        /// Expected VRAM (e.g. 8G, or 0 for none): charged until VRAM is
+        /// measured. `none` clears it.
+        #[arg(long, value_parser = parse_vram_or_none)]
         vram: Option<u64>,
         /// CPUs to grant (e.g. 4 or 0.5), instead of the learned grant.
         #[arg(long, value_parser = parse_cpus_or_none)]
@@ -341,9 +342,9 @@ struct SubmitArgs {
     /// what admission charges, which is learned from measured peaks.
     #[arg(long, value_parser = parse_size_arg)]
     memory: Option<u64>,
-    /// Expected VRAM (e.g. 8G). Bounds the guess until the probe has
-    /// measured the command; never raises what admission charges.
-    #[arg(long, value_parser = parse_size_arg)]
+    /// Expected VRAM (e.g. 8G, or 0 for a CPU-only job). Charged until the
+    /// probe has measured the command; then its measured peak is.
+    #[arg(long, value_parser = parse_vram)]
     vram: Option<u64>,
     /// Kill an attempt after this long under 1% of a CPU with no GPU use and
     /// no output, after dumping its stacks (e.g. 1h, or `never`). Defaults to
@@ -2024,6 +2025,19 @@ fn parse_cpus_arg(text: &str) -> Result<u32, String> {
 /// `none` clears a declaration; the wire encodes that as 0.
 fn parse_size_or_none(text: &str) -> Result<u64, String> {
     if text == "none" { Ok(0) } else { parse_size_arg(text) }
+}
+
+/// A size, or zero (`0`, `0G`) for a job that uses no VRAM.
+fn parse_vram(text: &str) -> Result<u64, String> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if digits.parse::<f64>().is_ok_and(|value| value == 0.0) {
+        return Ok(0);
+    }
+    parse_size_arg(text)
+}
+
+fn parse_vram_or_none(text: &str) -> Result<u64, String> {
+    if text == "none" { Ok(crate::resources::VRAM_CLEAR) } else { parse_vram(text) }
 }
 
 fn parse_stall(text: &str) -> Result<u64, String> {

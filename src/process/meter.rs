@@ -7,9 +7,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::domain::now_ms;
+use crate::domain::{AttemptId, now_ms};
 use crate::process::artifacts::{
-    self, OomKind, STDERR_LOG_FILE, STDOUT_LOG_FILE, StallSpec, USAGE_FILE, Usage,
+    self, Contention, OomKind, STDERR_LOG_FILE, STDOUT_LOG_FILE, StallSpec, USAGE_FILE, Usage,
 };
 use crate::process::cgroup::{self, Reading};
 
@@ -26,7 +26,13 @@ const IDLE_CPU_MILLIS: u64 = 10;
 const GPU_CHECK_EVERY: Duration = Duration::from_secs(60);
 const GPU_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DUMP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Across all processes: past it, the remaining ones get no py-spy dump.
+const DUMP_BUDGET: Duration = Duration::from_secs(60);
 const DUMP_MAX_PIDS: usize = 8;
+/// The daemon rewrites its contention file every few seconds while it
+/// supervises work; an older one says nothing about now.
+const CONTENTION_FRESH_MS: i64 = 120_000;
+const CONTENTION_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 pub struct Meter {
     cgroup: String,
@@ -51,10 +57,18 @@ pub struct Meter {
     stall: Option<StallSpec>,
     /// The leader: the attempt's wherever it moves.
     leader: Option<i32>,
-    /// Last time the attempt used CPU, wrote output or used the GPU.
+    /// Last time the attempt used CPU, wrote output, did I/O or used the
+    /// GPU.
     last_active: Instant,
     output_len: u64,
+    /// Bytes through io.stat and every process's rchar/wchar (files, pipes
+    /// and sockets): a quiet download or a job blocked on a slow disk is
+    /// not hung.
+    io_seen: Option<u64>,
     next_gpu_check: Instant,
+    attempt_id: AttemptId,
+    contended: bool,
+    next_contention_check: Instant,
 }
 
 impl Meter {
@@ -82,7 +96,11 @@ impl Meter {
             leader: None,
             last_active: now,
             output_len: 0,
+            io_seen: None,
             next_gpu_check: now,
+            attempt_id: 0,
+            contended: false,
+            next_contention_check: now,
         }
     }
 
@@ -91,8 +109,9 @@ impl Meter {
         self
     }
 
-    pub fn with_stall(mut self, stall: Option<StallSpec>) -> Self {
+    pub fn with_stall(mut self, stall: Option<StallSpec>, attempt_id: AttemptId) -> Self {
         self.stall = stall;
+        self.attempt_id = attempt_id;
         self
     }
 
@@ -137,14 +156,27 @@ impl Meter {
 
     fn scan(&mut self, log: &dyn Fn(&str)) {
         let table = cgroup::process_table();
+        let alive =
+            |pid: &i32| crate::process::identity::proc_stat(*pid).is_some_and(|stat| !stat.zombie);
         // A zombie leader's cgroup says nothing about where its work went.
-        let roots: Vec<i32> = self
-            .leader
-            .filter(|&pid| {
-                crate::process::identity::proc_stat(pid).is_some_and(|stat| !stat.zombie)
-            })
-            .into_iter()
-            .collect();
+        let mut roots: Vec<i32> = self.leader.filter(alive).into_iter().collect();
+        // Descendants already seen escaped stay roots: when their parent
+        // exits they are reparented to this runner (a subreaper) and no
+        // longer descend from the leader.
+        roots.extend(self.escaped.values().flatten().copied().filter(alive));
+        // Adopted orphans the scan never saw: the runner's children outside
+        // its own cgroup (its helpers, py-spy and nvidia-smi, run inside it).
+        let runner = std::process::id() as i32;
+        let runner_cgroup = cgroup::process_cgroup(runner);
+        roots.extend(
+            table
+                .iter()
+                .filter(|entry| entry.ppid == runner && Some(entry.pid) != self.leader)
+                .filter(|entry| Some(&entry.cgroup) != runner_cgroup.as_ref())
+                .map(|entry| entry.pid),
+        );
+        roots.sort_unstable();
+        roots.dedup();
         let escaped = cgroup::escaped_cgroups(&table, &self.cgroup, &roots);
         let ours: BTreeSet<i32> = escaped.values().flatten().copied().collect();
         self.escaped_shared.clear();
@@ -163,6 +195,8 @@ impl Meter {
             if shared {
                 self.escaped_shared.insert(path.clone());
                 self.shared_resident += pids.iter().map(|&pid| process_resident(pid)).sum::<u64>();
+            } else if path.ends_with(".scope") && !self.usage.escaped_own.contains(path) {
+                self.usage.escaped_own.push(path.clone());
             }
         }
         self.escaped = escaped;
@@ -208,6 +242,15 @@ impl Meter {
             }
         }
         self.last_cpu = Some((now, reading.cpu_usage_usec));
+        if self.stall.is_some() {
+            let io = reading.io_bytes
+                + self.pids().into_iter().filter_map(process_io).sum::<u64>();
+            // Any change, not only growth: a process exiting is activity too.
+            if self.io_seen.is_some_and(|seen| seen != io) {
+                self.last_active = now;
+            }
+            self.io_seen = Some(io);
+        }
         let u = &mut self.usage;
         u.resident = reading.resident;
         u.resident_peak = u.resident_peak.max(reading.resident);
@@ -260,12 +303,25 @@ impl Meter {
     }
 
     /// How long the attempt has been idle, once that reaches its stall
-    /// window: under 1% of a CPU, no output, and no GPU use by any of its
-    /// processes. `None` while it is active or stall detection is off.
+    /// window while queued work waits for what it holds: under 1% of a
+    /// CPU, no output, no I/O and no GPU use by any of its processes.
+    /// `None` while it is active, uncontended, or stall detection is off.
     pub fn stalled(&mut self) -> Option<Duration> {
         let spec = self.stall.as_ref()?;
         let idle = self.last_active.elapsed();
         if idle < Duration::from_millis(spec.after_ms) {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= self.next_contention_check {
+            self.next_contention_check = now + CONTENTION_CHECK_EVERY;
+            self.contended = spec
+                .contention
+                .as_deref()
+                .and_then(|path| artifacts::read_artifact::<Contention>(Path::new(path)).ok().flatten())
+                .is_some_and(|c| contends(&c, self.attempt_id, now_ms()));
+        }
+        if !self.contended {
             return None;
         }
         if let Some(probe) = spec.gpu_probe.clone() {
@@ -282,49 +338,18 @@ impl Meter {
         Some(idle)
     }
 
-    /// Put every process's stack in stderr.log before the kill: py-spy for
-    /// Python processes, else SIGABRT to the leader (faulthandler prints
-    /// the Python stacks; native code dumps core if allowed). Returns what
-    /// was done, for the result message.
-    pub fn dump_stacks(&self, dir: &Path, leader: i32, log: &dyn Fn(&str)) -> String {
-        use std::io::Write;
-        let mut dumped = 0;
-        if let Some(tool) = self.stall.as_ref().and_then(|spec| spec.dump.as_deref()) {
-            let mut stderr = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(STDERR_LOG_FILE))
-                .ok();
-            let mut pids = self.pids();
-            pids.sort_unstable();
-            pids.dedup();
-            for pid in pids.into_iter().take(DUMP_MAX_PIDS) {
-                let pid_text = pid.to_string();
-                match run_with_timeout(tool, &["dump", "--pid", &pid_text], DUMP_TIMEOUT) {
-                    Ok((true, text)) => {
-                        dumped += 1;
-                        if let Some(file) = &mut stderr {
-                            let _ = writeln!(file, "\n[mlq] stalled; {tool} dump --pid {pid}:\n{text}");
-                        }
-                    }
-                    Ok((false, text)) => log(&format!(
-                        "{tool} dump --pid {pid} failed: {}",
-                        text.lines().last().unwrap_or("")
-                    )),
-                    Err(err) => log(&format!("{tool} dump --pid {pid}: {err}")),
-                }
-            }
+    /// What a stack dump needs, taken now so it can run off the
+    /// supervision loop.
+    pub fn dump_plan(&self, dir: &Path, leader: i32) -> DumpPlan {
+        let mut pids = self.pids();
+        pids.sort_unstable();
+        pids.dedup();
+        DumpPlan {
+            stderr: dir.join(STDERR_LOG_FILE),
+            tool: self.stall.as_ref().and_then(|spec| spec.dump.clone()),
+            pids,
+            leader,
         }
-        if dumped > 0 {
-            return format!("stacks of {dumped} processes dumped to stderr.log");
-        }
-        log(&format!("no stack dump attached; delivering SIGABRT to leader {leader}"));
-        unsafe {
-            libc::kill(leader, libc::SIGABRT);
-        }
-        // Let faulthandler write before the rest of the group is signalled.
-        std::thread::sleep(Duration::from_secs(2));
-        "no stack dumper attached; SIGABRT sent to the leader".to_string()
     }
 
     /// Final figures, sampled once more now.
@@ -355,6 +380,94 @@ fn pmon_busy(text: &str, pids: &BTreeSet<i32>) -> bool {
             Some((pid, sm))
         })
         .any(|(pid, sm)| sm > 0 && pids.contains(&pid))
+}
+
+/// Whether the daemon's contention file, fresh, lists the attempt.
+fn contends(contention: &Contention, attempt: AttemptId, now: i64) -> bool {
+    now.saturating_sub(contention.at_ms) <= CONTENTION_FRESH_MS
+        && contention.attempts.contains(&attempt)
+}
+
+pub struct DumpPlan {
+    stderr: std::path::PathBuf,
+    tool: Option<String>,
+    pids: Vec<i32>,
+    leader: i32,
+}
+
+/// Put the attempt's stacks in stderr.log before the kill: py-spy for each
+/// process it can attach to, within [`DUMP_BUDGET`]; if it attached to
+/// none, SIGABRT to the attempt's Python processes (the leader if none
+/// is), whose faulthandler prints every thread's stack. Their core limit
+/// is zeroed first: a CUDA process's core runs to tens of GiB. Returns what
+/// was done, for the result message. Blocks; run it off the supervision
+/// loop.
+pub fn dump_stacks(plan: DumpPlan, log: &dyn Fn(&str)) -> String {
+    use std::io::Write;
+    let started = Instant::now();
+    let mut dumped = 0;
+    if let Some(tool) = plan.tool.as_deref() {
+        let mut stderr = fs::OpenOptions::new().create(true).append(true).open(&plan.stderr).ok();
+        for &pid in plan.pids.iter().take(DUMP_MAX_PIDS) {
+            if started.elapsed() >= DUMP_BUDGET {
+                log(&format!("stack dump budget of {DUMP_BUDGET:?} spent; skipping the rest"));
+                break;
+            }
+            let pid_text = pid.to_string();
+            match run_with_timeout(tool, &["dump", "--pid", &pid_text], DUMP_TIMEOUT) {
+                Ok((true, text)) => {
+                    dumped += 1;
+                    if let Some(file) = &mut stderr {
+                        let _ = writeln!(file, "\n[mlq] stalled; {tool} dump --pid {pid}:\n{text}");
+                    }
+                }
+                Ok((false, text)) => log(&format!(
+                    "{tool} dump --pid {pid} failed: {}",
+                    text.lines().last().unwrap_or("")
+                )),
+                Err(err) => log(&format!("{tool} dump --pid {pid}: {err}")),
+            }
+        }
+    }
+    if dumped > 0 {
+        return format!("stacks of {dumped} processes dumped to stderr.log");
+    }
+    let mut targets: Vec<i32> = plan.pids.iter().copied().filter(|&pid| is_python(pid)).collect();
+    if targets.is_empty() {
+        targets.push(plan.leader);
+    }
+    log(&format!("no stack dump attached; SIGABRT to {targets:?} with cores disabled"));
+    let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    for &pid in &targets {
+        unsafe {
+            libc::prlimit(pid, libc::RLIMIT_CORE, &no_core, std::ptr::null_mut());
+            libc::kill(pid, libc::SIGABRT);
+        }
+    }
+    // Let faulthandler write before the rest of the group is signalled.
+    std::thread::sleep(Duration::from_secs(2));
+    format!("no stack dumper attached; SIGABRT sent to {targets:?}")
+}
+
+/// A Python interpreter, by its command name or executable.
+fn is_python(pid: i32) -> bool {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    comm.trim().starts_with("python") || exe.starts_with("python")
+}
+
+/// Bytes a process has read and written through any file descriptor.
+fn process_io(pid: i32) -> Option<u64> {
+    let io = fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    Some(
+        io.lines()
+            .filter(|line| line.starts_with("rchar:") || line.starts_with("wchar:"))
+            .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .sum(),
+    )
 }
 
 /// Run a tool with a deadline; `(succeeded, stdout and stderr)`.
@@ -452,19 +565,38 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_attempt_stalls_only_after_its_window_and_output_resets_it() {
+    fn an_idle_attempt_stalls_only_after_its_window_while_contended() {
         let dir = tempfile::tempdir().unwrap();
-        let mut meter = Meter::new("/nonexistent.scope".into(), 1000, 0, 0).with_stall(Some(
-            StallSpec {
+        let contention = dir.path().join("contention.json");
+        let write = |attempts: Vec<AttemptId>, at_ms: i64| {
+            fs::write(&contention, serde_json::to_vec(&Contention { at_ms, attempts }).unwrap())
+                .unwrap();
+        };
+        write(vec![], now_ms());
+        let mut meter = Meter::new("/nonexistent.scope".into(), 1000, 0, 0).with_stall(
+            Some(StallSpec {
                 after_ms: 200,
                 dump: None,
                 gpu_probe: None,
-            },
-        ));
+                contention: Some(contention.display().to_string()),
+            }),
+            7,
+        );
         let log = |_: &str| {};
         meter.tick(dir.path(), &log);
         assert_eq!(meter.stalled(), None);
         std::thread::sleep(Duration::from_millis(250));
+        // Idle past its window, but nothing waits for what it holds.
+        assert_eq!(meter.stalled(), None);
+        write(vec![3, 7], now_ms());
+        meter.next_contention_check = Instant::now();
+        assert!(meter.stalled().is_some());
+        // A stale file says nothing about now.
+        write(vec![7], now_ms() - CONTENTION_FRESH_MS - 1);
+        meter.next_contention_check = Instant::now();
+        assert_eq!(meter.stalled(), None);
+        write(vec![7], now_ms());
+        meter.next_contention_check = Instant::now();
         assert!(meter.stalled().is_some());
         // New output is activity.
         fs::write(dir.path().join(STDERR_LOG_FILE), "step 1\n").unwrap();
@@ -475,6 +607,16 @@ mod tests {
         let mut off = Meter::new("/nonexistent.scope".into(), 1000, 0, 0);
         std::thread::sleep(Duration::from_millis(10));
         assert_eq!(off.stalled(), None);
+    }
+
+    #[test]
+    fn io_counts_reads_and_writes_on_every_device() {
+        let text = "259:0 rbytes=4096 wbytes=1024 rios=1 wios=1 dbytes=0 dios=0\n\
+                    8:0 rbytes=10 wbytes=0 rios=1 wios=0 dbytes=99 dios=1\n";
+        assert_eq!(cgroup::io_stat_bytes(text), 5130);
+        assert_eq!(cgroup::io_stat_bytes(""), 0);
+        // This process has read its own binary at least.
+        assert!(process_io(std::process::id() as i32).is_some_and(|bytes| bytes > 0));
     }
 
     #[test]

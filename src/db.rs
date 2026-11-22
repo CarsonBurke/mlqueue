@@ -742,7 +742,12 @@ pub fn set_job_resources(conn: &Connection, id: JobId, change: &Declared, now: i
         Some(value) => Some(value),
     };
     let memory = merge(job.declared.memory_bytes, change.memory_bytes);
-    let vram = merge(job.declared.vram_bytes, change.vram_bytes);
+    // 0 declares no VRAM; only the clear sentinel removes the declaration.
+    let vram = match change.vram_bytes {
+        None => job.declared.vram_bytes,
+        Some(crate::resources::VRAM_CLEAR) => None,
+        Some(value) => Some(value),
+    };
     let cpus = merge(
         job.declared.cpu_millis.map(u64::from),
         change.cpu_millis.map(u64::from),

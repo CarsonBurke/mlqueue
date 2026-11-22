@@ -56,6 +56,9 @@ const IDLE_TICK_BACKSTOP: Duration = Duration::from_secs(5);
 /// How often a pass re-reads the host while measured state holds work back.
 /// PSI avg10 and MemAvailable move on this scale.
 const CONTROLLER_POLL: Duration = Duration::from_secs(1);
+/// How often the contention file is rewritten while unchanged; runners
+/// treat one older than two minutes as stale.
+const CONTENTION_REFRESH: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -131,6 +134,12 @@ pub struct Coordinator {
     /// Orphaned attempts whose group drained with members left in the scope,
     /// and when that was first seen.
     orphan_leftovers: HashMap<AttemptId, i64>,
+    /// Running attempts holding what the last pass left queued work
+    /// waiting for, and when they were last published to runners.
+    contended: Vec<AttemptId>,
+    /// Since when each attempt has been contended without a break.
+    contended_since: HashMap<AttemptId, i64>,
+    contention_published: Option<(Instant, Vec<AttemptId>)>,
     /// Per attempt, the (limit, installed-at) pair last verified as published.
     /// Only this process writes `limit.json`, so a pair that matches the job's
     /// committed limit needs no artifact reads on later passes.
@@ -175,6 +184,9 @@ impl Coordinator {
             spawned: HashMap::new(),
             orphan_term_sent: HashSet::new(),
             orphan_leftovers: HashMap::new(),
+            contended: Vec::new(),
+            contended_since: HashMap::new(),
+            contention_published: None,
             time_limits_published: HashMap::new(),
             next_tick: Instant::now(),
             revisions,
@@ -283,6 +295,7 @@ impl Coordinator {
             tracing::error!("scheduling pass failed: {err:#}");
             failed = true;
         }
+        self.publish_contention();
         // Every committed change appends an event. A pass that committed one
         // may have enabled more work (a failed launch requeues its job and
         // releases dependents), so only a pass that changed nothing proves
@@ -1079,25 +1092,34 @@ impl Coordinator {
         // `timeout.json` and `timed_out_at` are that commitment.
         let timed_out = committed.is_some() || attempt.timed_out_at.is_some();
         let group_alive = identity::group_possibly_alive(pgid, boot, attempt.cmd_start_time);
-        if !group_alive && scope.as_deref().is_some_and(cgroup::populated) {
+        let live = if group_alive {
+            Vec::new()
+        } else {
+            live_containment(dir, &attempt.launch_token)
+        };
+        if !live.is_empty() {
             // The group drained but members that left it remain in the
-            // attempt's scope. With no runner to clean up, the daemon does:
-            // SIGTERM now, `cgroup.kill` one grace period later. The lease
-            // is held until the scope is empty.
-            let scope = scope.as_deref().expect("checked above");
+            // attempt's scope, or in scopes its descendants escaped into
+            // and had to themselves. With no runner to clean up, the daemon
+            // does: SIGTERM now, `cgroup.kill` one grace period later. The
+            // lease is held until they are empty.
             let now = now_ms();
             if let Some(&first) = self.orphan_leftovers.get(&attempt.id) {
                 if now - first >= self.config.cancel_grace_ms as i64 {
-                    cgroup::kill(scope);
+                    for cgroup in &live {
+                        cgroup::kill(cgroup);
+                    }
                 }
             } else {
                 self.orphan_leftovers.insert(attempt.id, now);
-                tracing::warn!(
-                    "attempt {}: process group drained, scope {scope} still has {:?}",
-                    attempt.id,
-                    cgroup::procs(scope)
-                );
-                signal_scope(scope, libc::SIGTERM);
+                for cgroup in &live {
+                    tracing::warn!(
+                        "attempt {}: process group drained, {cgroup} still has {:?}",
+                        attempt.id,
+                        cgroup::procs(cgroup)
+                    );
+                    signal_scope(cgroup, libc::SIGTERM);
+                }
             }
             return Ok(());
         }
@@ -1234,7 +1256,9 @@ impl Coordinator {
             ResultOutcome::LaunchFailed | ResultOutcome::AuthorizationTimeout => {
                 (AttemptState::Failed, result.message.clone())
             }
-            ResultOutcome::TimedOut => (AttemptState::Failed, result.message.clone()),
+            ResultOutcome::TimedOut | ResultOutcome::Stalled => {
+                (AttemptState::Failed, result.message.clone())
+            }
             ResultOutcome::Cancelled => (AttemptState::Cancelled, result.message.clone()),
             ResultOutcome::Yielded => (AttemptState::Yielded, result.message.clone()),
         };
@@ -1294,13 +1318,11 @@ impl Coordinator {
         let ramp_ms = self.config.admission.ramp_ms;
         let oom_requeue_limit = i64::from(self.config.admission.oom_requeues);
         let oom_requeue_delay = self.config.admission.oom_requeue_delay_ms;
-        let probed = self.config.admission.vram_probe.is_some();
+        let escaped = measured.usage.as_ref().is_some_and(|u| !u.escaped.is_empty());
         let vram_peak = self
             .admission
             .as_mut()
-            .and_then(|adm| adm.vram_peaks.remove(&attempt.id))
-            // Probed and never seen on the card: measured zero.
-            .or(probed.then_some(0));
+            .and_then(|adm| adm.finish_vram(attempt.id, escaped));
         let co_runners = db::active_leases(&self.conn)?
             .iter()
             .any(|(id, _)| *id != attempt.id);
@@ -1514,7 +1536,110 @@ impl Coordinator {
     // Scheduling
     // -----------------------------------------------------------------------
 
+    /// Attribute the latest VRAM reading to running attempts. Runs before
+    /// any early return of a pass, so history is learned while paused or
+    /// blocked too.
+    fn observe_vram(&mut self) -> Result<()> {
+        if self.admission.is_none() || self.config.admission.vram_probe.is_none() {
+            return Ok(());
+        }
+        let mut live = Vec::new();
+        for (attempt, _) in db::active_leases(&self.conn)? {
+            let started = db::attempt_row(&self.conn, attempt)?.and_then(|row| row.command_started_at);
+            let escaped = admission::usage(&self.paths, attempt)
+                .map(|usage| usage.escaped)
+                .unwrap_or_default();
+            live.push((attempt, started, escaped));
+        }
+        if let Some(adm) = self.admission.as_mut() {
+            adm.observe_vram(&live);
+        }
+        Ok(())
+    }
+
+    /// Tell runners which attempts queued work waits on, so a stall kill
+    /// only frees something someone needs. Rewritten on change, and every
+    /// few seconds so runners can tell a live daemon's list from a stale one.
+    fn publish_contention(&mut self) {
+        if !self.config.isolation.scopes {
+            return;
+        }
+        let now = now_ms();
+        let current: HashSet<AttemptId> = self.contended.iter().copied().collect();
+        self.contended_since.retain(|attempt, _| current.contains(attempt));
+        for attempt in &current {
+            self.contended_since.entry(*attempt).or_insert(now);
+        }
+        let settle = i64::try_from(self.config.isolation.stall_contention_ms).unwrap_or(i64::MAX);
+        let mut settled: Vec<AttemptId> = self
+            .contended_since
+            .iter()
+            .filter(|&(_, &since)| now.saturating_sub(since) >= settle)
+            .map(|(attempt, _)| *attempt)
+            .collect();
+        settled.sort_unstable();
+        self.contended = settled;
+        let fresh = self.contention_published.as_ref().is_some_and(|(at, attempts)| {
+            *attempts == self.contended && at.elapsed() < CONTENTION_REFRESH
+        });
+        if fresh {
+            return;
+        }
+        let contention = artifacts::Contention {
+            at_ms: now,
+            attempts: self.contended.clone(),
+        };
+        match artifacts::write_telemetry(&self.paths.runtime_dir, artifacts::CONTENTION_FILE, &contention) {
+            Ok(()) => self.contention_published = Some((Instant::now(), self.contended.clone())),
+            Err(err) => tracing::warn!("writing {}: {err}", artifacts::CONTENTION_FILE),
+        }
+    }
+
+    /// The running attempts a pass's leftover queue waits on. Count mode:
+    /// every lease, since any finishing frees a slot. Controlled: every
+    /// attempt while something waits for memory, CPUs or an idle queue;
+    /// only attempts on the card while VRAM alone is short. Nothing while a
+    /// gate holds the queue: no kill would open it.
+    fn contended_attempts(
+        &self,
+        leases: &[(AttemptId, scheduler::ActiveLease)],
+        eligible: &[scheduler::Candidate],
+        outcome: &scheduler::PassOutcome,
+        controlled: bool,
+    ) -> Vec<AttemptId> {
+        let started: HashSet<JobId> = outcome.starts.iter().map(|start| start.job_id).collect();
+        if eligible.iter().all(|candidate| started.contains(&candidate.job_id)) {
+            return Vec::new();
+        }
+        let all = || leases.iter().map(|(attempt, _)| *attempt).collect();
+        if !controlled {
+            return all();
+        }
+        let Some(adm) = &self.admission else {
+            return Vec::new();
+        };
+        if adm.waits.values().any(|blocker| {
+            matches!(
+                blocker,
+                Blocker::WaitingForMemory | Blocker::WaitingForCpus | Blocker::NeedsIdleQueue
+            )
+        }) {
+            return all();
+        }
+        if adm.waits.values().any(|blocker| *blocker == Blocker::WaitingForVram) {
+            let (_, used) = adm.vram_by_attempt();
+            return leases
+                .iter()
+                .map(|(attempt, _)| *attempt)
+                .filter(|attempt| used.get(attempt).is_some_and(|&bytes| bytes > 0))
+                .collect();
+        }
+        Vec::new()
+    }
+
     fn schedule(&mut self) -> Result<()> {
+        self.contended.clear();
+        self.observe_vram()?;
         if self.admission_blocked.is_some() {
             // Blocked admission heals once the offending reservation is gone
             // or interpretable again (the operator cancelled or held the
@@ -1588,6 +1713,7 @@ impl Coordinator {
         } else {
             scheduler::plan_pass(&active, &eligible, snapshot.as_ref())
         };
+        self.contended = self.contended_attempts(&leases, &eligible, &outcome, controlled);
         // A freeze is only persisted when the reservation outlives the pass;
         // a satisfied or invalidated reservation is resolved instead.
         let commit_freeze = pending_freeze.is_some()
@@ -1916,7 +2042,7 @@ impl Coordinator {
             };
             demands.insert(candidate.job_id, admission::demand(forecast));
         }
-        let mut fit = ResourceFit::new(&host, &limits, &running, &demands, budget);
+        let mut fit = ResourceFit::new(&host, &limits, &running, &demands, budget).at(now);
         let outcome = scheduler::plan_pass_with(active, eligible, snapshot, &mut fit);
         let started: HashSet<JobId> = outcome.starts.iter().map(|s| s.job_id).collect();
         adm.waits = fit
@@ -1970,6 +2096,13 @@ impl Coordinator {
                 .vram_probe
                 .as_deref()
                 .and_then(find_executable),
+            contention: Some(
+                self.paths
+                    .runtime_dir
+                    .join(artifacts::CONTENTION_FILE)
+                    .display()
+                    .to_string(),
+            ),
         })
     }
 
@@ -2017,6 +2150,10 @@ impl Coordinator {
                     forecast.cpu_count().min(spec.cpus.len() as u32)
                 };
                 crate::resources::apply_thread_env(&mut env, threads);
+                // A stall's SIGABRT then prints every Python thread's stack
+                // instead of dumping core.
+                env.entry("PYTHONFAULTHANDLER".to_string())
+                    .or_insert_with(|| "1".to_string());
                 spec
             }),
             _ => None,
@@ -2572,15 +2709,16 @@ fn apply_mutation(
                     ),
                 ));
             }
-            if let Some(scope) = attempt_scope(&paths.attempt_dir(attempt_row.id), &attempt_row.launch_token)
-                && cgroup::populated(&scope)
+            if let Some(scope) =
+                live_containment(&paths.attempt_dir(attempt_row.id), &attempt_row.launch_token)
+                    .first()
             {
                 return Err(ApiError::new(
                     error_codes::UNSAFE_RESOLUTION,
                     format!(
                         "scope {scope} still has live members {:?}; \
                          resolve after they exit or are killed",
-                        cgroup::procs(&scope)
+                        cgroup::procs(scope)
                     ),
                 ));
             }
@@ -2851,12 +2989,20 @@ fn yield_job(
     })
 }
 
-/// Declarations must be positive; `allow_clear` admits the 0 that
-/// `set-resources` uses to clear one.
+/// Declarations must be positive, except VRAM, where 0 declares none;
+/// `allow_clear` admits the 0 (VRAM: [`VRAM_CLEAR`]) that `set-resources`
+/// uses to clear one.
+///
+/// [`VRAM_CLEAR`]: crate::resources::VRAM_CLEAR
 fn validate_resources(resources: &crate::resources::Declared, allow_clear: bool) -> ApiResult<()> {
     let bad = |value: Option<u64>| value.is_some_and(|v| v == 0 && !allow_clear || v > i64::MAX as u64);
+    let bad_vram = |value: Option<u64>| {
+        value.is_some_and(|v| {
+            if v == crate::resources::VRAM_CLEAR { !allow_clear } else { v > i64::MAX as u64 }
+        })
+    };
     if bad(resources.memory_bytes)
-        || bad(resources.vram_bytes)
+        || bad_vram(resources.vram_bytes)
         || bad(resources.cpu_millis.map(u64::from))
         || bad(resources.stall_timeout_ms)
     {
@@ -3018,6 +3164,24 @@ fn attempt_scope(dir: &std::path::Path, token: &str) -> Option<String> {
     let cgroup = exec.cgroup.filter(|_| exec.token == token)?;
     let leaf = cgroup.rsplit('/').next()?;
     (leaf.starts_with("mlq-") && leaf.ends_with(".scope")).then_some(cgroup)
+}
+
+/// The attempt's populated containment: its own scope, and the scopes its
+/// runner saw descendants escape into with no other process in them.
+fn live_containment(dir: &std::path::Path, token: &str) -> Vec<String> {
+    let mut cgroups: Vec<String> = attempt_scope(dir, token).into_iter().collect();
+    if let Ok(Some(usage)) = artifacts::read_artifact::<artifacts::Usage>(&dir.join(artifacts::USAGE_FILE)) {
+        cgroups.extend(usage.escaped_own.into_iter().filter(|cgroup| {
+            cgroup.starts_with('/') && cgroup.ends_with(".scope") && !has_parent_component(cgroup)
+        }));
+    }
+    cgroups.retain(|cgroup| cgroup::populated(cgroup));
+    cgroups
+}
+
+/// A path with `..` could name a cgroup outside the tree it claims.
+fn has_parent_component(cgroup: &str) -> bool {
+    cgroup.split('/').any(|part| part == "..")
 }
 
 fn signal_scope(scope: &str, signal: i32) {

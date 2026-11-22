@@ -31,6 +31,9 @@ pub struct Demand {
     pub memory: u64,
     pub vram: u64,
     pub cpu_millis: u32,
+    /// Forecast wall time, from runs of the same argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<u64>,
 }
 
 /// A running (or launching) attempt as the controller sees it.
@@ -45,6 +48,8 @@ pub struct Running {
     pub vram: Option<u64>,
     /// Started within the ramp window, or not yet started.
     pub ramping: bool,
+    /// When it is forecast to finish: start plus forecast wall time.
+    pub ends_at: Option<i64>,
 }
 
 /// One reading of the host.
@@ -213,13 +218,13 @@ pub struct ResourceFit<'a> {
     vram: Option<i128>,
     /// Nothing of ours runs and nothing was admitted yet.
     idle: bool,
-    /// What the head of an idle queue is charged at most: three quarters
-    /// of what the host could offer at all. A job forecast above any
-    /// headroom would otherwise wait forever; capped, it waits only until
-    /// that much is actually free, so foreign load (another user's GPU job,
-    /// a desktop build) still holds it back.
+    /// Three quarters of what the host could offer at all: a job forecast
+    /// above it runs alone, on an idle queue, and protects nothing.
     memory_ceiling: u64,
-    vram_ceiling: u64,
+    /// The card less its reserve. A job's VRAM charge never exceeds it:
+    /// a peak learned from a run that had the card nearly to itself must
+    /// not lock the job out of the card for good.
+    vram_cap: Option<u64>,
     /// Without a probe VRAM is not admitted on at all.
     vram_probed: bool,
     budget: u32,
@@ -227,10 +232,38 @@ pub struct ResourceFit<'a> {
     /// ever provide, short of foreign load going away.
     drained_memory: i128,
     drained_vram: Option<i128>,
-    /// The protected job and what is held back for it.
-    reserved: Option<(JobId, Demand)>,
+    now: i64,
+    /// What each running attempt frees when it ends, soonest first.
+    releases: Vec<Release>,
+    /// The protected job and its EASY shadow.
+    reserved: Option<Shadow>,
     /// Why each candidate that did not fit waited, in check order.
     pub waits: BTreeMap<JobId, Blocker>,
+}
+
+/// What one running attempt gives back when it ends.
+#[derive(Debug, Clone, Copy)]
+struct Release {
+    /// `i64::MAX` when its wall time was never learned.
+    ends_at: i64,
+    memory: i128,
+    cpu: i64,
+    vram: i128,
+}
+
+/// EASY backfill around the protected job: `start` is the soonest the
+/// running attempts' forecast ends free enough for it, and `extra` what is
+/// left over at that point once it is admitted. Backfill either ends
+/// before `start` or fits in `extra`, so it never delays the protected job
+/// beyond what the forecasts already imply.
+#[derive(Debug, Clone, Copy)]
+struct Shadow {
+    job: JobId,
+    start: Option<i64>,
+    memory: i128,
+    cpu: i64,
+    /// `None`: no fresh probe; VRAM jobs wait on the probe anyway.
+    vram: Option<i128>,
 }
 
 impl<'a> ResourceFit<'a> {
@@ -265,26 +298,45 @@ impl<'a> ResourceFit<'a> {
                 .iter()
                 .map(|a| i64::from(a.forecast.cpu_millis))
                 .sum::<i64>();
-        let ceiling = |total: u64, reserve: u64| total.saturating_sub(reserve) / 4 * 3;
         let held: i128 = running.iter().map(|a| i128::from(a.resident)).sum();
         let held_vram: i128 = running.iter().map(|a| i128::from(a.vram.unwrap_or(0))).sum();
+        // An attempt frees what it holds and what it was still forecast to
+        // grow into, both of which the headroom above already subtracts.
+        let mut releases: Vec<Release> = running
+            .iter()
+            .map(|a| Release {
+                ends_at: a.ends_at.unwrap_or(i64::MAX),
+                memory: i128::from(a.forecast.memory.max(a.resident)),
+                cpu: i64::from(a.forecast.cpu_millis),
+                vram: i128::from(a.forecast.vram.max(a.vram.unwrap_or(0))),
+            })
+            .collect();
+        releases.sort_by_key(|release| release.ends_at);
         Self {
             demands,
             drained_memory: memory + held,
             drained_vram: vram.map(|free| free + vram_growth + held_vram),
+            now: 0,
+            releases,
             reserved: None,
             memory: memory - growth,
             cpu,
             vram,
             idle: running.is_empty(),
-            memory_ceiling: ceiling(host.mem_total, limits.memory_reserve),
-            vram_ceiling: host
+            memory_ceiling: host.mem_total.saturating_sub(limits.memory_reserve) / 4 * 3,
+            vram_cap: host
                 .vram_total
-                .map_or(0, |total| ceiling(total, limits.vram_reserve)),
+                .map(|total| total.saturating_sub(limits.vram_reserve).max(1)),
             vram_probed: host.vram_probed,
             budget,
             waits: BTreeMap::new(),
         }
+    }
+
+    /// The pass's clock, for EASY backfill against forecast end times.
+    pub fn at(mut self, now: i64) -> Self {
+        self.now = now;
+        self
     }
 
     fn demand(&self, job: JobId) -> Demand {
@@ -309,19 +361,45 @@ impl<'a> ResourceFit<'a> {
 }
 
 impl ResourceFit<'_> {
-    /// What `job` is charged: on an idle queue, only the part of its
-    /// forecast that waiting could ever provide. The measured checks still
-    /// apply: idle means none of *our* work runs, not that the host is free,
-    /// so foreign load still holds the job back. The CPU budget is waived,
-    /// since the cpuset enforces the grant anyway.
+    /// What `job` is charged. Memory is charged in full even on an idle
+    /// queue: a forecast above the headroom would push the desktop into its
+    /// reserve. VRAM is charged at most the card less its reserve. On an
+    /// idle queue the CPU budget is waived, since the cpuset enforces the
+    /// grant anyway.
     fn charged(&self, job: JobId, idle: bool) -> Demand {
         let mut demand = self.demand(job);
+        if let Some(cap) = self.vram_cap {
+            demand.vram = demand.vram.min(cap);
+        }
         if idle {
-            demand.memory = demand.memory.min(self.memory_ceiling);
-            demand.vram = demand.vram.min(self.vram_ceiling.max(1));
             demand.cpu_millis = 0;
         }
         demand
+    }
+
+    /// Whether a backfill candidate ends before the protected job's
+    /// forecast start, so it cannot delay it.
+    fn ends_in_shadow(&self, shadow: &Shadow, demand: &Demand) -> bool {
+        match (shadow.start, demand.wall_ms) {
+            (Some(start), Some(wall)) => {
+                self.now.saturating_add(i64::try_from(wall).unwrap_or(i64::MAX)) <= start
+            }
+            _ => false,
+        }
+    }
+
+    /// The first dimension of `demand` the shadow's leftover cannot hold.
+    fn beyond_extra(shadow: &Shadow, demand: &Demand) -> Option<Blocker> {
+        if i128::from(demand.memory) > shadow.memory {
+            return Some(Blocker::WaitingForMemory);
+        }
+        if i64::from(demand.cpu_millis) > shadow.cpu {
+            return Some(Blocker::WaitingForCpus);
+        }
+        if demand.vram > 0 && shadow.vram.is_some_and(|free| i128::from(demand.vram) > free) {
+            return Some(Blocker::WaitingForVram);
+        }
+        None
     }
 }
 
@@ -330,19 +408,19 @@ impl Fit for ResourceFit<'_> {
         if !can_admit(shadow_limits, candidate.limit) {
             return false;
         }
-        let mut demand = self.charged(candidate.job_id, self.idle);
-        // Backfill fits beside what the protected job is waiting for, so it
-        // never takes the room the protected job's start depends on.
-        if let Some((job, held)) = self.reserved
-            && job != candidate.job_id
+        let demand = self.charged(candidate.job_id, self.idle);
+        let mut blocker = self.shortfall(&demand);
+        // Backfill beside the protected job ends before it is forecast to
+        // start or fits in what is left over once it does, so it never
+        // takes the room the protected job's start depends on.
+        if blocker.is_none()
+            && let Some(shadow) = self.reserved
+            && shadow.job != candidate.job_id
+            && !self.ends_in_shadow(&shadow, &demand)
         {
-            demand.memory = demand.memory.saturating_add(held.memory);
-            demand.cpu_millis = demand.cpu_millis.saturating_add(held.cpu_millis);
-            if demand.vram > 0 {
-                demand.vram = demand.vram.saturating_add(held.vram);
-            }
+            blocker = Self::beyond_extra(&shadow, &demand);
         }
-        match self.shortfall(&demand) {
+        match blocker {
             None => true,
             Some(blocker) => {
                 self.waits.entry(candidate.job_id).or_insert(blocker);
@@ -352,7 +430,18 @@ impl Fit for ResourceFit<'_> {
     }
 
     fn admit(&mut self, candidate: &Candidate) {
-        let demand = self.demand(candidate.job_id);
+        let demand = self.charged(candidate.job_id, false);
+        if let Some(shadow) = self.reserved
+            && shadow.job != candidate.job_id
+            && !self.ends_in_shadow(&shadow, &demand)
+        {
+            let shadow = self.reserved.as_mut().expect("checked above");
+            shadow.memory -= i128::from(demand.memory);
+            shadow.cpu -= i64::from(demand.cpu_millis);
+            if let Some(vram) = &mut shadow.vram {
+                *vram -= i128::from(demand.vram);
+            }
+        }
         self.memory -= i128::from(demand.memory);
         self.cpu -= i64::from(demand.cpu_millis);
         if let Some(vram) = &mut self.vram {
@@ -374,15 +463,14 @@ impl Fit for ResourceFit<'_> {
             self.waits.insert(candidate.job_id, Blocker::ExceedsHost);
             return false;
         }
-        // Above the ceiling a job is admitted only onto an idle queue: run
-        // alone. Reserving for it would hold every job behind it for the
-        // longest running job's remaining wall time (cpujob, 2026-11-21:
-        // a 16G head behind an 8.7 h job stalled the queue for 9 h). It
-        // starts when the queue next goes idle by itself.
-        let full = self.demand(candidate.job_id);
-        if full.memory > self.memory_ceiling
-            || (self.vram_probed && full.vram > self.vram_ceiling.max(1))
-        {
+        // Above the memory ceiling a job is admitted only onto an idle
+        // queue: run alone. Reserving for it would hold every job behind it
+        // for the longest running job's remaining wall time (cpujob,
+        // 2026-11-21: a 16G head behind an 8.7 h job stalled the queue for
+        // 9 h). It starts when the queue next goes idle by itself. VRAM has
+        // no such ceiling: one trainer owning most of the card is the
+        // normal case, and EASY backfill keeps the card busy while it waits.
+        if self.demand(candidate.job_id).memory > self.memory_ceiling {
             self.waits.insert(candidate.job_id, Blocker::NeedsIdleQueue);
             return false;
         }
@@ -390,13 +478,39 @@ impl Fit for ResourceFit<'_> {
     }
 
     fn reserve(&mut self, candidate: &Candidate) {
-        if self.reserved.is_none_or(|(job, _)| job != candidate.job_id) {
-            // Held at the idle charge: the protected job is admitted at that
-            // charge at the latest, once everything else drains.
-            let mut held = self.charged(candidate.job_id, true);
-            held.cpu_millis = self.demand(candidate.job_id).cpu_millis;
-            self.reserved = Some((candidate.job_id, held));
+        if self.reserved.is_some_and(|shadow| shadow.job == candidate.job_id) {
+            return;
         }
+        let head = self.charged(candidate.job_id, false);
+        let fits = |memory: i128, cpu: i64, vram: Option<i128>| {
+            i128::from(head.memory) <= memory
+                && i64::from(head.cpu_millis) <= cpu
+                && (head.vram == 0 || vram.is_none_or(|free| i128::from(head.vram) <= free))
+        };
+        let (mut memory, mut cpu, mut vram) = (self.memory, self.cpu, self.vram);
+        // Already free enough: something other than resources holds it (a
+        // count cap), so no end time bounds its start.
+        let mut start = None;
+        if !fits(memory, cpu, vram) {
+            for release in &self.releases {
+                memory += release.memory;
+                cpu += release.cpu;
+                if let Some(free) = &mut vram {
+                    *free += release.vram;
+                }
+                if fits(memory, cpu, vram) {
+                    start = (release.ends_at != i64::MAX).then_some(release.ends_at);
+                    break;
+                }
+            }
+        }
+        self.reserved = Some(Shadow {
+            job: candidate.job_id,
+            start,
+            memory: memory - i128::from(head.memory),
+            cpu: cpu - i64::from(head.cpu_millis),
+            vram: vram.map(|free| if head.vram > 0 { free - i128::from(head.vram) } else { free }),
+        });
     }
 
     fn exhausted(&self) -> bool {
@@ -435,6 +549,7 @@ mod tests {
             memory: memory_gib * GIB,
             vram: 0,
             cpu_millis: cpus * 1000,
+            wall_ms: None,
         }
     }
 
@@ -445,6 +560,7 @@ mod tests {
             resident: resident_gib * GIB,
             vram: None,
             ramping: false,
+            ends_at: None,
         }
     }
 
@@ -542,6 +658,7 @@ mod tests {
             memory: GIB,
             vram: 10 * GIB,
             cpu_millis: 1000,
+            wall_ms: None,
         };
         let demands = BTreeMap::from([(1, gpu)]);
         // 24 GiB free, 3 reserved; a just-started job forecast at 12 that
@@ -569,20 +686,26 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_queue_runs_a_head_larger_than_any_headroom_once_the_host_is_free() {
+    fn a_head_larger_than_the_free_host_is_passed_over_until_it_fits() {
         // 60 GiB host, 8 reserved: the ceiling is 39 GiB. Foreign load
         // leaves 30 available, so even with nothing of ours running a
-        // 200 GiB job could not start: it is passed over, not protected,
+        // 45 GiB job could not start: it is passed over, not protected,
         // and the job behind it runs (the overnight cpujob deadlock).
-        let demands = BTreeMap::from([(1, demand(200, 64)), (2, demand(1, 1))]);
+        let demands = BTreeMap::from([(1, demand(45, 64)), (2, demand(1, 1))]);
         let eligible = [cand(1, u32::MAX), cand(2, u32::MAX)];
         let mut fit = ResourceFit::new(&host(30), &limits(), &[], &demands, 8);
         let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
         assert_eq!(starts(&outcome), vec![2]);
         assert_eq!(outcome.create_reservation, None);
         assert_eq!(fit.waits[&1], Blocker::ExceedsHost);
-        // Once 47 are available it runs alone, and the job behind it waits.
-        let mut fit = ResourceFit::new(&host(47), &limits(), &[], &demands, 8);
+        // One GiB short of its whole forecast it still waits: an idle queue
+        // waives the CPU budget, never memory, which would come out of the
+        // desktop's reserve.
+        let mut fit = ResourceFit::new(&host(52), &limits(), &[], &demands, 8);
+        let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
+        assert_eq!(starts(&outcome), vec![2]);
+        // Once 53 are available it runs alone, and the job behind it waits.
+        let mut fit = ResourceFit::new(&host(53), &limits(), &[], &demands, 8);
         let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
         assert_eq!(starts(&outcome), vec![1]);
     }
@@ -601,7 +724,7 @@ mod tests {
         assert_eq!(outcome.create_reservation, None);
         assert_eq!(fit.waits[&1], Blocker::NeedsIdleQueue);
         // ...and once nothing of ours runs, it goes first.
-        let mut fit = ResourceFit::new(&host(50), &limits(), &[], &demands, 8);
+        let mut fit = ResourceFit::new(&host(53), &limits(), &[], &demands, 8);
         let outcome = plan_pass_with(&[], &eligible, None, &mut fit);
         assert_eq!(starts(&outcome), vec![1]);
     }
@@ -609,21 +732,23 @@ mod tests {
     #[test]
     fn a_protected_head_keeps_backfill_out_of_the_memory_it_waits_for() {
         // Ours holds 20 GiB; 30 are available, so 22 of headroom. The 30 GiB
-        // head fits once ours drains (42), so it is protected, and a 1 GiB
-        // job that fits the headroom must not take it: else a stream of
-        // small jobs starves the head forever.
+        // head fits once ours drains (42), so it is protected. A 13 GiB job
+        // that fits the headroom must not take it: 12 are left over once
+        // the head starts, and else a stream of such jobs starves the head.
         let ours = [running(9, demand(20, 4), 20)];
-        let demands = BTreeMap::from([(1, demand(30, 4)), (2, demand(1, 1))]);
-        let eligible = [cand(1, u32::MAX), cand(2, u32::MAX)];
+        let demands = BTreeMap::from([(1, demand(30, 4)), (2, demand(13, 1)), (3, demand(12, 1))]);
+        let eligible = [cand(1, u32::MAX), cand(2, u32::MAX), cand(3, u32::MAX)];
         let mut fit = ResourceFit::new(&host(30), &limits(), &ours, &demands, 8);
         let leases = [ActiveLease { job_id: 9, limit: u32::MAX }];
         let outcome = plan_pass_with(&leases, &eligible, None, &mut fit);
-        assert!(starts(&outcome).is_empty());
+        // Job 3 fits in the leftover; job 2 waits for memory.
+        assert_eq!(starts(&outcome), vec![3]);
+        assert_eq!(fit.waits[&2], Blocker::WaitingForMemory);
         assert_eq!(outcome.create_reservation.map(|r| r.job_id), Some(1));
-        // A small head with room beside the reservation still backfills.
+        // With room for the head it simply starts, and 7 GiB is left.
         let mut fit = ResourceFit::new(&host(45), &limits(), &ours, &demands, 8);
         let outcome = plan_pass_with(&leases, &eligible, None, &mut fit);
-        assert_eq!(starts(&outcome), vec![1, 2]);
+        assert_eq!(starts(&outcome), vec![1]);
     }
 
     #[test]
@@ -632,8 +757,11 @@ mod tests {
             memory: GIB,
             vram: vram_gib * GIB,
             cpu_millis: 1000,
+            wall_ms: None,
         };
-        let demands = BTreeMap::from([(1, gpu(20)), (2, gpu(2)), (3, demand(1, 1))]);
+        // Drained, 23 GiB would be free and the head takes 20: a 4 GiB job
+        // would delay it, so it waits; the CPU job does not touch the card.
+        let demands = BTreeMap::from([(1, gpu(20)), (2, gpu(4)), (3, demand(1, 1))]);
         let eligible = [cand(1, u32::MAX), cand(2, u32::MAX), cand(3, u32::MAX)];
         let mut h = host(40);
         h.vram_total = Some(32 * GIB);
@@ -647,6 +775,27 @@ mod tests {
         let outcome = plan_pass_with(&leases, &eligible, None, &mut fit);
         assert_eq!(starts(&outcome), vec![3]);
         assert_eq!(fit.waits[&2], Blocker::WaitingForVram);
+    }
+
+    #[test]
+    fn backfill_that_ends_before_the_protected_head_starts_may_use_its_room() {
+        // Ours (20 GiB) is forecast to end at t=10h. The head needs its
+        // room; a 13 GiB job forecast at 2 h ends long before, so it runs
+        // now, while one forecast at 12 h, or never measured, waits.
+        let hour = 3_600_000;
+        let mut ours = running(9, demand(20, 4), 20);
+        ours.ends_at = Some(10 * hour);
+        let short = Demand { wall_ms: Some(2 * hour as u64), ..demand(13, 1) };
+        let long = Demand { wall_ms: Some(12 * hour as u64), ..demand(13, 1) };
+        let leases = [ActiveLease { job_id: 9, limit: u32::MAX }];
+        for (backfill, expect) in [(short, vec![2]), (long, vec![]), (demand(13, 1), vec![])] {
+            let demands = BTreeMap::from([(1, demand(30, 4)), (2, backfill)]);
+            let eligible = [cand(1, u32::MAX), cand(2, u32::MAX)];
+            let mut fit = ResourceFit::new(&host(30), &limits(), &[ours.clone()], &demands, 8).at(hour);
+            let outcome = plan_pass_with(&leases, &eligible, None, &mut fit);
+            assert_eq!(starts(&outcome), expect, "{backfill:?}");
+            assert_eq!(outcome.create_reservation.map(|r| r.job_id), Some(1));
+        }
     }
 
     #[test]
@@ -671,6 +820,7 @@ mod tests {
             memory: GIB,
             vram: 8 * GIB,
             cpu_millis: 1000,
+            wall_ms: None,
         };
         let demands = BTreeMap::from([(1, gpu)]);
         let mut h = host(40);
@@ -870,5 +1020,127 @@ mod tests {
                 limits_now.push(c.limit);
             }
         }
+    }
+}
+
+/// The red team's proofs, rt1-rt5 (2026-11-22), inverted: each failed
+/// against the code it was written for.
+#[cfg(test)]
+mod redteam {
+    use super::*;
+    use crate::resources::{self, Declared, ForecastPolicy, GIB};
+    use crate::scheduler::{ActiveLease, PassOutcome, ReservationSnapshot, plan_pass_with};
+
+    fn limits() -> Limits {
+        Limits {
+            memory_reserve: 8 * GIB,
+            cpu_budget_millis: 22_000,
+            vram_reserve: 3 * GIB,
+            desktop_memory_some: 200,
+            desktop_cpu_some: 2500,
+            desktop_io_full: 500,
+            jobs_memory_full: 1000,
+        }
+    }
+
+    fn cand(job_id: JobId) -> Candidate {
+        Candidate { job_id, ready_seq: job_id, limit: u32::MAX, priority: 0 }
+    }
+
+    fn gpu_host(free: u64) -> Host {
+        Host {
+            mem_available: 50 * GIB,
+            mem_total: 60 * GIB,
+            vram_total: Some(32 * GIB),
+            vram_free: Some(free),
+            vram_probed: true,
+            ..Host::default()
+        }
+    }
+
+    fn run(attempt_id: AttemptId, forecast: Demand, resident: u64, vram: Option<u64>) -> Running {
+        Running { attempt_id, forecast, resident, vram, ramping: false, ends_at: None }
+    }
+
+    fn starts(outcome: &PassOutcome) -> Vec<JobId> {
+        outcome.starts.iter().map(|start| start.job_id).collect()
+    }
+
+    /// Two cold trainers declared at 24 GiB were charged the 4 GiB default
+    /// and both started on a 32 GiB card.
+    #[test]
+    fn rt1_cold_trainers_are_charged_their_declaration() {
+        let policy = ForecastPolicy { default_vram: 4 * GIB, ..ForecastPolicy::default() };
+        let declared = Declared { vram_bytes: Some(24 * GIB), ..Declared::default() };
+        let f = resources::forecast(&declared, &[], &[], &policy);
+        assert_eq!(f.vram_bytes, 24 * GIB);
+        let d = Demand { memory: f.memory_bytes, vram: f.vram_bytes, cpu_millis: f.cpu_millis, ..Demand::default() };
+        let demands = BTreeMap::from([(1, d), (2, d)]);
+        let mut fit = ResourceFit::new(&gpu_host(31 * GIB), &limits(), &[], &demands, 2);
+        let outcome = plan_pass_with(&[], &[cand(1), cand(2)], None, &mut fit);
+        assert_eq!(starts(&outcome), vec![1]);
+        assert_eq!(fit.waits[&2], Blocker::WaitingForVram);
+    }
+
+    /// A trainer learned at 24.2 GiB was above the old 21.75 GiB VRAM
+    /// ceiling: never protected, and starved by small GPU jobs.
+    #[test]
+    fn rt2_a_large_trainer_is_protected_from_small_gpu_jobs() {
+        let big = Demand { memory: 8 * GIB, vram: 24 * GIB + GIB / 5, cpu_millis: 4000, ..Demand::default() };
+        let small = Demand { memory: 2 * GIB, vram: 6 * GIB, cpu_millis: 2000, ..Demand::default() };
+        let demands = BTreeMap::from([(1, big), (2, small)]);
+        let ours = run(50, small, 2 * GIB, Some(6 * GIB));
+        let leases = [ActiveLease { job_id: 50, limit: u32::MAX }];
+        let mut fit = ResourceFit::new(&gpu_host(25 * GIB + 2 * GIB / 5), &limits(), &[ours], &demands, 4);
+        let outcome = plan_pass_with(&leases, &[cand(1), cand(2)], None, &mut fit);
+        assert!(starts(&outcome).is_empty());
+        assert_eq!(outcome.create_reservation.map(|r| r.job_id), Some(1));
+        assert_eq!(fit.waits[&1], Blocker::WaitingForVram);
+        assert_eq!(fit.waits[&2], Blocker::WaitingForVram);
+    }
+
+    /// A 20 GiB head behind three 12 GiB jobs held 12 GiB and 10 CPUs
+    /// idle from a 1 GiB, one-CPU job for the blockers' whole run.
+    #[test]
+    fn rt3_a_small_job_backfills_into_what_the_head_leaves_over() {
+        let r = |id| run(id, Demand { memory: 12 * GIB, cpu_millis: 4000, ..Demand::default() }, 12 * GIB, None);
+        let ours = [r(10), r(11), r(12)];
+        let leases: Vec<_> = [10, 11, 12].map(|job_id| ActiveLease { job_id, limit: u32::MAX }).to_vec();
+        let demands = BTreeMap::from([
+            (1, Demand { memory: 20 * GIB, cpu_millis: 4000, ..Demand::default() }),
+            (2, Demand { memory: GIB, cpu_millis: 1000, ..Demand::default() }),
+        ]);
+        let host = Host { mem_available: 20 * GIB, mem_total: 60 * GIB, ..Host::default() };
+        let mut fit = ResourceFit::new(&host, &limits(), &ours, &demands, 4);
+        let outcome = plan_pass_with(&leases, &[cand(1), cand(2)], None, &mut fit);
+        assert_eq!(starts(&outcome), vec![2]);
+        assert_eq!(outcome.create_reservation.map(|r| r.job_id), Some(1));
+    }
+
+    /// A stale probe made every VRAM job need an idle queue, and dropped
+    /// the persisted reservation on each hiccup.
+    #[test]
+    fn rt4_a_stale_probe_keeps_the_reservation_and_waits() {
+        let gpu = Demand { memory: GIB, vram: 8 * GIB, cpu_millis: 1000, ..Demand::default() };
+        let demands = BTreeMap::from([(1, gpu), (2, Demand { memory: GIB, cpu_millis: 1000, ..Demand::default() })]);
+        let host = Host { vram_free: None, vram_total: None, ..gpu_host(0) };
+        let reservation = ReservationSnapshot { job_id: 1, cutoff_seq: None, consumed: Default::default() };
+        let mut fit = ResourceFit::new(&host, &limits(), &[], &demands, 4);
+        let outcome = plan_pass_with(&[], &[cand(1), cand(2)], Some(&reservation), &mut fit);
+        assert_eq!(fit.waits[&1], Blocker::WaitingForVram);
+        assert!(outcome.invalidate_reservation.is_none());
+        assert_eq!(starts(&outcome), vec![2]);
+    }
+
+    /// The idle waiver admitted a learned 50 GiB job with 40 GiB above the
+    /// reserve: into the desktop's 8.
+    #[test]
+    fn rt5_an_idle_queue_never_admits_memory_beyond_the_headroom() {
+        let demands = BTreeMap::from([(1, Demand { memory: 50 * GIB, cpu_millis: 4000, ..Demand::default() })]);
+        let host = Host { mem_available: 48 * GIB, mem_total: 60 * GIB, ..Host::default() };
+        let mut fit = ResourceFit::new(&host, &limits(), &[], &demands, 4);
+        let outcome = plan_pass_with(&[], &[cand(1)], None, &mut fit);
+        assert!(starts(&outcome).is_empty());
+        assert_eq!(fit.waits[&1], Blocker::ExceedsHost);
     }
 }

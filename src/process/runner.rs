@@ -6,7 +6,7 @@
 //! outside that group, and publishes an atomic terminal result only once the whole
 //! command process group is provably empty.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -167,6 +167,14 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
+    if command.scope.is_some() {
+        // Descendants orphaned by their parent's exit are reparented here
+        // rather than to systemd, so the meter still finds them, wherever
+        // they moved, and the scope is not declared empty while they live.
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        }
+    }
     let child = match &command.scope {
         None => {
             unsafe {
@@ -242,7 +250,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             command.ramp_ms,
             scope.settled_oom_score_adj,
         )
-        .with_stall(command.stall.clone())
+        .with_stall(command.stall.clone(), command.attempt_id)
         .with_leader(child_pid)
     });
     let log = |message: &str| log_line(dir, message);
@@ -264,6 +272,9 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     let mut timed_out = false;
     // Set when the attempt is killed for stalling: the reason it failed.
     let mut stalled: Option<String> = None;
+    // The stack dump runs beside the loop, which keeps honouring cancels
+    // and limits meanwhile; SIGTERM follows once it is done or overdue.
+    let mut dumping: Option<(std::thread::JoinHandle<String>, Instant)> = None;
     let mut yield_sent = false;
     let mut yield_record_failed = false;
     let mut empty_scans = 0u32;
@@ -286,6 +297,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         // deadline. If the first empty scan lands at the deadline, wait for
         // the confirming scan instead of misreporting already-finished work.
         if let Some(meter) = &mut meter {
+            reap_adopted(child_pid);
             meter.tick(dir, &log);
             if !term_sent
                 && stalled.is_none()
@@ -293,20 +305,39 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 && let Some(idle) = meter.stalled()
             {
                 let idle = humantime::format_duration(Duration::from_secs(idle.as_secs()));
-                log_line(
-                    dir,
-                    &format!(
-                        "stalled: under 1% of a CPU, no GPU use and no output for {idle}; \
-                         dumping stacks, then SIGTERM to group {pgid}"
-                    ),
+                let reason = format!(
+                    "stalled: under 1% of a CPU, no I/O, no GPU use and no output for {idle} \
+                     while queued work waited for what it holds"
                 );
-                let dumped = meter.dump_stacks(dir, child_pid, &log);
-                stalled = Some(format!(
-                    "stalled: under 1% of a CPU, no GPU use and no output for {idle}; {dumped}"
+                log_line(dir, &format!("{reason}; dumping stacks, then SIGTERM to group {pgid}"));
+                stalled = Some(reason);
+                let plan = meter.dump_plan(dir, child_pid);
+                let log_dir = dir.to_path_buf();
+                dumping = Some((
+                    std::thread::spawn(move || {
+                        meter::dump_stacks(plan, &|message| log_line(&log_dir, message))
+                    }),
+                    Instant::now() + STALL_DUMP_WAIT,
                 ));
-                signal_group(pgid, libc::SIGTERM);
-                meter.signal_all(libc::SIGTERM);
-                term_sent = true;
+            }
+            if let Some((handle, deadline)) = &dumping
+                && (handle.is_finished() || Instant::now() >= *deadline)
+            {
+                let (handle, _) = dumping.take().expect("checked above");
+                let dumped = if handle.is_finished() {
+                    handle.join().unwrap_or_else(|_| "stack dump panicked".to_string())
+                } else {
+                    format!("stack dump still running after {STALL_DUMP_WAIT:?}")
+                };
+                if let Some(reason) = &mut stalled {
+                    reason.push_str("; ");
+                    reason.push_str(&dumped);
+                }
+                if !term_sent {
+                    signal_group(pgid, libc::SIGTERM);
+                    meter.signal_all(libc::SIGTERM);
+                    term_sent = true;
+                }
                 // Like a time limit, a stall is a hard bound.
                 if kill_at.is_none() && !kill_sent {
                     kill_at = Some(Instant::now() + grace);
@@ -526,6 +557,10 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             status.signal(),
             Some("cancelled by request".to_string()),
         )
+    } else if let Some(reason) = stalled {
+        // Whatever it exited with: a job that traps SIGTERM to checkpoint
+        // and exits 0 did not succeed.
+        (ResultOutcome::Stalled, status.code(), status.signal(), Some(reason))
     } else if let Some(policy) = command.yield_policy
         && yield_sent
         && status.code() == Some(i32::from(policy.exit_code.get()))
@@ -571,11 +606,6 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         Some(OomKind::Cuda) => Some("CUDA out of memory".to_string()),
         None => message,
     };
-    // Killed for stalling, and not since claimed by a timeout or a cancel.
-    let message = match stalled {
-        Some(reason) if outcome == ResultOutcome::Exited => Some(reason),
-        _ => message,
-    };
     let result = ResultFile {
         token: command.token.clone(),
         outcome,
@@ -587,6 +617,34 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         oom,
     };
     write_result(dir, &result)
+}
+
+/// How long SIGTERM waits on a stall's stack dump.
+const STALL_DUMP_WAIT: Duration = Duration::from_secs(90);
+
+/// Reap descendants this runner adopted as subreaper once they exit: the
+/// leader is waited for separately, and helpers this runner spawned (in
+/// its own process group) by whoever spawned them.
+fn reap_adopted(leader: i32) {
+    let own_group = unsafe { libc::getpgrp() };
+    let Ok(tasks) = fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    for task in tasks.flatten() {
+        let Ok(children) = fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for pid in children.split_whitespace().filter_map(|pid| pid.parse::<i32>().ok()) {
+            if pid == leader {
+                continue;
+            }
+            if identity::proc_stat(pid).is_some_and(|stat| stat.zombie && stat.pgrp != own_group) {
+                unsafe {
+                    libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+                }
+            }
+        }
+    }
 }
 
 /// After the command exits with an empty process group, how long its scope

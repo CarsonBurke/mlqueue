@@ -2,7 +2,7 @@
 //! readings for the pure controller, forecasting jobs from history,
 //! allocating cpusets, and the optional VRAM probe.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -55,6 +55,12 @@ pub struct Admission {
     vram: Option<Arc<Mutex<VramReading>>>,
     /// Peak VRAM the probe attributed to each attempt.
     pub vram_peaks: HashMap<AttemptId, u64>,
+    /// Attempts a fresh probe reading taken after their start has seen,
+    /// attributed or not. Only these may learn a VRAM peak of zero.
+    vram_covered: HashSet<AttemptId>,
+    /// The latest reading's attribution, and when it was taken.
+    vram_used: HashMap<AttemptId, u64>,
+    vram_probe_at: i64,
     /// An OOM kill the job's own cap did not cause happened since the last
     /// pass: a back-off event for the window.
     pub oom_backoff: bool,
@@ -98,6 +104,9 @@ impl Admission {
             slice,
             vram,
             vram_peaks: HashMap::new(),
+            vram_covered: HashSet::new(),
+            vram_used: HashMap::new(),
+            vram_probe_at: 0,
             oom_backoff: false,
         }
     }
@@ -162,7 +171,8 @@ impl Admission {
                 .trim()
                 .parse()
                 .ok()?;
-            Some(max.saturating_sub(current))
+            let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+            Some(cgroup::slice_room(max, current, &stat))
         });
         let vram = self.vram_reading();
         Host {
@@ -186,13 +196,28 @@ impl Admission {
     }
 
     /// VRAM the latest probe attributes to each attempt, by scope name.
-    pub fn vram_by_attempt(&mut self) -> (i64, HashMap<AttemptId, u64>) {
+    /// Fold a new probe reading into per-attempt VRAM, in any admission
+    /// mode and while paused: history is learned from it either way. `live`
+    /// lists each leased attempt with its command start and the cgroups its
+    /// descendants escaped into.
+    pub fn observe_vram(&mut self, live: &[(AttemptId, Option<i64>, Vec<String>)]) {
         let Some(reading) = self.vram_reading() else {
-            return (0, HashMap::new());
+            // Stale: nothing is covered by this pass.
+            self.vram_used.clear();
+            return;
         };
+        if reading.at_ms == self.vram_probe_at {
+            return;
+        }
+        self.vram_probe_at = reading.at_ms;
+        let escaped: HashMap<&str, AttemptId> = live
+            .iter()
+            .flat_map(|(attempt, _, cgroups)| cgroups.iter().map(move |c| (c.as_str(), *attempt)))
+            .collect();
+        let mut table: Option<HashMap<i32, (i32, String)>> = None;
         let mut used: HashMap<AttemptId, u64> = HashMap::new();
         for &(pid, bytes) in &reading.processes {
-            if let Some(attempt) = cgroup::process_cgroup(pid).and_then(|path| attempt_of_cgroup(&path)) {
+            if let Some(attempt) = attribute_pid(pid, &escaped, &mut table) {
                 *used.entry(attempt).or_default() += bytes;
             }
         }
@@ -200,7 +225,31 @@ impl Admission {
             let peak = self.vram_peaks.entry(attempt).or_default();
             *peak = (*peak).max(bytes);
         }
-        (reading.at_ms, used)
+        for (attempt, started, _) in live {
+            if started.is_some_and(|at| at < reading.at_ms) {
+                self.vram_covered.insert(*attempt);
+            }
+        }
+        self.vram_used = used;
+    }
+
+    pub fn vram_by_attempt(&self) -> (i64, HashMap<AttemptId, u64>) {
+        if self.vram_reading().is_none() {
+            return (0, HashMap::new());
+        }
+        (self.vram_probe_at, self.vram_used.clone())
+    }
+
+    /// What a finished attempt teaches about VRAM: its peak if one was
+    /// attributed; zero only if a fresh probe saw it run and none of its
+    /// processes left for a cgroup the attribution might have missed;
+    /// otherwise unknown. A zero learned wrongly lets two trainers onto
+    /// one card.
+    pub fn finish_vram(&mut self, attempt: AttemptId, escaped: bool) -> Option<u64> {
+        let covered = self.vram_covered.remove(&attempt);
+        let peak = self.vram_peaks.remove(&attempt);
+        peak.filter(|&bytes| bytes > 0)
+            .or((covered && !escaped).then_some(0))
     }
 
     /// Choose CPUs for a new attempt, given the cpusets already pinned.
@@ -213,6 +262,41 @@ impl Admission {
         }
         resources::allocate_cpus(&self.topology, &load, count)
     }
+}
+
+/// The attempt a GPU process belongs to: its own cgroup is an attempt
+/// scope, or one an attempt's descendants escaped into, or one of its
+/// ancestors is in either. The process table is read at most once a pass,
+/// and only for processes the cheap checks did not place.
+fn attribute_pid(
+    pid: i32,
+    escaped: &HashMap<&str, AttemptId>,
+    table: &mut Option<HashMap<i32, (i32, String)>>,
+) -> Option<AttemptId> {
+    let place = |cgroup: &str| {
+        attempt_of_cgroup(cgroup).or_else(|| escaped.get(cgroup).copied())
+    };
+    if let Some(attempt) = cgroup::process_cgroup(pid).as_deref().and_then(place) {
+        return Some(attempt);
+    }
+    let table = table.get_or_insert_with(|| {
+        cgroup::process_table()
+            .into_iter()
+            .map(|entry| (entry.pid, (entry.ppid, entry.cgroup)))
+            .collect()
+    });
+    let mut current = pid;
+    for _ in 0..64 {
+        let (ppid, cgroup) = table.get(&current)?;
+        if let Some(attempt) = place(cgroup) {
+            return Some(attempt);
+        }
+        if *ppid <= 1 {
+            return None;
+        }
+        current = *ppid;
+    }
+    None
 }
 
 /// The online CPUs this daemon may use, by core: attempts cannot be granted
@@ -304,6 +388,9 @@ pub fn running(
         resident: usage.map_or(0, |usage| usage.resident),
         vram,
         ramping: started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64),
+        ends_at: started_at.zip(forecast.wall_ms).map(|(at, wall)| {
+            at.saturating_add(i64::try_from(wall).unwrap_or(i64::MAX))
+        }),
     }
 }
 
@@ -312,6 +399,7 @@ pub fn demand(forecast: Forecast) -> Demand {
         memory: forecast.memory_bytes,
         vram: forecast.vram_bytes,
         cpu_millis: forecast.cpu_millis,
+        wall_ms: forecast.wall_ms,
     }
 }
 

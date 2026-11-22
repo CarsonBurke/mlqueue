@@ -166,6 +166,8 @@ pub struct Reading {
     /// met by reclaim. Zero with `oom_kills > 0` means an ancestor (the
     /// jobs slice) or the whole host ran out, not the job's own cap.
     pub own_limit_ooms: u64,
+    /// io.stat bytes read and written, over all devices.
+    pub io_bytes: u64,
 }
 
 impl Reading {
@@ -181,7 +183,19 @@ impl Reading {
         self.max_events += other.max_events;
         self.oom_kills += other.oom_kills;
         self.own_limit_ooms += other.own_limit_ooms;
+        self.io_bytes += other.io_bytes;
     }
+}
+
+/// Bytes read and written per `io.stat`: `MAJ:MIN rbytes=.. wbytes=.. ...`
+/// per device.
+pub fn io_stat_bytes(text: &str) -> u64 {
+    text.split_whitespace()
+        .filter_map(|field| {
+            let (key, value) = field.split_once('=')?;
+            matches!(key, "rbytes" | "wbytes").then(|| value.parse::<u64>().ok())?
+        })
+        .sum()
 }
 
 fn keyed(text: &str) -> impl Iterator<Item = (&str, u64)> {
@@ -191,6 +205,27 @@ fn keyed(text: &str) -> impl Iterator<Item = (&str, u64)> {
     })
 }
 
+/// `memory.current` less reclaimable page cache (file pages that are not
+/// shmem): what the cgroup holds that the kernel cannot drop on demand.
+pub fn resident(current: u64, stat: &str) -> u64 {
+    let (mut file, mut shmem) = (0, 0);
+    for (key, value) in keyed(stat) {
+        match key {
+            "file" => file = value,
+            "shmem" => shmem = value,
+            _ => {}
+        }
+    }
+    current.saturating_sub(file.saturating_sub(shmem))
+}
+
+/// Room under a slice's MemoryMax for another job. Page cache counts toward
+/// memory.current but is reclaimed when a job needs the memory, so counting
+/// it would read a slice that streamed a dataset as full forever.
+pub fn slice_room(max: u64, current: u64, stat: &str) -> u64 {
+    max.saturating_sub(resident(current, stat))
+}
+
 pub fn read(cgroup: &str) -> Option<Reading> {
     let dir = absolute(cgroup);
     let number = |name: &str| -> Option<u64> {
@@ -198,17 +233,11 @@ pub fn read(cgroup: &str) -> Option<Reading> {
     };
     let current = number("memory.current")?;
     let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
-    let (mut file, mut shmem, mut anon) = (0, 0, 0);
-    for (key, value) in keyed(&stat) {
-        match key {
-            "file" => file = value,
-            "shmem" => shmem = value,
-            "anon" => anon = value,
-            _ => {}
-        }
-    }
+    let anon = keyed(&stat)
+        .find(|(key, _)| *key == "anon")
+        .map_or(0, |(_, value)| value);
     let mut reading = Reading {
-        resident: current.saturating_sub(file.saturating_sub(shmem)),
+        resident: resident(current, &stat),
         anon,
         memory_peak: number("memory.peak").unwrap_or(current),
         ..Reading::default()
@@ -236,6 +265,9 @@ pub fn read(cgroup: &str) -> Option<Reading> {
         reading.own_limit_ooms = keyed(&events)
             .find(|(key, _)| *key == "oom")
             .map_or(0, |(_, value)| value);
+    }
+    if let Ok(io) = fs::read_to_string(dir.join("io.stat")) {
+        reading.io_bytes = io_stat_bytes(&io);
     }
     Some(reading)
 }
@@ -735,6 +767,16 @@ mod tests {
         let mut status = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+
+    #[test]
+    fn slice_room_does_not_count_reclaimable_page_cache() {
+        // rt3: 44 GiB slice, 43 GiB current of which 30 GiB is file cache
+        // (1 GiB of it shmem): 30 GiB of room, not 1.
+        let g = 1u64 << 30;
+        let stat = format!("anon {}\nfile {}\nshmem {}\n", 12 * g, 30 * g, g);
+        assert_eq!(slice_room(44 * g, 43 * g, &stat), 30 * g);
+        assert_eq!(slice_room(44 * g, 50 * g, "anon 0\n"), 0);
     }
 
     #[test]

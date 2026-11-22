@@ -82,6 +82,21 @@ pub struct StallSpec {
     /// `nvidia-smi`, to tell a GPU-bound process from a hung one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_probe: Option<String>,
+    /// The daemon's [`Contention`] file. An idle attempt is killed only
+    /// while it is listed there: it holds what queued work waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contention: Option<String>,
+}
+
+pub const CONTENTION_FILE: &str = "contention.json";
+
+/// Which running attempts hold something queued work is waiting for, as
+/// of the daemon's last pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contention {
+    pub at_ms: i64,
+    pub attempts: Vec<AttemptId>,
 }
 
 /// What the runner measured of an attempt: its scope plus any cgroup a
@@ -108,6 +123,10 @@ pub struct Usage {
     /// Cgroups descendants escaped into, charged to this attempt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escaped: Vec<String>,
+    /// The escaped scopes no process outside the attempt was seen in: the
+    /// daemon holds the lease while any is populated, and may signal them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escaped_own: Vec<String>,
     pub sampled_at: i64,
 }
 
@@ -228,6 +247,8 @@ pub enum ResultOutcome {
     Cancelled,
     /// The per-attempt wall-clock limit expired.
     TimedOut,
+    /// Killed for sitting idle while holding what queued work waits for.
+    Stalled,
     /// The runner gave up waiting for launch authorization.
     AuthorizationTimeout,
     /// The command exited with its declared yield code after the runner
