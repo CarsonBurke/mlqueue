@@ -80,7 +80,7 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
   - 23035, thrashing at its own 3G cap, pushed the slice's memory full to 75-91% and held all starts with 25 GB free.
   - Jobs memory-full is now the worst child of the slice that isn't an attempt scope at its own limit. At its limit: resident memory within 5% of high or max, or climbing memory.events; held 30 s.
   - Squeezed (host within memory_reserve × 1.5, or slice resident within 5% of its cap): everything counts, including the slice's PSI.
-  - Not squeezed, scope pressure counts only beside a scope at its own limit (H). 23122 at 11-21% full, half its 5G cap, 24 GB available, nothing at a limit, had held every start on its own mmap refaults.
+  - Not squeezed, an attempt scope's pressure counts only beside a scope at its own limit or a second stalling attempt scope; non-attempt children always count; short is held 60 s after it clears (H). 23122 at 11-21% full, half its 5G cap, 24 GB available, nothing at a limit, had held every start on its own mmap refaults.
   - Page cache alone never marks a scope or the slice.
   - `mlq status` names thrashing jobs: "raise --memory".
 - **Window (after beef283):**

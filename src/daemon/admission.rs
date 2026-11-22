@@ -78,6 +78,13 @@ pub struct Admission {
     /// `[admission] memory_reserve`: within [`host_short`]'s margin of it
     /// the host is short, and no job's pressure is its own doing alone.
     memory_reserve: u64,
+    /// `[pressure] jobs_memory_full`: a scope at it is stalling.
+    jobs_memory_full: u32,
+    /// The host read short, and since when it has read clear: it stays
+    /// short until clear for [`controller::EPISODE_CALM`], so the gate
+    /// doesn't flip between counting the slice and ignoring it while
+    /// `MemAvailable` hovers at the line.
+    short: (bool, Option<Instant>),
     /// The last reading of each scope in the slice.
     pub scopes: Vec<ScopePressure>,
     /// Queued children the last pass found could start beside their
@@ -133,6 +140,8 @@ impl Admission {
             scopes: Vec::new(),
             memory_reserve: config.admission.limits().memory_reserve,
             fits_beside_parent: HashSet::new(),
+            jobs_memory_full: config.admission.limits().jobs_memory_full,
+            short: (false, None),
         }
     }
 
@@ -208,6 +217,22 @@ impl Admission {
         self.cpu_samples.retain(|attempt, _| live.contains(attempt));
     }
 
+    /// Whether the host counts as short, given whether it reads short now.
+    fn short_held(&mut self, short_now: bool, now: Instant) -> bool {
+        let (short, clear_since) = &mut self.short;
+        if short_now {
+            *short = true;
+            *clear_since = None;
+        } else if *short {
+            let since = *clear_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= controller::EPISODE_CALM {
+                *short = false;
+                *clear_since = None;
+            }
+        }
+        *short
+    }
+
     pub fn cached(&self, job: JobId) -> Option<Forecast> {
         self.forecasts.get(&job).copied()
     }
@@ -236,8 +261,10 @@ impl Admission {
             .and_then(cgroup::limit_reading)
             .is_some_and(|slice| at_limit(&slice));
         self.scopes = self.read_scopes(Instant::now());
-        let squeezed = slice_at_cap || host_short(mem_available, self.memory_reserve);
-        jobs.memory_full = controller::jobs_memory_full(jobs.memory_full, squeezed, &self.scopes);
+        let short = self.short_held(host_short(mem_available, self.memory_reserve), Instant::now());
+        let squeezed = slice_at_cap || short;
+        jobs.memory_full =
+            controller::jobs_memory_full(jobs.memory_full, squeezed, &self.scopes, self.jobs_memory_full);
         let slice_room = self.slice.as_deref().and_then(|dir| {
             let max: u64 = fs::read_to_string(dir.join("memory.max"))
                 .ok()?
@@ -955,7 +982,7 @@ mod tests {
         fake_slice(dir.path(), 30.0, &[("escaped.scope", cap, cap, 50, 30.0)]);
         let limits = Config::default().admission.limits();
         let mut adm = fake_admission(dir.path());
-        adm.host();
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some(), "it always counts");
         assert_eq!(adm.scopes[0].job, None);
         assert!(!adm.scopes[0].at_own_limit);
         // Its pressure is never discounted as its own: beside a job at its
@@ -1025,6 +1052,10 @@ mod tests {
         adm.memory_reserve = available / 10 * 9;
         let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
         assert!(trip.starts_with("jobs memory full 20.90%"), "{trip}");
+        // Short is held until clear for a minute (see short_held).
+        adm.memory_reserve = available / 3;
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        let mut adm = fake_admission(dir.path());
         adm.memory_reserve = available / 3;
         assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
         // Beside a job at its own cap, the pressure its limit doesn't explain counts.
@@ -1032,6 +1063,36 @@ mod tests {
         fake_slice(dir.path(), 60.0, &[churn, ("mlq-23123-2-abcdef12.scope", cap, cap, 9, 91.0)]);
         let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
         assert!(trip.starts_with("jobs memory full 20.90%"), "{trip}");
+        // Two jobs stalling at once evict each other: MemAvailable, page
+        // cache and all, says nothing then.
+        let dir = tempfile::tempdir().unwrap();
+        let mut adm = fake_admission(dir.path());
+        adm.memory_reserve = available / 3;
+        let other = ("mlq-23124-3-abcdef12.scope", 5u64 << 29, 5u64 << 30, 0u64, 12.0);
+        fake_slice(dir.path(), 30.0, &[churn, other]);
+        let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
+        assert!(trip.starts_with("jobs memory full 20.90%"), "{trip}");
+        let quiet = ("mlq-23124-3-abcdef12.scope", 5u64 << 29, 5u64 << 30, 0u64, 9.0);
+        fake_slice(dir.path(), 30.0, &[churn, quiet]);
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None, "one stalls, alone");
+    }
+
+    /// Red team L1: the host reads short until clear for a minute, so the
+    /// gate doesn't flip between counting the slice and ignoring it while
+    /// MemAvailable hovers at the line.
+    #[test]
+    fn the_host_stays_short_until_clear_for_a_minute() {
+        let mut adm = Admission::new(&Config::default());
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert!(!adm.short_held(false, at(0)));
+        assert!(adm.short_held(true, at(1)));
+        assert!(adm.short_held(false, at(2)));
+        assert!(adm.short_held(false, at(61)), "59 s clear");
+        assert!(adm.short_held(true, at(62)), "short again: the clock restarts");
+        assert!(adm.short_held(false, at(63)));
+        assert!(adm.short_held(false, at(122)));
+        assert!(!adm.short_held(false, at(123)));
     }
 
     #[test]

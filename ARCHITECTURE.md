@@ -434,9 +434,14 @@ Before any fit, a pass starts nothing when any of these holds:
   is short (`MemAvailable` within half of `memory_reserve` above it), or
   the slice's resident use is within 5% of its MemoryMax, every job
   reclaims whatever its limit, so all children and the slice's own
-  memory-full count. Otherwise a scope's pressure counts only beside a
-  scope at its own limit: a job well under its cap stalls on its own
-  refaults (mmap'd files) or compaction, which more starts don't deepen.
+  memory-full count. The host stays short until it has read clear for
+  60 s, so the gate doesn't flip at the line. Otherwise an attempt scope
+  stalling alone is its own churn: a job well under its cap stalls on its
+  own refaults (mmap'd files) or compaction, which more starts don't
+  deepen. Its pressure counts beside a scope at its own limit, or when a
+  second attempt scope stalls too (at `jobs_memory_full`): jobs evicting
+  each other's page cache leave `MemAvailable` high. A child of the slice
+  that is no attempt scope always counts.
   23122 read 11-21% full at half its 5G cap with 24 GB available and no
   scope at a limit, and held every start. On 2026-11-22, one job
   thrashing at an under-declared 3G cap pushed the slice to 75-91% full and
