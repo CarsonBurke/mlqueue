@@ -121,6 +121,15 @@ pub trait Fit {
     fn exhausted(&self) -> bool {
         false
     }
+    /// Whether a candidate that does not fit should be protected. A job that
+    /// could not fit even once everything of ours drained would hold every
+    /// job behind it for nothing; it is passed over instead, and becomes
+    /// protectable again when the host changes.
+    fn protects(&mut self, _candidate: &Candidate) -> bool {
+        true
+    }
+    /// `candidate` is protected: hold what it needs back from backfill.
+    fn reserve(&mut self, _candidate: &Candidate) {}
 }
 
 /// The count formula alone: `maxParallelRuns` semantics v4.
@@ -148,6 +157,8 @@ pub fn plan_pass_with(
     let mut shadow_limits: Vec<u32> = active.iter().map(|l| l.limit).collect();
     let mut shadow_jobs: BTreeSet<JobId> = active.iter().map(|l| l.job_id).collect();
     let mut started: BTreeSet<JobId> = BTreeSet::new();
+    // Jobs the fit refuses to protect: skipped as if not eligible this pass.
+    let mut passed_over: BTreeSet<JobId> = BTreeSet::new();
 
     // Local mutable view of the reservation for this pass. `existing` tracks
     // whether it is the persisted one (whose satisfaction/invalidation must be
@@ -225,6 +236,14 @@ pub fn plan_pass_with(
                     res = None;
                     continue;
                 }
+                if !fit.protects(protected) {
+                    outcome.invalidate_reservation =
+                        Some("protected job cannot fit even once the queue drains");
+                    passed_over.insert(protected.job_id);
+                    res = None;
+                    continue;
+                }
+                fit.reserve(protected);
 
                 // Step 3: restrict candidates to the backfill frontier —
                 // any equal-priority eligible job while the window is open,
@@ -233,6 +252,7 @@ pub fn plan_pass_with(
                 let backfill = eligible.iter().find(|c| {
                     r.cutoff_seq.is_none_or(|cutoff| c.ready_seq <= cutoff)
                         && c.job_id != r.job_id
+                        && !passed_over.contains(&c.job_id)
                         && c.priority == protected.priority
                         && !r.consumed.contains(&c.job_id)
                         && !started.contains(&c.job_id)
@@ -258,7 +278,10 @@ pub fn plan_pass_with(
             None => {
                 // Step 4: without a reservation, consider priority/FIFO
                 // order; the first job either starts or becomes protected.
-                let Some(head) = eligible.iter().find(|c| !started.contains(&c.job_id)) else {
+                let Some(head) = eligible
+                    .iter()
+                    .find(|c| !started.contains(&c.job_id) && !passed_over.contains(&c.job_id))
+                else {
                     break;
                 };
                 if fit.fits(&shadow_limits, head) {
@@ -272,6 +295,11 @@ pub fn plan_pass_with(
                     shadow_jobs.insert(head.job_id);
                     continue;
                 }
+                if !fit.protects(head) {
+                    passed_over.insert(head.job_id);
+                    continue;
+                }
+                fit.reserve(head);
                 // Incompatible only because of active concurrency limits:
                 // protect it. Seed the consumed set with every current shadow
                 // lease holder (initially active attempts plus jobs admitted
