@@ -1344,6 +1344,15 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
                 .unwrap_or_default(),
         )
         .unwrap();
+        for (job, full) in &c.at_memory_cap {
+            writeln!(
+                output,
+                "warning: job {job} is thrashing at its memory cap (memory full {:.0}%): \
+                 raise --memory",
+                f64::from(*full) / 100.0
+            )
+            .unwrap();
+        }
     }
     if let Some(res) = &view.reservation {
         let frontier = match res.backfill_cutoff {
@@ -2555,6 +2564,27 @@ mod tests {
         };
         let shown = render_status(&view, false);
         assert!(shown.contains("paused: new runs will not start"), "{shown}");
+    }
+
+    #[test]
+    fn status_names_a_job_thrashing_at_its_own_cap() {
+        let view = StatusView {
+            controller: Some(crate::protocol::ControllerView {
+                at_memory_cap: vec![(23035, 9100)],
+                ..Default::default()
+            }),
+            jobs: vec![],
+            active_leases: 0,
+            effective_limit: None,
+            reservation: None,
+            admission_blocked: false,
+            paused: false,
+        };
+        let shown = render_status(&view, false);
+        assert!(
+            shown.contains("job 23035 is thrashing at its memory cap (memory full 91%): raise --memory"),
+            "{shown}"
+        );
     }
 
     #[test]

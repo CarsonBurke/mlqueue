@@ -75,7 +75,8 @@ pub struct Host {
     pub vram_probed: bool,
     /// Worst PSI over the protected desktop cgroups.
     pub desktop: Pressure,
-    /// PSI of the jobs slice itself.
+    /// PSI of the jobs slice, except `memory_full`: see
+    /// [`jobs_memory_full`].
     pub jobs: Pressure,
 }
 
@@ -126,6 +127,36 @@ impl Blocker {
             Self::NeedsIdleQueue => "needs_idle_queue",
         }
     }
+}
+
+/// One running attempt's memory pressure, and whether its own limit
+/// explains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopePressure {
+    pub job: JobId,
+    /// memory.pressure `full` avg10 of its scope, in hundredths.
+    pub memory_full: u32,
+    /// At its own memory.high or memory.max, or was recently: reclaim
+    /// there is the job's own doing, and stalls only the job.
+    pub at_own_limit: bool,
+}
+
+/// The jobs memory-full pressure that says the machine is short, for the
+/// gate. A job thrashing at its own `--memory` cap stalls itself, and the
+/// slice's PSI with it: one under-declared job read as the whole queue
+/// short of memory and held every start while the host had 25 GB free.
+/// So the slice counts only when it is at its own cap, where every job
+/// reclaims; otherwise the worst job its own limit does not explain.
+pub fn jobs_memory_full(slice_full: u32, slice_at_cap: bool, scopes: &[ScopePressure]) -> u32 {
+    if slice_at_cap {
+        return slice_full;
+    }
+    scopes
+        .iter()
+        .filter(|scope| !scope.at_own_limit)
+        .map(|scope| scope.memory_full)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Which pressure threshold tripped, for status and logs.

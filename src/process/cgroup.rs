@@ -80,6 +80,42 @@ pub fn pressure(dir: &Path, host: bool) -> Pressure {
     }
 }
 
+/// Where a cgroup stands against its own memory limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LimitReading {
+    /// memory.current, page cache included: reclaim at the limit drops
+    /// cache first, and that reclaim stalls the cgroup too.
+    pub current: u64,
+    /// The lower of memory.high and memory.max, if either is set.
+    pub limit: Option<u64>,
+    /// memory.events `high` plus `max`: reclaim forced by those limits.
+    pub limit_events: u64,
+    /// memory.pressure `full` avg10, in hundredths of a percent.
+    pub memory_full: u32,
+}
+
+pub fn limit_reading(dir: &Path) -> Option<LimitReading> {
+    let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+    let current = read("memory.current")?.trim().parse().ok()?;
+    let limit = ["memory.high", "memory.max"]
+        .into_iter()
+        .filter_map(|name| read(name)?.trim().parse::<u64>().ok())
+        .min();
+    let limit_events = read("memory.events").map_or(0, |events| {
+        keyed(&events)
+            .filter(|(key, _)| matches!(*key, "high" | "max"))
+            .map(|(_, value)| value)
+            .sum()
+    });
+    let (_, memory_full) = read("memory.pressure").map_or((0, 0), |text| parse_psi(&text));
+    Some(LimitReading {
+        current,
+        limit,
+        limit_events,
+        memory_full,
+    })
+}
+
 pub fn host_pressure() -> Pressure {
     pressure(Path::new("/proc/pressure"), true)
 }

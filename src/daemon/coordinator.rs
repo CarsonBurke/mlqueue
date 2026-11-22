@@ -2009,6 +2009,12 @@ impl Coordinator {
             window: adm.window.size,
             ramping: ramping.len() as u32,
             gate: None,
+            at_memory_cap: adm
+                .scopes
+                .iter()
+                .filter(|scope| scope.at_own_limit && scope.memory_full >= limits.jobs_memory_full)
+                .map(|scope| (scope.job, scope.memory_full))
+                .collect(),
         });
         if let Some(reason) = trip {
             if adm.gate.as_ref().is_none_or(|(gate, _)| *gate != Blocker::PressureBackoff) {

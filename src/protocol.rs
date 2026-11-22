@@ -473,6 +473,10 @@ pub struct ControllerView {
     /// Why the last pass started nothing, if a gate closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
+    /// Jobs thrashing at their own memory cap, with their memory-full
+    /// pressure in hundredths: under-declared, so they stall themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_memory_cap: Vec<(JobId, u32)>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {

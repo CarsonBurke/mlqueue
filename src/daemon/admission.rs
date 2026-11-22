@@ -13,7 +13,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use crate::config::{AdmissionMode, Config};
-use crate::controller::{Blocker, Demand, Host, Running, Window};
+use crate::controller::{self, Blocker, Demand, Host, Running, ScopePressure, Window};
 use crate::db::{self, HistoryKey, JobRow};
 use crate::domain::{AttemptId, AttemptState, JobId, now_ms};
 use crate::paths::Paths;
@@ -28,6 +28,11 @@ const VRAM_PROBE_EVERY: Duration = Duration::from_secs(2);
 const VRAM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A probe reading older than this is not used for admission.
 const VRAM_STALE: Duration = Duration::from_secs(15);
+/// A scope within this share (per mille) of its own memory limit is at it.
+const AT_LIMIT_PERMILLE: u64 = 950;
+/// How long a scope seen at its own limit still counts as at it: PSI avg10
+/// takes about this long to decay once the reclaim stops.
+const AT_LIMIT_HOLD_MS: i64 = 30_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct VramReading {
@@ -64,6 +69,11 @@ pub struct Admission {
     /// An OOM kill the job's own cap did not cause happened since the last
     /// pass: a back-off event for the window.
     pub oom_backoff: bool,
+    /// Per scope in the slice: its memory.events limit count at the last
+    /// reading, and when it was last seen at its own limit.
+    limit_seen: HashMap<String, (u64, Option<i64>)>,
+    /// The last reading of each scope in the slice.
+    pub scopes: Vec<ScopePressure>,
 }
 
 impl Admission {
@@ -108,6 +118,8 @@ impl Admission {
             vram_used: HashMap::new(),
             vram_probe_at: 0,
             oom_backoff: false,
+            limit_seen: HashMap::new(),
+            scopes: Vec::new(),
         }
     }
 
@@ -146,20 +158,27 @@ impl Admission {
         self.forecasts.remove(&job);
     }
 
-    /// Read the host. Cheap: /proc/meminfo, a few PSI files, the probe's
-    /// shared reading.
-    pub fn host(&self) -> Host {
+    /// Read the host. Cheap: /proc/meminfo, a few PSI and memory files per
+    /// cgroup, the probe's shared reading.
+    pub fn host(&mut self) -> Host {
         let (mem_total, mem_available) = cgroup::meminfo().unwrap_or((0, 0));
         let desktop = self
             .desktop
             .iter()
             .map(|dir| cgroup::pressure(dir, false))
             .fold(Pressure::default(), Pressure::max);
-        let jobs = self
+        let mut jobs = self
             .slice
             .as_deref()
             .map(|dir| cgroup::pressure(dir, false))
             .unwrap_or_default();
+        let slice_at_cap = self
+            .slice
+            .as_deref()
+            .and_then(cgroup::limit_reading)
+            .is_some_and(|slice| at_limit(&slice));
+        self.scopes = self.read_scopes(now_ms());
+        jobs.memory_full = controller::jobs_memory_full(jobs.memory_full, slice_at_cap, &self.scopes);
         let slice_room = self.slice.as_deref().and_then(|dir| {
             let max: u64 = fs::read_to_string(dir.join("memory.max"))
                 .ok()?
@@ -185,6 +204,43 @@ impl Admission {
             desktop,
             jobs,
         }
+    }
+
+    /// Read every attempt scope in the slice, and whether its own limit
+    /// explains its memory pressure: it is within 5% of it, its
+    /// memory.events count of reclaim there climbed since the last
+    /// reading, or either held within the last [`AT_LIMIT_HOLD_MS`].
+    fn read_scopes(&mut self, now: i64) -> Vec<ScopePressure> {
+        let Some(slice) = self.slice.as_deref() else {
+            return Vec::new();
+        };
+        let mut scopes = Vec::new();
+        let mut seen = HashMap::new();
+        for entry in fs::read_dir(slice).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(job) = job_of_scope(&name) else {
+                continue;
+            };
+            let Some(reading) = cgroup::limit_reading(&entry.path()) else {
+                continue;
+            };
+            let (events, mut last) = self.limit_seen.get(&name).copied().unwrap_or((
+                reading.limit_events,
+                None,
+            ));
+            if at_limit(&reading) || reading.limit_events > events {
+                last = Some(now);
+            }
+            scopes.push(ScopePressure {
+                job,
+                memory_full: reading.memory_full,
+                at_own_limit: last.is_some_and(|at| now.saturating_sub(at) < AT_LIMIT_HOLD_MS),
+            });
+            seen.insert(name, (reading.limit_events, last));
+        }
+        self.limit_seen = seen;
+        scopes.sort_by_key(|scope| scope.job);
+        scopes
     }
 
     fn vram_reading(&self) -> Option<VramReading> {
@@ -339,6 +395,22 @@ pub fn attempt_of_cgroup(path: &str) -> Option<AttemptId> {
         .split('/')
         .find(|part| part.starts_with("mlq-") && part.ends_with(".scope"))?;
     scope.trim_start_matches("mlq-").split('-').nth(1)?.parse().ok()
+}
+
+/// The job of an attempt scope's unit name.
+fn job_of_scope(name: &str) -> Option<JobId> {
+    name.strip_prefix("mlq-")?
+        .strip_suffix(".scope")?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn at_limit(reading: &cgroup::LimitReading) -> bool {
+    reading.limit.is_some_and(|limit| {
+        u128::from(reading.current) * 1000 >= u128::from(limit) * u128::from(AT_LIMIT_PERMILLE)
+    })
 }
 
 pub fn scope_unit(job: JobId, attempt: AttemptId, token: &str) -> String {
@@ -538,6 +610,112 @@ pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A jobs slice on disk: `scopes` are (unit, memory.current,
+    /// memory.max, memory.events high count, memory.pressure full %).
+    fn fake_slice(dir: &std::path::Path, slice_full: f64, scopes: &[(&str, u64, u64, u64, f64)]) {
+        let psi = |full: f64| {
+            format!(
+                "some avg10={full:.2} avg60=0.00 avg300=0.00 total=1\n\
+                 full avg10={full:.2} avg60=0.00 avg300=0.00 total=1\n"
+            )
+        };
+        fs::write(dir.join("memory.pressure"), psi(slice_full)).unwrap();
+        fs::write(dir.join("memory.max"), format!("{}\n", 54u64 << 30)).unwrap();
+        fs::write(dir.join("memory.current"), format!("{}\n", 10u64 << 30)).unwrap();
+        fs::write(dir.join("memory.stat"), "file 0\nshmem 0\n").unwrap();
+        for &(unit, current, max, high_events, full) in scopes {
+            let scope = dir.join(unit);
+            fs::create_dir_all(&scope).unwrap();
+            fs::write(scope.join("memory.current"), format!("{current}\n")).unwrap();
+            fs::write(scope.join("memory.max"), format!("{max}\n")).unwrap();
+            fs::write(scope.join("memory.high"), format!("{}\n", cgroup::memory_high(max))).unwrap();
+            fs::write(
+                scope.join("memory.events"),
+                format!("low 0\nhigh {high_events}\nmax 0\noom 0\noom_kill 0\n"),
+            )
+            .unwrap();
+            fs::write(scope.join("memory.pressure"), psi(full)).unwrap();
+        }
+    }
+
+    fn fake_admission(slice: &std::path::Path) -> Admission {
+        let mut adm = Admission::new(&Config::default());
+        adm.desktop.clear();
+        adm.slice = Some(slice.to_path_buf());
+        adm
+    }
+
+    /// Red team rt12 (live, 23035): one job thrashing at its own 3G cap
+    /// pushed the slice's memory full to 75-91%, and the gate held every
+    /// start while the host had 25 GB available.
+    #[test]
+    fn rt12_a_job_thrashing_at_its_own_cap_does_not_hold_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 3u64 << 30;
+        fake_slice(
+            dir.path(),
+            75.0,
+            &[
+                ("mlq-23035-18206-87a4d1ba.scope", cap - (20 << 20), cap, 8306, 91.0),
+                ("mlq-23033-18204-2940d534.scope", 4 << 30, 14 << 30, 0, 0.0),
+            ],
+        );
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        let host = adm.host();
+        assert_eq!(crate::controller::pressure_trip(&host, &limits), None);
+    }
+
+    #[test]
+    fn pressure_its_own_limit_does_not_explain_still_holds_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 3u64 << 30;
+        let squeezed = ("mlq-23033-18204-2940d534.scope", 4u64 << 30, 14u64 << 30, 0u64, 20.0);
+        fake_slice(
+            dir.path(),
+            75.0,
+            &[("mlq-23035-18206-87a4d1ba.scope", cap - (20 << 20), cap, 8306, 91.0), squeezed],
+        );
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
+        assert!(trip.starts_with("jobs memory full 20.00%"), "{trip}");
+        // The thrashing job is named for status; the squeezed one is not.
+        assert_eq!(
+            adm.scopes.iter().filter(|s| s.at_own_limit).map(|s| s.job).collect::<Vec<_>>(),
+            [23035]
+        );
+    }
+
+    #[test]
+    fn climbing_limit_events_mark_a_scope_at_its_limit_below_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 8u64 << 30;
+        let unit = "mlq-7-70-abcdef12.scope";
+        // Well below its cap now (reclaim just dropped it), but reclaiming.
+        fake_slice(dir.path(), 40.0, &[(unit, 5 << 30, cap, 100, 40.0)]);
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        // First sight: no earlier count to compare with.
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        fake_slice(dir.path(), 40.0, &[(unit, 5 << 30, cap, 180, 40.0)]);
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
+        // Still held as at its limit while its PSI decays.
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
+        assert!(adm.scopes[0].at_own_limit);
+    }
+
+    #[test]
+    fn a_slice_at_its_own_cap_holds_starts_whatever_the_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 3u64 << 30;
+        fake_slice(dir.path(), 75.0, &[("mlq-1-1-abcdef12.scope", cap, cap, 9, 91.0)]);
+        fs::write(dir.path().join("memory.current"), format!("{}\n", 54u64 << 30)).unwrap();
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+    }
 
     #[test]
     fn slices_nest_by_dash() {
