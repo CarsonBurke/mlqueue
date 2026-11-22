@@ -265,6 +265,7 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE jobs ADD COLUMN memory_bytes INTEGER;
     ALTER TABLE jobs ADD COLUMN vram_bytes INTEGER;
     ALTER TABLE jobs ADD COLUMN cpu_millis INTEGER;
+    ALTER TABLE jobs ADD COLUMN stall_timeout_ms INTEGER;
     ALTER TABLE jobs ADD COLUMN command_key TEXT;
     ALTER TABLE jobs ADD COLUMN similar_key TEXT;
     ALTER TABLE jobs ADD COLUMN oom_requeues INTEGER NOT NULL DEFAULT 0;
@@ -456,7 +457,7 @@ const JOB_COLUMNS: &str = "id, name, state, cwd, args, env, max_parallel_runs, p
      max_attempts, retry_delay_ms, time_limit_ms, time_limit_set_at, retry_not_before, ready_seq, \
      attempt_count, state_reason, created_at, updated_at, finished_at, context, yield_policy, \
      (SELECT COUNT(*) FROM attempts a WHERE a.job_id = jobs.id AND a.state = 'yielded'), \
-     max_parallel_auto, memory_bytes, vram_bytes, cpu_millis, oom_requeues";
+     max_parallel_auto, memory_bytes, vram_bytes, cpu_millis, oom_requeues, stall_timeout_ms";
 
 fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     let state: String = row.get(2)?;
@@ -494,6 +495,7 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
             memory_bytes: row.get::<_, Option<i64>>(23)?.map(|v| v as u64),
             vram_bytes: row.get::<_, Option<i64>>(24)?.map(|v| v as u64),
             cpu_millis: row.get(25)?,
+            stall_timeout_ms: row.get::<_, Option<i64>>(27)?.map(|v| v as u64),
         },
         oom_requeues: row.get(26)?,
     })
@@ -579,9 +581,9 @@ pub fn insert_job(conn: &Connection, params: &SubmitParams, now: i64) -> Result<
         "INSERT INTO jobs (name, state, cwd, args, env, max_parallel_runs, priority, \
          max_attempts, retry_delay_ms, time_limit_ms, yield_policy, attempt_count, created_at, \
          updated_at, max_parallel_auto, memory_bytes, vram_bytes, cpu_millis, command_key, \
-         similar_key) \
+         similar_key, stall_timeout_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?12, ?13, ?14, ?15, ?16, \
-         ?17, ?18)",
+         ?17, ?18, ?19)",
         params![
             params.name,
             JobState::Queued.as_str(),
@@ -605,6 +607,7 @@ pub fn insert_job(conn: &Connection, params: &SubmitParams, now: i64) -> Result<
             params.resources.cpu_millis,
             keys.0,
             keys.1,
+            params.resources.stall_timeout_ms.map(i64::try_from).transpose()?,
         ],
     )?;
     let job_id = conn.last_insert_rowid();
@@ -744,15 +747,17 @@ pub fn set_job_resources(conn: &Connection, id: JobId, change: &Declared, now: i
         job.declared.cpu_millis.map(u64::from),
         change.cpu_millis.map(u64::from),
     );
+    let stall = merge(job.declared.stall_timeout_ms, change.stall_timeout_ms);
     conn.execute(
-        "UPDATE jobs SET memory_bytes = ?2, vram_bytes = ?3, cpu_millis = ?4, updated_at = ?5 \
-         WHERE id = ?1",
+        "UPDATE jobs SET memory_bytes = ?2, vram_bytes = ?3, cpu_millis = ?4, updated_at = ?5, \
+         stall_timeout_ms = ?6 WHERE id = ?1",
         params![
             id,
             memory.map(i64::try_from).transpose()?,
             vram.map(i64::try_from).transpose()?,
             cpus,
-            now
+            now,
+            stall.map(i64::try_from).transpose()?,
         ],
     )?;
     Ok(())

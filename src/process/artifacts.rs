@@ -67,6 +67,21 @@ pub struct CommandFile {
     /// How long after exec the attempt counts as ramping.
     #[serde(default)]
     pub ramp_ms: u64,
+    /// Stall detection, when the attempt runs in a scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StallSpec {
+    pub after_ms: u64,
+    /// Absolute path of the stack dumper (py-spy), if found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump: Option<String>,
+    /// `nvidia-smi`, to tell a GPU-bound process from a hung one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_probe: Option<String>,
 }
 
 /// What the runner measured of an attempt: its scope plus any cgroup a

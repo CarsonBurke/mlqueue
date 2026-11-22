@@ -284,23 +284,39 @@ fn within(cgroup: &str, root: &str) -> bool {
 /// CASMI's cpujob): such a child stays a descendant, so the process tree
 /// still names it, and its cgroup is charged to the attempt. A cgroup that
 /// contains the attempt's own (an ancestor) is never reported.
-pub fn escaped_cgroups(table: &[ProcEntry], attempt_cgroup: &str) -> BTreeMap<String, Vec<i32>> {
+///
+/// `roots` are processes known to be the attempt's wherever they are: the
+/// leader, which `systemd-run --scope` moves out of the attempt scope
+/// itself, leaving that scope empty.
+pub fn escaped_cgroups(
+    table: &[ProcEntry],
+    attempt_cgroup: &str,
+    roots: &[i32],
+) -> BTreeMap<String, Vec<i32>> {
     let mut children: HashMap<i32, Vec<&ProcEntry>> = HashMap::new();
     for entry in table {
         children.entry(entry.ppid).or_default().push(entry);
     }
     let mut stack: Vec<&ProcEntry> = table
         .iter()
-        .filter(|entry| within(&entry.cgroup, attempt_cgroup))
+        .filter(|entry| within(&entry.cgroup, attempt_cgroup) || roots.contains(&entry.pid))
         .collect();
     let mut seen: HashSet<i32> = stack.iter().map(|entry| entry.pid).collect();
     let mut escaped: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    for root in stack.iter().filter(|entry| !within(&entry.cgroup, attempt_cgroup)) {
+        if root.cgroup != "/" {
+            escaped.entry(root.cgroup.clone()).or_default().push(root.pid);
+        }
+    }
     while let Some(entry) = stack.pop() {
         for &child in children.get(&entry.pid).into_iter().flatten() {
             if !seen.insert(child.pid) {
                 continue;
             }
-            if !within(&child.cgroup, attempt_cgroup) && !within(attempt_cgroup, &child.cgroup) {
+            if !within(&child.cgroup, attempt_cgroup)
+                && !within(attempt_cgroup, &child.cgroup)
+                && child.cgroup != "/"
+            {
                 escaped
                     .entry(child.cgroup.clone())
                     .or_default()
@@ -731,12 +747,23 @@ mod tests {
             entry(20, 1, "/user.slice/agents.slice/run-x.scope"),
             entry(21, 1, "/user.slice/other.scope"),
         ];
-        let escaped = escaped_cgroups(&table, attempt);
+        let escaped = escaped_cgroups(&table, attempt, &[]);
         assert_eq!(
             escaped,
             BTreeMap::from([("/user.slice/agents.slice/run-x.scope".to_string(), vec![13, 14])])
         );
-        assert!(escaped_cgroups(&table, "/no/such.scope").is_empty());
+        assert!(escaped_cgroups(&table, "/no/such.scope", &[]).is_empty());
+        // `systemd-run --scope` as the command itself: the leader moves
+        // out and the attempt scope empties. Found from the leader.
+        let table = vec![
+            entry(10, 1, "/user.slice/mlqd.service"),
+            entry(11, 10, "/user.slice/agents.slice/run-y.scope"),
+            entry(12, 11, "/user.slice/agents.slice/run-y.scope"),
+        ];
+        assert_eq!(
+            escaped_cgroups(&table, attempt, &[11]),
+            BTreeMap::from([("/user.slice/agents.slice/run-y.scope".to_string(), vec![11, 12])])
+        );
     }
 
     #[test]

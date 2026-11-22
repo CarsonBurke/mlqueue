@@ -179,12 +179,15 @@ enum Command {
         /// Hard memory cap (e.g. 6G): the attempt's MemoryMax.
         #[arg(long, value_parser = parse_size_or_none)]
         memory: Option<u64>,
-        /// Expected VRAM (e.g. 8G): a hint, raised by measurement.
+        /// Expected VRAM (e.g. 8G): bounds the guess before VRAM is measured.
         #[arg(long, value_parser = parse_size_or_none)]
         vram: Option<u64>,
         /// CPUs to grant (e.g. 4 or 0.5), instead of the learned grant.
         #[arg(long, value_parser = parse_cpus_or_none)]
         cpus: Option<u32>,
+        /// Stall window (e.g. 1h), `never`, or `none` for the configured one.
+        #[arg(long, value_parser = parse_stall_or_none)]
+        stall_timeout: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -338,9 +341,15 @@ struct SubmitArgs {
     /// what admission charges, which is learned from measured peaks.
     #[arg(long, value_parser = parse_size_arg)]
     memory: Option<u64>,
-    /// Expected VRAM (e.g. 8G). A hint: measurement can only raise it.
+    /// Expected VRAM (e.g. 8G). Bounds the guess until the probe has
+    /// measured the command; never raises what admission charges.
     #[arg(long, value_parser = parse_size_arg)]
     vram: Option<u64>,
+    /// Kill an attempt after this long under 1% of a CPU with no GPU use and
+    /// no output, after dumping its stacks (e.g. 1h, or `never`). Defaults to
+    /// `isolation.stall_timeout_ms`.
+    #[arg(long, value_parser = parse_stall)]
+    stall_timeout: Option<u64>,
     /// CPUs to grant (e.g. 4 or 0.5) instead of the learned grant. The
     /// command sees only these CPUs, and thread pools are sized to them.
     #[arg(long, value_parser = parse_cpus_arg)]
@@ -509,6 +518,7 @@ pub fn main() -> Result<()> {
             memory,
             vram,
             cpus,
+            stall_timeout,
             json,
         } => mutate_job(
             &paths,
@@ -518,6 +528,7 @@ pub fn main() -> Result<()> {
                     memory_bytes: memory,
                     vram_bytes: vram,
                     cpu_millis: cpus,
+                    stall_timeout_ms: stall_timeout,
                 },
             },
             key,
@@ -862,6 +873,7 @@ fn submit(paths: &Paths, args: SubmitArgs, key: String) -> Result<()> {
             memory_bytes: args.memory,
             vram_bytes: args.vram,
             cpu_millis: args.cpus,
+            stall_timeout_ms: args.stall_timeout,
         },
         priority: args.priority,
         max_attempts: args.max_attempts,
@@ -1990,6 +2002,21 @@ fn parse_size_or_none(text: &str) -> Result<u64, String> {
     if text == "none" { Ok(0) } else { parse_size_arg(text) }
 }
 
+fn parse_stall(text: &str) -> Result<u64, String> {
+    if text == "never" {
+        return Ok(crate::resources::STALL_NEVER);
+    }
+    let duration = humantime::parse_duration(text).map_err(|err| err.to_string())?;
+    match u64::try_from(duration.as_millis()) {
+        Ok(ms) if (60_000..crate::resources::STALL_NEVER).contains(&ms) => Ok(ms),
+        _ => Err(format!("a stall window must be at least 1m, or never; got {text:?}")),
+    }
+}
+
+fn parse_stall_or_none(text: &str) -> Result<u64, String> {
+    if text == "none" { Ok(0) } else { parse_stall(text) }
+}
+
 fn parse_cpus_or_none(text: &str) -> Result<u32, String> {
     if text == "none" { Ok(0) } else { parse_cpus_arg(text) }
 }
@@ -2004,6 +2031,14 @@ fn describe_declared(declared: &Declared) -> String {
     }
     if let Some(cpus) = declared.cpu_millis {
         parts.push(format!("--cpus {}", crate::resources::format_cpus(cpus)));
+    }
+    match declared.stall_timeout_ms {
+        Some(crate::resources::STALL_NEVER) => parts.push("--stall-timeout never".to_string()),
+        Some(ms) => parts.push(format!(
+            "--stall-timeout {}",
+            humantime::format_duration(Duration::from_millis(ms))
+        )),
+        None => {}
     }
     if parts.is_empty() {
         "undeclared".to_string()

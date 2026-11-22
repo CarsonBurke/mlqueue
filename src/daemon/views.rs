@@ -306,7 +306,7 @@ pub fn job_view(
         || !job.declared.is_empty()
         || forecast.is_some()
         || job.oom_requeues > 0)
-        .then(|| JobResourcesView {
+        .then_some(JobResourcesView {
             max_parallel_auto: job.max_parallel_auto,
             declared: job.declared,
             forecast,

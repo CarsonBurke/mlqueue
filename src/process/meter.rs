@@ -8,13 +8,25 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::domain::now_ms;
-use crate::process::artifacts::{self, OomKind, USAGE_FILE, Usage};
+use crate::process::artifacts::{
+    self, OomKind, STDERR_LOG_FILE, STDOUT_LOG_FILE, StallSpec, USAGE_FILE, Usage,
+};
 use crate::process::cgroup::{self, Reading};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(1000);
 /// Walking `/proc` costs a few milliseconds; nested scopes live for seconds
 /// at least.
 const SCAN_EVERY: Duration = Duration::from_millis(2000);
+/// Below this an attempt's scope counts as idle: 1% of one CPU. A hung
+/// Python process (a deadlocked DataLoader, a NCCL wait) sits near zero; a
+/// GPU-bound one spins a core launching kernels.
+const IDLE_CPU_MILLIS: u64 = 10;
+/// `nvidia-smi pmon` takes a second or two; once a minute is plenty for a
+/// window measured in minutes.
+const GPU_CHECK_EVERY: Duration = Duration::from_secs(60);
+const GPU_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DUMP_TIMEOUT: Duration = Duration::from_secs(20);
+const DUMP_MAX_PIDS: usize = 8;
 
 pub struct Meter {
     cgroup: String,
@@ -36,6 +48,13 @@ pub struct Meter {
     /// the job's own processes' resident memory is charged.
     escaped_shared: BTreeSet<String>,
     shared_resident: u64,
+    stall: Option<StallSpec>,
+    /// The leader: the attempt's wherever it moves.
+    leader: Option<i32>,
+    /// Last time the attempt used CPU, wrote output or used the GPU.
+    last_active: Instant,
+    output_len: u64,
+    next_gpu_check: Instant,
 }
 
 impl Meter {
@@ -59,7 +78,22 @@ impl Meter {
             escaped_readings: BTreeMap::new(),
             escaped_shared: BTreeSet::new(),
             shared_resident: 0,
+            stall: None,
+            leader: None,
+            last_active: now,
+            output_len: 0,
+            next_gpu_check: now,
         }
+    }
+
+    pub fn with_leader(mut self, pid: i32) -> Self {
+        self.leader = Some(pid);
+        self
+    }
+
+    pub fn with_stall(mut self, stall: Option<StallSpec>) -> Self {
+        self.stall = stall;
+        self
     }
 
     pub fn cgroup(&self) -> &str {
@@ -78,6 +112,15 @@ impl Meter {
             self.scan(log);
         }
         self.sample();
+        let output_len = [STDOUT_LOG_FILE, STDERR_LOG_FILE]
+            .iter()
+            .filter_map(|name| fs::metadata(dir.join(name)).ok())
+            .map(|meta| meta.len())
+            .sum();
+        if output_len != self.output_len {
+            self.output_len = output_len;
+            self.last_active = now;
+        }
         if !self.settled && self.started.elapsed() >= self.ramp {
             self.settled = true;
             for pid in self.pids() {
@@ -94,7 +137,15 @@ impl Meter {
 
     fn scan(&mut self, log: &dyn Fn(&str)) {
         let table = cgroup::process_table();
-        let escaped = cgroup::escaped_cgroups(&table, &self.cgroup);
+        // A zombie leader's cgroup says nothing about where its work went.
+        let roots: Vec<i32> = self
+            .leader
+            .filter(|&pid| {
+                crate::process::identity::proc_stat(pid).is_some_and(|stat| !stat.zombie)
+            })
+            .into_iter()
+            .collect();
+        let escaped = cgroup::escaped_cgroups(&table, &self.cgroup, &roots);
         let ours: BTreeSet<i32> = escaped.values().flatten().copied().collect();
         self.escaped_shared.clear();
         self.shared_resident = 0;
@@ -118,7 +169,13 @@ impl Meter {
     }
 
     fn sample(&mut self) {
-        let Some(mut reading) = cgroup::read(&self.cgroup) else {
+        // The attempt's own scope may be gone already: emptied because the
+        // command moved itself into a scope of its own, and collected. What
+        // escaped is still measured.
+        let Some(mut reading) = cgroup::read(&self.cgroup).or_else(|| {
+            (!self.escaped.is_empty() || !self.escaped_readings.is_empty())
+                .then(Reading::default)
+        }) else {
             return;
         };
         for path in self.escaped.keys() {
@@ -146,6 +203,9 @@ impl Meter {
             let window = now.duration_since(at).as_micros().max(1) as u64;
             let rate = reading.cpu_usage_usec.saturating_sub(cpu) * 1000 / window;
             self.usage.cpu_peak_millis = self.usage.cpu_peak_millis.max(rate as u32);
+            if rate >= IDLE_CPU_MILLIS {
+                self.last_active = now;
+            }
         }
         self.last_cpu = Some((now, reading.cpu_usage_usec));
         let u = &mut self.usage;
@@ -199,10 +259,148 @@ impl Meter {
         }
     }
 
+    /// How long the attempt has been idle, once that reaches its stall
+    /// window: under 1% of a CPU, no output, and no GPU use by any of its
+    /// processes. `None` while it is active or stall detection is off.
+    pub fn stalled(&mut self) -> Option<Duration> {
+        let spec = self.stall.as_ref()?;
+        let idle = self.last_active.elapsed();
+        if idle < Duration::from_millis(spec.after_ms) {
+            return None;
+        }
+        if let Some(probe) = spec.gpu_probe.clone() {
+            let now = Instant::now();
+            if now >= self.next_gpu_check {
+                self.next_gpu_check = now + GPU_CHECK_EVERY;
+                let pids: BTreeSet<i32> = self.pids().into_iter().collect();
+                if gpu_busy(&probe, &pids) {
+                    self.last_active = now;
+                    return None;
+                }
+            }
+        }
+        Some(idle)
+    }
+
+    /// Put every process's stack in stderr.log before the kill: py-spy for
+    /// Python processes, else SIGABRT to the leader (faulthandler prints
+    /// the Python stacks; native code dumps core if allowed). Returns what
+    /// was done, for the result message.
+    pub fn dump_stacks(&self, dir: &Path, leader: i32, log: &dyn Fn(&str)) -> String {
+        use std::io::Write;
+        let mut dumped = 0;
+        if let Some(tool) = self.stall.as_ref().and_then(|spec| spec.dump.as_deref()) {
+            let mut stderr = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(STDERR_LOG_FILE))
+                .ok();
+            let mut pids = self.pids();
+            pids.sort_unstable();
+            pids.dedup();
+            for pid in pids.into_iter().take(DUMP_MAX_PIDS) {
+                let pid_text = pid.to_string();
+                match run_with_timeout(tool, &["dump", "--pid", &pid_text], DUMP_TIMEOUT) {
+                    Ok((true, text)) => {
+                        dumped += 1;
+                        if let Some(file) = &mut stderr {
+                            let _ = writeln!(file, "\n[mlq] stalled; {tool} dump --pid {pid}:\n{text}");
+                        }
+                    }
+                    Ok((false, text)) => log(&format!(
+                        "{tool} dump --pid {pid} failed: {}",
+                        text.lines().last().unwrap_or("")
+                    )),
+                    Err(err) => log(&format!("{tool} dump --pid {pid}: {err}")),
+                }
+            }
+        }
+        if dumped > 0 {
+            return format!("stacks of {dumped} processes dumped to stderr.log");
+        }
+        log(&format!("no stack dump attached; delivering SIGABRT to leader {leader}"));
+        unsafe {
+            libc::kill(leader, libc::SIGABRT);
+        }
+        // Let faulthandler write before the rest of the group is signalled.
+        std::thread::sleep(Duration::from_secs(2));
+        "no stack dumper attached; SIGABRT sent to the leader".to_string()
+    }
+
     /// Final figures, sampled once more now.
     pub fn finish(&mut self) -> Usage {
         self.sample();
         self.usage.clone()
+    }
+}
+
+/// Whether any of `pids` has GPU SM utilisation, per `nvidia-smi pmon`. A
+/// probe that fails says nothing, which is read as no activity: the CPU and
+/// output checks already found the attempt idle.
+fn gpu_busy(probe: &str, pids: &BTreeSet<i32>) -> bool {
+    match run_with_timeout(probe, &["pmon", "-c", "1", "-s", "u"], GPU_CHECK_TIMEOUT) {
+        Ok((true, text)) => pmon_busy(&text, pids),
+        _ => false,
+    }
+}
+
+/// `# gpu pid type sm mem ...` rows; `-` is no sample, i.e. idle.
+fn pmon_busy(text: &str, pids: &BTreeSet<i32>) -> bool {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let pid = fields.get(1)?.parse::<i32>().ok()?;
+            let sm = fields.get(3)?.parse::<u32>().ok()?;
+            Some((pid, sm))
+        })
+        .any(|(pid, sm)| sm > 0 && pids.contains(&pid))
+}
+
+/// Run a tool with a deadline; `(succeeded, stdout and stderr)`.
+fn run_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<(bool, String)> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Drain both pipes on threads so a large dump cannot block the child.
+    let mut out = child.stdout.take().expect("piped");
+    let mut err = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err.join().unwrap_or_default()));
+    match status {
+        Some(status) => Ok((status.success(), text)),
+        None => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out")),
     }
 }
 
@@ -275,6 +473,44 @@ mod tests {
         assert_eq!(classify_oom(&reclaimed, ""), None);
         let tail = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB";
         assert_eq!(classify_oom(&Usage::default(), tail), Some(OomKind::Cuda));
+    }
+
+    #[test]
+    fn pmon_counts_only_our_processes_with_sm_use() {
+        let text = "# gpu         pid   type     sm    mem    enc    dec    command\n\
+                    # Idx           #    C/G      %      %      %      %    name\n\
+                    \x20   0      23371   C+G      -      -      -      -    cagents-ui\n\
+                    \x20   0       4242     C      37     12      -      -    python\n\
+                    \x20   0       5151     C      0      0      -      -    python\n";
+        assert!(pmon_busy(text, &BTreeSet::from([4242])));
+        assert!(!pmon_busy(text, &BTreeSet::from([5151, 23371])), "0 and - are idle");
+        assert!(!pmon_busy(text, &BTreeSet::from([9])), "someone else's GPU use");
+    }
+
+    #[test]
+    fn an_idle_attempt_stalls_only_after_its_window_and_output_resets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meter = Meter::new("/nonexistent.scope".into(), 1000, 0, 0).with_stall(Some(
+            StallSpec {
+                after_ms: 200,
+                dump: None,
+                gpu_probe: None,
+            },
+        ));
+        let log = |_: &str| {};
+        meter.tick(dir.path(), &log);
+        assert_eq!(meter.stalled(), None);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(meter.stalled().is_some());
+        // New output is activity.
+        fs::write(dir.path().join(STDERR_LOG_FILE), "step 1\n").unwrap();
+        meter.next_sample = Instant::now();
+        meter.tick(dir.path(), &log);
+        assert_eq!(meter.stalled(), None);
+        // Without a stall window nothing ever stalls.
+        let mut off = Meter::new("/nonexistent.scope".into(), 1000, 0, 0);
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(off.stalled(), None);
     }
 
     #[test]

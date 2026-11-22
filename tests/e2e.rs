@@ -227,10 +227,14 @@ impl TestQueue {
             proc_stat(pid).is_some_and(|stat| stat.start_time == start_time)
         };
         for dir in attempts.flatten().map(|entry| entry.path()) {
-            if let Ok(Some(exec)) = read_artifact::<ExecFile>(&dir.join(EXEC_FILE))
-                && started_as(exec.pid, exec.start_time)
-            {
-                unsafe { libc::killpg(exec.pgid, libc::SIGKILL) };
+            if let Ok(Some(exec)) = read_artifact::<ExecFile>(&dir.join(EXEC_FILE)) {
+                if started_as(exec.pid, exec.start_time) {
+                    unsafe { libc::killpg(exec.pgid, libc::SIGKILL) };
+                }
+                // A scoped attempt's members may have left its group.
+                if let Some(cgroup) = exec.cgroup.filter(|path| path.contains("/mlq-")) {
+                    mlqueue::process::cgroup::kill(&cgroup);
+                }
             }
             if let Ok(Some(runner)) = read_artifact::<IdentityFile>(&dir.join(IDENTITY_FILE))
                 && started_as(runner.runner_pid, runner.runner_start_time)
@@ -3039,4 +3043,243 @@ fn a_runner_that_dies_after_delivering_a_yield_holds_the_job_for_the_operator() 
             .is_some_and(|reason| reason.contains("outcome is unknown"))
     );
     assert_eq!(q.job_state(probe), "queued");
+}
+
+// ---------------------------------------------------------------------------
+// Resources: declarations, scopes, measurement, nested scopes and stalls.
+// ---------------------------------------------------------------------------
+
+/// Whether a systemd user manager answers on the session bus; scoped tests
+/// skip without one (CI containers).
+fn user_bus() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-system-running"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.code().is_some_and(|code| code <= 1))
+        && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+}
+
+/// A throwaway slice for one test's scopes, stopped (killing anything left)
+/// when the test ends. No dashes: systemd reads those as nesting.
+struct TestSlice(String);
+
+impl TestSlice {
+    fn new(tag: &str) -> Self {
+        Self(format!("mlqtest{}{tag}.slice", std::process::id()))
+    }
+}
+
+impl Drop for TestSlice {
+    fn drop(&mut self) {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &self.0])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn scoped_queue(slice: &TestSlice, extra: &str) -> TestQueue {
+    TestQueue::with_config(
+        20,
+        &format!(
+            "[isolation]\nscopes = true\nslice = \"{}\"\n{extra}",
+            slice.0
+        ),
+    )
+}
+
+fn usage_of(detail: &serde_json::Value) -> &serde_json::Value {
+    &detail["attempts"][0]["resources"]["usage"]
+}
+
+#[test]
+fn declarations_round_trip_through_submit_set_resources_and_show() {
+    let q = TestQueue::new();
+    q.cli(&["pause"]);
+    let job = q.submit(
+        &["--memory", "1G", "--vram", "3G", "--cpus", "2", "--stall-timeout", "30m"],
+        &["true"],
+    );
+    let detail = q.job(job);
+    let declared = &detail["resources"]["declared"];
+    assert_eq!(declared["memoryBytes"], 1u64 << 30);
+    assert_eq!(declared["vramBytes"], 3u64 << 30);
+    assert_eq!(declared["cpuMillis"], 2000);
+    assert_eq!(declared["stallTimeoutMs"], 30 * 60_000);
+    assert_eq!(detail["resources"]["maxParallelAuto"], true);
+    let human = q.cli(&["show", &job.to_string()]);
+    assert!(human.contains("--stall-timeout 30m"), "{human}");
+
+    q.cli(&["set-resources", &job.to_string(), "--memory", "none", "--stall-timeout", "never"]);
+    let declared = q.job(job)["resources"]["declared"].clone();
+    assert!(declared.get("memoryBytes").is_none(), "{declared}");
+    assert_eq!(declared["vramBytes"], 3u64 << 30, "untouched fields keep their value");
+    assert_eq!(declared["stallTimeoutMs"], i64::MAX);
+
+    // An explicit 1 is exclusive, not auto.
+    let exclusive = q.submit(&["--max-parallel-runs", "1"], &["true"]);
+    assert!(q.job(exclusive)["resources"].is_null() || q.job(exclusive)["resources"]["maxParallelAuto"] == false);
+    q.cli(&["set-max-parallel-runs", &exclusive.to_string(), "auto"]);
+    assert_eq!(q.job(exclusive)["resources"]["maxParallelAuto"], true);
+
+    let bad = q.try_cli(&["submit", "--stall-timeout", "5s", "--", "true"]);
+    assert!(!bad.status.success(), "a stall window under a minute is refused");
+}
+
+#[test]
+fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("grant");
+    let q = scoped_queue(
+        &slice,
+        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n",
+    );
+    let job = q.submit(
+        &["--cpus", "2", "--memory", "512M"],
+        &[
+            "sh",
+            "-c",
+            "grep Cpus_allowed_list /proc/self/status; echo OMP=$OMP_NUM_THREADS; \
+             cat /proc/self/cgroup; python3 -c \"b=b'x'*(96<<20); import time; time.sleep(2.5)\"",
+        ],
+    );
+    q.wait_state(job, "succeeded", Duration::from_secs(60));
+    let stdout = q.cli(&["logs", &job.to_string()]);
+    assert!(stdout.contains("OMP=2"), "{stdout}");
+    assert!(stdout.contains(&format!("/{}/mlq-", slice.0)), "{stdout}");
+    let cpus = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .expect("cpuset line")
+        .trim()
+        .to_string();
+    let count: usize = cpus
+        .split(',')
+        .map(|range| match range.split_once('-') {
+            Some((a, b)) => b.parse::<usize>().unwrap() - a.parse::<usize>().unwrap() + 1,
+            None => 1,
+        })
+        .sum();
+    assert_eq!(count, 2, "granted exactly two CPUs: {cpus}");
+    let detail = q.job(job);
+    let usage = usage_of(&detail);
+    assert!(
+        usage["residentPeak"].as_u64().unwrap() >= 64 << 20,
+        "the 96 MiB allocation was measured: {usage}"
+    );
+    assert_eq!(detail["attempts"][0]["resources"]["cpus"], cpus);
+}
+
+#[test]
+fn a_nested_systemd_run_scope_is_charged_to_the_attempt() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("nested");
+    let q = scoped_queue(&slice, "stall_timeout_ms = 0\n");
+    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let job = q.submit(
+        &[
+            "--env",
+            &format!("DBUS_SESSION_BUS_ADDRESS={bus}"),
+            "--env",
+            &format!("XDG_RUNTIME_DIR={runtime}"),
+        ],
+        &[
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "python3",
+            "-c",
+            "b=b'x'*(300<<20); import time; time.sleep(8)",
+        ],
+    );
+    q.wait_state(job, "succeeded", Duration::from_secs(60));
+    let detail = q.job(job);
+    let usage = usage_of(&detail);
+    let escaped = usage["escaped"]
+        .as_array()
+        .unwrap_or_else(|| panic!("escaped cgroups listed: {detail:#}"));
+    assert!(
+        escaped.iter().any(|path| path.as_str().unwrap().ends_with(".scope")),
+        "the nested scope was found: {usage}"
+    );
+    assert!(
+        usage["residentPeak"].as_u64().unwrap() >= 250 << 20,
+        "its 300 MiB was charged to the attempt: {usage}"
+    );
+    let warnings = detail["attempts"][0]["resources"]["warnings"].to_string();
+    assert!(warnings.contains("escaped"), "{warnings}");
+}
+
+#[test]
+fn a_stalled_attempt_is_killed_with_its_stack_and_an_active_one_is_not() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("stall");
+    let q = scoped_queue(&slice, "stall_timeout_ms = 3000\n");
+    // py-spy lags new Pythons: dump through one it supports when installed,
+    // else the SIGABRT fallback is what gets tested.
+    let pyspy = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/bin/py-spy"))
+        .filter(|path| path.exists());
+    let supported = pyspy.as_ref().and_then(|_| {
+        let uv = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/uv/python");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(uv)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path().join("bin/python3"))
+            .filter(|path| {
+                let name = path.display().to_string();
+                path.exists() && ["3.11", "3.12", "3.13"].iter().any(|v| name.contains(v))
+            })
+            .collect();
+        found.sort();
+        found.pop()
+    });
+    let python = supported
+        .as_ref()
+        .map_or("python3".to_string(), |path| path.display().to_string());
+    let hung = q.submit(
+        &[],
+        &[
+            &python,
+            "-c",
+            "import faulthandler, time; faulthandler.enable(); print('ready', flush=True); \
+             time.sleep(120)",
+        ],
+    );
+    let busy = q.submit(
+        &[],
+        &["sh", "-c", "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.5; done"],
+    );
+    let opted_out = q.submit(&["--stall-timeout", "never"], &["sleep", "6"]);
+    q.wait_state(hung, "failed", Duration::from_secs(60));
+    let detail = q.job(hung);
+    let message = detail["attempts"][0]["message"].as_str().unwrap_or_default().to_string();
+    assert!(message.contains("stalled: under 1% of a CPU"), "{message}");
+    if supported.is_some() {
+        assert!(message.contains("dumped to stderr.log"), "py-spy attached: {message}");
+    } else {
+        assert!(message.contains("SIGABRT"), "{message}");
+    }
+    let stderr = q.cli(&["logs", &hung.to_string(), "--stderr"]);
+    assert!(
+        stderr.contains("[mlq] stalled") || stderr.contains("Fatal Python error"),
+        "the stack landed in the log: {stderr}"
+    );
+    assert!(stderr.contains("sleep") || stderr.contains("Current thread"), "{stderr}");
+    q.wait_state(busy, "succeeded", Duration::from_secs(60));
+    q.wait_state(opted_out, "succeeded", Duration::from_secs(60));
 }

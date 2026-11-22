@@ -224,6 +224,16 @@ pub struct Isolation {
     /// then kills the newest job rather than one ten hours in.
     pub ramp_oom_score_adj: i32,
     pub settled_oom_score_adj: i32,
+    /// Kill an attempt whose scope used under 1% of a CPU, with no GPU
+    /// activity from its processes and no new output, for this long; 0
+    /// disables. A hung job otherwise holds its grant, its VRAM and its
+    /// lease until its time limit, or forever. Jobs override it with
+    /// `--stall-timeout`.
+    pub stall_timeout_ms: u64,
+    /// Run before the kill to put the stacks in stderr.log (`<tool> dump
+    /// --pid N`, py-spy's interface). When it attaches to nothing, the
+    /// leader gets SIGABRT instead, which Python's faulthandler reports.
+    pub stall_dump: Option<String>,
 }
 
 impl Default for Isolation {
@@ -237,6 +247,8 @@ impl Default for Isolation {
             slice_io_weight: Some(20),
             ramp_oom_score_adj: 800,
             settled_oom_score_adj: 300,
+            stall_timeout_ms: 15 * 60_000,
+            stall_dump: Some("py-spy".into()),
         }
     }
 }

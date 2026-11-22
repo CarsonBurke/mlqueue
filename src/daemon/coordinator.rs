@@ -24,7 +24,7 @@ use crate::paths::Paths;
 use crate::process::artifacts::{
     self, CANCEL_FILE, COMMAND_FILE, CancelFile, CommandFile, EXEC_FILE, ExecFile, IDENTITY_FILE,
     IdentityFile, LIMIT_FILE, LimitFile, RESULT_FILE, RUNNER_LOG_FILE, ResultFile, ResultOutcome,
-    OomKind, START_FILE, StartFile, TIMEOUT_FILE, TimeoutFile, YIELD_FILE, YIELD_SENT_FILE,
+    OomKind, START_FILE, StallSpec, StartFile, TIMEOUT_FILE, TimeoutFile, YIELD_FILE, YIELD_SENT_FILE,
     YieldFile, YieldSentFile,
 };
 use crate::process::identity;
@@ -1952,6 +1952,27 @@ impl Coordinator {
         }
     }
 
+    /// The job's stall window, or none: disabled by config or the job.
+    fn stall_spec(&self, job: &db::JobRow) -> Option<StallSpec> {
+        let after_ms = job
+            .declared
+            .stall_timeout_ms
+            .unwrap_or(self.config.isolation.stall_timeout_ms);
+        if after_ms == 0 || after_ms >= crate::resources::STALL_NEVER {
+            return None;
+        }
+        Some(StallSpec {
+            after_ms,
+            dump: self.config.isolation.stall_dump.as_deref().and_then(find_executable),
+            gpu_probe: self
+                .config
+                .admission
+                .vram_probe
+                .as_deref()
+                .and_then(find_executable),
+        })
+    }
+
     fn try_launch(&mut self, attempt_id: AttemptId) -> Result<()> {
         let attempt =
             db::attempt_row(&self.conn, attempt_id)?.context("attempt to launch exists")?;
@@ -2030,6 +2051,7 @@ impl Coordinator {
                         poll_ms: self.config.runner_poll_ms,
                         time_limit_ms: job.time_limit_ms.map(|value| value as u64),
                         yield_policy: job.yield_policy,
+                        stall: scope.as_ref().and_then(|_| self.stall_spec(&job)),
                         scope,
                         ramp_ms: self.config.admission.ramp_ms,
                     },
@@ -2836,6 +2858,7 @@ fn validate_resources(resources: &crate::resources::Declared, allow_clear: bool)
     if bad(resources.memory_bytes)
         || bad(resources.vram_bytes)
         || bad(resources.cpu_millis.map(u64::from))
+        || bad(resources.stall_timeout_ms)
     {
         return Err(ApiError::new(
             error_codes::INVALID_ARGUMENT,
@@ -2968,6 +2991,26 @@ fn validate_submission_parents(tx: &Transaction<'_>, params: &SubmitParams) -> A
 }
 
 
+/// `name` as an absolute path: itself if it has a slash, else the first hit
+/// on the daemon's PATH or in `~/.local/bin`, where pipx installs py-spy.
+fn find_executable(name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |path: &std::path::Path| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        return runnable(std::path::Path::new(name)).then(|| name.to_string());
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/bin"));
+    std::env::split_paths(&path)
+        .chain(home)
+        .map(|dir| dir.join(name))
+        .find(|candidate| runnable(candidate))
+        .map(|found| found.display().to_string())
+}
+
 /// The attempt's scope cgroup from its exec handshake. Only an mlq scope is
 /// accepted: the daemon signals and `cgroup.kill`s what this returns.
 fn attempt_scope(dir: &std::path::Path, token: &str) -> Option<String> {
@@ -3008,6 +3051,7 @@ mod tests {
         CommandFile {
             scope: None,
             ramp_ms: 0,
+            stall: None,
             attempt_id: 1,
             job_id: 1,
             token: "token".into(),

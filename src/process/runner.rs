@@ -242,6 +242,8 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             command.ramp_ms,
             scope.settled_oom_score_adj,
         )
+        .with_stall(command.stall.clone())
+        .with_leader(child_pid)
     });
     let log = |message: &str| log_line(dir, message);
     // Members that left the process group (setsid, daemonized helpers) are
@@ -260,6 +262,8 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     let mut kill_at: Option<Instant> = None;
     let mut kill_sent = false;
     let mut timed_out = false;
+    // Set when the attempt is killed for stalling: the reason it failed.
+    let mut stalled: Option<String> = None;
     let mut yield_sent = false;
     let mut yield_record_failed = false;
     let mut empty_scans = 0u32;
@@ -283,6 +287,31 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         // the confirming scan instead of misreporting already-finished work.
         if let Some(meter) = &mut meter {
             meter.tick(dir, &log);
+            if !term_sent
+                && stalled.is_none()
+                && exit_status.is_none()
+                && let Some(idle) = meter.stalled()
+            {
+                let idle = humantime::format_duration(Duration::from_secs(idle.as_secs()));
+                log_line(
+                    dir,
+                    &format!(
+                        "stalled: under 1% of a CPU, no GPU use and no output for {idle}; \
+                         dumping stacks, then SIGTERM to group {pgid}"
+                    ),
+                );
+                let dumped = meter.dump_stacks(dir, child_pid, &log);
+                stalled = Some(format!(
+                    "stalled: under 1% of a CPU, no GPU use and no output for {idle}; {dumped}"
+                ));
+                signal_group(pgid, libc::SIGTERM);
+                meter.signal_all(libc::SIGTERM);
+                term_sent = true;
+                // Like a time limit, a stall is a hard bound.
+                if kill_at.is_none() && !kill_sent {
+                    kill_at = Some(Instant::now() + grace);
+                }
+            }
         }
         let mut group_empty =
             exit_status.is_some() && identity::group_empty_except(pgid, child_pid);
@@ -542,6 +571,11 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         Some(OomKind::Cuda) => Some("CUDA out of memory".to_string()),
         None => message,
     };
+    // Killed for stalling, and not since claimed by a timeout or a cancel.
+    let message = match stalled {
+        Some(reason) if outcome == ResultOutcome::Exited => Some(reason),
+        _ => message,
+    };
     let result = ResultFile {
         token: command.token.clone(),
         outcome,
@@ -575,6 +609,7 @@ fn spawn_in_scope(
     let (go_read, go_write) = cloexec_pipe()?;
     let adj = format!("{}\0", scope.oom_score_adj).into_bytes();
     unsafe {
+        let runner = libc::getpid();
         cmd.pre_exec(move || {
             // Only async-signal-safe calls between fork and exec.
             if libc::setpgid(0, 0) != 0 {
@@ -590,6 +625,11 @@ fn spawn_in_scope(
             if libc::read(go_read, (&raw mut go).cast(), 1) != 1 || go != b'1' {
                 return Err(std::io::Error::other("the runner did not release the command"));
             }
+            // Under Yama ptrace_scope 1 only an ancestor may attach, and the
+            // stall dumper is the runner's child, not the command's ancestor.
+            // Name the runner as tracer: it and its children may attach to
+            // the leader for a stack dump. Best effort; no Yama, no need.
+            libc::prctl(libc::PR_SET_PTRACER, runner as libc::c_ulong, 0, 0, 0);
             // Raising oom_score_adj never needs privilege.
             let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY);
             if fd >= 0 {
@@ -821,6 +861,7 @@ mod tests {
             yield_policy: None,
             scope: None,
             ramp_ms: 0,
+            stall: None,
         }
     }
 

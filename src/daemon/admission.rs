@@ -401,9 +401,12 @@ fn probe_once(probe: &str) -> std::io::Result<VramReading> {
         .ok_or_else(|| std::io::Error::other("unparseable nvidia-smi output"))
 }
 
+/// Free and total VRAM, and per-process use as `(pid, bytes)`.
+pub type Probe = (u64, u64, Vec<(i32, u64)>);
+
 /// `free, total` MiB per GPU (summed over GPUs: placement across cards is
 /// not modelled) and `pid, MiB` lines, to bytes.
-pub fn parse_probe(gpu: &str, apps: &str) -> Option<(u64, u64, Vec<(i32, u64)>)> {
+pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
     let mut free = 0u64;
     let mut total = 0u64;
     let mut cards = 0;

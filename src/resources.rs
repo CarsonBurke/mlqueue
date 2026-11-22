@@ -30,7 +30,14 @@ pub struct Declared {
     pub vram_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_millis: Option<u32>,
+    /// Stall window override: an attempt idle this long is killed.
+    /// [`STALL_NEVER`] disables it for the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_ms: Option<u64>,
 }
+
+/// `stall_timeout_ms` meaning "never kill this job for stalling".
+pub const STALL_NEVER: u64 = i64::MAX as u64;
 
 impl Declared {
     pub fn is_empty(&self) -> bool {
@@ -86,7 +93,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn format_cpus(millis: u32) -> String {
-    if millis % 1000 == 0 {
+    if millis.is_multiple_of(1000) {
         (millis / 1000).to_string()
     } else {
         format!("{:.2}", f64::from(millis) / 1000.0)
