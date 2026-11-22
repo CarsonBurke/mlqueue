@@ -1320,6 +1320,30 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
         .unwrap(),
         None => writeln!(output, "active leases: 0").unwrap(),
     }
+    if let Some(c) = &view.controller {
+        use crate::resources::{format_bytes, format_cpus};
+        let vram = c
+            .vram_free
+            .map(|free| format!(", VRAM free {}", format_bytes(free)))
+            .unwrap_or_default();
+        writeln!(
+            output,
+            "controller: memory headroom {} (available {}, reserve {}), CPUs {}/{}{vram}, \
+             window {} ({} ramping){}",
+            format_bytes(c.memory_headroom.max(0) as u64),
+            format_bytes(c.mem_available),
+            format_bytes(c.memory_reserve),
+            format_cpus(c.cpu_granted_millis),
+            format_cpus(c.cpu_budget_millis),
+            c.window,
+            c.ramping,
+            c.gate
+                .as_deref()
+                .map(|gate| format!("; holding starts: {gate}"))
+                .unwrap_or_default(),
+        )
+        .unwrap();
+    }
     if let Some(res) = &view.reservation {
         let frontier = match res.backfill_cutoff {
             _ if res.backfill_window_open => "backfill window open".to_string(),

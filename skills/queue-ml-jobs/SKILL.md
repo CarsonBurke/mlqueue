@@ -16,10 +16,32 @@ Submission returns a job ID. Report it so the work can be found later.
 `follow` waits for the outcome and exits with its status. Its default 55-minute
 timeout exits 124 without stopping the job; reattach rather than resubmit.
 
-Jobs run alone by default. Set `--max-parallel-runs N` when a job is safe with
-N total managed jobs active, including itself. Every active job's cap must fit;
-the queue does not measure resource usage or count work started outside it.
-Keep workloads in the foreground so their descendants stay supervised.
+Submit the command itself. Don't wrap it in your own resource ledger,
+lock or GPU wrapper: a wrapper that waits inside a job holds the job's slot
+while doing nothing. Under the default count admission, jobs without
+`--max-parallel-runs` run alone. Set `--max-parallel-runs N` when a job is safe
+with N total managed jobs active, including itself.
+
+When the queue runs controlled admission (`mlq status` shows a controller
+line), it measures each command's memory, CPU and VRAM and admits by measured
+headroom. There, leave `--max-parallel-runs` unset and declare only what you
+know:
+
+- `--memory 12G`: a hard cap; the job is killed above it. Not what admission
+  charges.
+- `--cpus 4`: the CPUs the job gets, as a cpuset. Thread-pool variables
+  (`OMP_NUM_THREADS` and others, `MLQ_CPUS`) are set to match. Size worker
+  pools from `MLQ_CPUS` or `os.sched_getaffinity(0)`, not `os.cpu_count()`.
+- `--vram 20G`: bounds the guess until a run has measured VRAM. It never
+  holds more than the job uses.
+- `--stall-timeout 1h` or `never`: for jobs that sit under 1% of a CPU
+  with no output and no GPU use, such as downloads or waits. Others are
+  killed after 15 minutes like that, with their stacks in stderr.log.
+
+Don't call `systemd-run --scope` inside a job. Its processes are still
+charged to the job, but they leave its cpuset and cap. `mlq show JOB` lists
+measured peaks and warnings (over-declared, near the cap, escaped scopes).
+Use them to correct declarations.
 
 Useful submission options:
 
@@ -34,7 +56,8 @@ Use `status` for the queue, `see JOB` for details and recent output, and
 `logs JOB --follow` to stream stdout (`--stderr` for stderr). `show JOB --json`
 returns attempt history; `subscribe` streams queue snapshots.
 
-Use `cancel`, `retry`, `hold`, `release`, and the `set-*` commands as needed.
+Use `cancel`, `retry`, `hold`, `release`, and the `set-*` commands as needed
+(`set-resources JOB --memory none` clears a declaration).
 `pause` stops new starts across the queue; running work continues.
 
 For checkpoint-capable commands, `--yield-signal SIGUSR1` opts into yielding.

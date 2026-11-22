@@ -3174,6 +3174,8 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
         "the 96 MiB allocation was measured: {usage}"
     );
     assert_eq!(detail["attempts"][0]["resources"]["cpus"], cpus);
+    let status = q.cli(&["status"]);
+    assert!(status.contains("controller: memory headroom"), "{status}");
 }
 
 #[test]

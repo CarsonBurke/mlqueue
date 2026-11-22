@@ -2,8 +2,10 @@
 
 mlqueue is a **coordination service** for local ML commands on a single Linux
 user account. One durable daemon (`mlqd`) is the only admission authority;
-clients (`mlq`) talk to it over a Unix socket. It is not a cluster scheduler,
-GPU allocator, or security boundary.
+clients (`mlq`) talk to it over a Unix socket. It is not a cluster scheduler
+or a security boundary. With `[admission] mode = "controlled"` it also admits
+against measured memory, CPU and VRAM (see
+[Resource admission](#resource-admission)).
 
 Operator-facing usage lives in [README.md](README.md). This document describes
 how the system is built and the invariants it maintains.
@@ -11,28 +13,58 @@ how the system is built and the invariants it maintains.
 ## Goals
 
 - Independently acting agents and shells share one machine-wide queue.
-- Concurrency safety is expressed by the submitter as a single integer per
-  job, not inferred from hardware.
+- One scheduler admits every CPU and GPU job, and nothing holds a lease while
+  it waits: a job either runs or waits in the queue, never inside a wrapper
+  that already holds a slot.
+- Submitting stays close to "submit the command". In controlled mode the
+  daemon learns what a command needs from what it measured before.
+  Declarations (`--memory`, `--vram`, `--cpus`) are optional caps and grants,
+  not the basis of admission.
+- The desktop stays responsive, and hardware is not left idle behind
+  guesses. Both over-admission and under-admission are failures.
+- Every process an attempt spawns is the attempt's: measured, charged and
+  cleaned up with it, including what a job moves into scopes of its own.
 - Daemon restart and upgrade never kill workers.
 - Mutations are durable and safely retryable.
+
+The count formula was the whole admission model until resource admission.
+It failed in practice in two ways:
+- Agents declared resources 3-10x their real use, and wrapped jobs in
+  ledgers (`cpujob`, `gpuscope`) that held mlq leases while waiting.
+- A hung job held its declaration indefinitely: one GPU trainer sat at 0% CPU
+  for 43 min holding 24 GiB, at 9% card utilisation, and nothing noticed.
+
+The kernel already measures what jobs use (cgroup v2, PSI), so the daemon
+now reads those counters instead of trusting declarations.
 
 ## Non-goals
 
 The daemon does **not**:
 
-- Discover GPUs or parse NVIDIA/ROCm telemetry
-- Meter or reserve VRAM, RAM, CPU, or wall time
-- Infer workload type from commands or repositories
-- Preempt, suspend, or checkpoint healthy work on its own initiative. An
+- Parse ROCm telemetry, or place jobs on particular GPUs of a multi-GPU host.
+  VRAM is read from an opt-in probe (`nvidia-smi`) and summed over the
+  cards.
+- Reserve wall time: there is no EASY backfill against predicted walls. Walls
+  vary too much between runs of the same command for a reservation computed
+  from them to be safe.
+- Infer workload type from commands or repositories. Commands are keyed only
+  to look up their own measured history.
+- Preempt, suspend or checkpoint healthy work on its own initiative. An
   operator may ask an opted-in job to yield (see
   [Cooperative yield](#cooperative-yield)); the job decides whether and when
-  to stop.
-- Detect unmanaged processes or foreign GPU use
-- Accept remote submission or multi-user isolation
+  to stop. A *stalled* attempt is not healthy: in a scope it is killed after
+  its stall window (see [Stalls](#stalls)).
+- Kill or account foreign work. Foreign load is seen only as reduced
+  headroom (MemAvailable, free VRAM, PSI).
+- Accept remote submission or multi-user isolation.
 
 Bypassing `mlq` (`python train.py`, `nohup`, detached terminals, repo-local
-workers) is invisible to the model. Submitted workloads and their descendants
-must stay in the runner’s process group (no `setsid` / daemonizing).
+workers) is invisible to the model. Without scopes, submitted workloads and
+their descendants must stay in the runner’s process group (no `setsid` /
+daemonizing). With scopes, the attempt's cgroup holds them wherever they move
+in the process tree. Descendants that ask systemd for a scope of their own are
+found through the parent chain and charged to the attempt (see
+[Nested scopes](#nested-scopes)).
 
 ## Components
 
@@ -165,6 +197,170 @@ drained for the window so they cannot hold it open forever.
 | `hold` | queued | Invalidates reservation if protected |
 | `cancel` | most states | Before start → terminal; after start → signal process group |
 | `pause` / `unpause` | always | Durable operator gate. Submissions still enqueue; running leases continue; the scheduler issues no new leases until unpause. Pause survives daemon restart. |
+
+## Resource admission
+
+Configured by `[admission]` and `[isolation]`. The default is `mode = "count"`
+with `scopes = false`, which is exactly the count formula above. Turning on
+`isolation.scopes` with the count mode kept adds enforcement and measurement
+without changing admission. That is the first rollout stage. `mode =
+"controlled"` requires scopes.
+
+### Scopes
+
+Each attempt runs in a transient unit `mlq-<job>-<attempt>-<token8>.scope`
+inside `isolation.slice` (default `mlqueue.slice`). The runner forks the
+command gated: the child blocks before exec until the runner has started the
+scope through the bus and verified from `/proc/<pid>/cgroup` that the child
+sits under `/<slice>/`. It also reads back `memory.max` and `cpuset.cpus`. A
+scope that a drop-in moved elsewhere, or a limit systemd dropped, fails the
+launch: the command never runs unbounded. Each scope sets:
+- `AllowedCPUs` to the granted cpuset (whole cores first, least loaded).
+  `CPUQuota` is added only for fractional grants. A quota alone does not size
+  thread pools, and `os.cpu_count()` ignores affinity before Python 3.13, so
+  the runner also sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`,
+  `RAYON_NUM_THREADS`, `PYTHON_CPU_COUNT` and the rest from the grant,
+  keeping smaller positive values the user set.
+- `MemoryMax`, the declared `--memory` or `isolation.default_memory_max`, and
+  `MemoryHigh = max - max(5%, 128 MiB)`, with `MemorySwapMax=0`.
+- `OOMPolicy=kill`.
+- `oom_score_adj` 800 while ramping and 300 after, so a host OOM kills the
+  newest job rather than one that is ten hours in.
+
+The slice gets `MemoryMax` (all jobs together), `CPUWeight=20` and
+`IOWeight=20`, and no `MemoryHigh`: throttling at the slice stalls every job
+at once and reads as pressure that shuts admission.
+
+### Forecasts
+
+A job's demand comes from its command's history in `attempt_resources`,
+looked up by exact key, then similar key, then job name. The exact key is the
+argv and cwd. The similar key masks digits in paths and in seed, run and id
+flag values, but keeps batch sizes and worker counts.
+- **Memory:** the largest recent resident peak × 1.25. A peak measured at a
+  smaller CPU grant is scaled up to the grant the job will now get, since
+  worker pools grow with it. It is bounded by `--memory`. A cold command
+  gets `default_memory`.
+- **CPU:** the measured peak rounded up, doubled when the last run used its
+  whole grant on average, and clamped to `max_job_cpus`. `--cpus` replaces it.
+- **VRAM:** the largest measured peak × 1.1. A cold command gets
+  `default_vram` (4G when a probe is configured), which a smaller `--vram`
+  lowers. A declaration never raises a forecast: a card held for a 24 GiB
+  declaration against 10 GiB of use sits idle. A measured peak above the
+  declaration still wins, because the card cannot be capped.
+
+### Fit
+
+`ResourceFit` replaces the count check inside the same `plan_pass`, so
+protection, priority and the single-bypass backfill rules are unchanged.
+Headroom per pass:
+- **Memory:** `MemAvailable - memory_reserve`, limited by the slice's room,
+  less each running attempt's forecast growth beyond its resident memory.
+- **CPU:** `cpu_budget` less the running grants.
+- **VRAM:** free VRAM less `vram_reserve`, less each running attempt's growth
+  beyond what the probe attributes to it. An attempt the probe has not seen
+  yet is charged its whole forecast. A stale probe (older than 15 s) holds
+  back jobs that need VRAM.
+
+On an idle queue, demand above three quarters of the host's capacity is
+waived, and so is the CPU budget. The measured checks still apply, so foreign
+load still holds a job back.
+
+A protected head holds its demand back from backfill: a backfilled job must
+fit beside it. Otherwise a stream of small jobs starves it. Two kinds of head
+are passed over instead of protected, and judged again every pass:
+- `exceeds_host`: it would not fit even with all of our work drained.
+- `needs_idle_queue`: it is forecast above the idle ceiling, so only an idle
+  queue admits it. Reserving for it would hold everyone behind it for the
+  longest running job's remaining wall time. On cpujob, 2026-11-21, such a
+  head stalled the queue for 9 h.
+
+A head backfill can wait behind is therefore always one that some drain will
+admit.
+
+### Gates and the window
+
+Before any fit, a pass starts nothing when any of these holds:
+- **pressure:** PSI avg10 crossed its threshold on the desktop cgroups
+  (`session.slice`, `app.slice`) or memory-full on the jobs slice. Host-wide
+  PSI is not used, because jobs throttling at their own limits inflate it.
+- **ramp_limit:** the slow-start window is full of ramping attempts.
+- **legacy_drain:** attempts started before scopes still hold leases. Their
+  use says nothing about what a wrapper inside them may claim later.
+
+A closed gate protects no one. The window starts at `initial_window`, grows
+by one per attempt that leaves its ramp, or succeeds, without a back-off, and
+halves once per pressure episode. An OOM kill that the job's own cap did not
+cause (memory.events.local) counts as an episode, as does a CUDA OOM. Such an
+attempt is requeued without spending an attempt, up to `oom_requeues` times,
+but only when other leases were active.
+
+### Liveness and cleanup
+
+A lease is released only when the process group is empty and the scope is
+empty. Leftovers of an exited command get SIGTERM after 2 s, then
+`cgroup.kill` one grace period later. Cancel and timeout signal every member
+of the scope, and SIGKILL goes through `cgroup.kill`. The daemon's orphan
+reconciliation and `recover resolve` apply the same rule from the exec
+handshake's recorded cgroup. They accept only an `mlq-*.scope`, so the daemon
+never signals a cgroup that is not an attempt's.
+
+### Nested scopes
+
+A job that calls `systemd-run --scope`, as wrappers like cpujob do, moves
+part of itself out of the attempt's cgroup. Every 2 s the meter walks
+`/proc` from the scope's members and from the leader, which may have moved
+itself. Each descendant found in another cgroup is charged to the attempt:
+- the whole cgroup's counters, if the job has it to itself;
+- otherwise the resident memory of its own processes only.
+
+The escape is logged and listed in `usage.escaped`, `mlq show` warns about
+it, and cancel signals those processes too. Such a scope's own `MemoryMax`
+still applies inside it. An OOM there is classified as the job's own cap.
+Refusing nested scopes outright would break existing wrappers. Jobs should
+still not create them: the attempt's cpuset and cap do not follow a process
+into a scope systemd made.
+
+### Stalls
+
+In a scope, an attempt is stalled when, for its stall window
+(`isolation.stall_timeout_ms`, 15 min, or `--stall-timeout`), all of these
+hold:
+- its CPU use stays under 1% of one CPU;
+- its stdout and stderr do not grow;
+- `nvidia-smi pmon` shows no SM use by its processes.
+
+A hung Python process (a deadlocked DataLoader, a collective wait) sits there
+holding its memory, cpuset, VRAM and lease. Before the kill, the runner runs
+`py-spy dump` on each process into stderr.log. The leader names the runner as
+its Yama ptracer so the dump can attach. When nothing attaches, the leader
+gets SIGABRT, which Python's faulthandler reports. Then comes SIGTERM, then
+SIGKILL after the grace. The attempt fails with the reason recorded, and
+retry policy applies. Jobs that legitimately sit idle without output declare
+`--stall-timeout never` or a longer window.
+
+### Measurement
+
+The runner samples the scope each second into `usage.json`: resident memory
+(`memory.current` less page cache), peaks, CPU, MemoryHigh and max events,
+and OOM kills. The final usage goes into `result.json`, and the daemon stores
+it with the attempt. Peaks become history only when the run means something:
+it succeeded, it was killed for memory, or it outlived the ramp. `mlq show`
+warns on:
+- declarations 3x or more above use;
+- peaks above the forecast;
+- MemoryHigh reclaim;
+- a saturated grant;
+- escapes;
+- VRAM above its declaration.
+
+### Mode switches and updates
+
+The reservation's frontier semantics do not depend on the mode; only the fit
+changes. Switching from controlled to count with `auto` jobs running stalls
+admission until they drain, because auto means unbounded in controlled mode
+and 1 in count mode. `maxParallelRuns` defaults to `auto` for new jobs; an
+explicit `--max-parallel-runs 1` means exclusive in both modes.
 
 ## Scheduling pass (outline)
 
@@ -483,6 +679,7 @@ version stays 8; an older daemon rejects them.
   scanning `/proc`; reaps after consecutive empty scans.
 - Daemon (no zombie): conservative—same-boot pgid + start-time checks; false
   release is impossible; stuck D-state holds the lease visibly.
+- With scopes, both also require the attempt's cgroup to be empty.
 
 ## Command and environment model
 
@@ -490,13 +687,18 @@ version stays 8; an older daemon rejects them.
 - Explicit cwd; revalidated at launch.
 - Env = small baseline + `--env` / `--inherit-env` only (not full parent env).
 - Secrets in SQLite are plaintext; prefer credential files read by the job.
-- No GPU env interpretation by the daemon.
+- No GPU env interpretation by the daemon. With scopes, thread-pool variables
+  are set from the CPU grant (smaller user values are kept), with `MLQ_CPUS`.
 
 ## Configuration
 
 Small versioned TOML under `$XDG_CONFIG_HOME/mlqueue/`: grace periods,
-protocol limits, retention knobs. Unknown fields rejected. Reload requires
-restart. Scheduling semantics are **code-versioned**, not config-toggled.
+protocol limits, retention knobs, and `[admission]` and `[isolation]`.
+Unknown fields are rejected, and a reload requires a restart. Scheduling
+semantics are code-versioned. The exception is `admission.mode`, which is a
+config toggle: controlled admission depends on host facts (a systemd user
+manager, cgroup v2, an optional GPU probe) that code cannot assume, and
+rollout needs a stage that measures without changing admission.
 
 ## Agent skill
 
@@ -586,22 +788,45 @@ directory is writable.
 4. Admission never creates an active lease set that violates any member’s
    `maxParallelRuns`. Operator lowers of a live limit may leave the set
    temporarily oversubscribed; excess leases drain without preemption and no
-   new starts are admitted until the set is compatible again.
-5. Leases release only when the attempt’s process group is empty.
+   new starts are admitted until the set is compatible again. In controlled
+   mode, a pass also admits only what fits the measured headroom less the
+   running attempts' forecast growth, and starts nothing while a gate is
+   closed.
+5. Leases release only when the attempt’s process group is empty and, with
+   scopes, when its cgroup is empty too.
 6. A protected job is considered before ordinary admissions each pass.
 7. At most one bypass per job per reservation; post-cutoff jobs cannot pass a
    frozen frontier; lower priority cannot backfill a higher protected job.
+   Under a resource fit, backfill fits beside the protected job's demand, and
+   only a job that some drain would admit is protected.
 8. Commands are argv + cwd + explicit env—no shell strings.
 9. Every mutation is idempotent under its key.
 10. The daemon does not kill foreign work or preempt healthy managed work. A
     yield signal is sent only on an operator request, only to jobs that
-    declared they handle it, and is never escalated.
+    declared they handle it, and is never escalated. A stalled attempt
+    (idle CPU, no output, no GPU use for its stall window) is killed after
+    its stacks are dumped, with the reason recorded.
+12. A scoped command never runs outside the configured slice, or without the
+    memory and CPU limits it was launched with.
+13. Every process an attempt spawns is charged to it, including those in
+    scopes of their own.
 11. Events, results, and logs remain inspectable without a live daemon.
 
 ## Known limitations
 
 - Pair-specific compatibility needs `1` or future lanes/groups (not built).
-- Descendants that call `setsid` escape the lease model (unsupported).
+- Without scopes, descendants that call `setsid` escape the lease model.
+- A strict resource reservation under-admits on its own dimension: while a
+  protected head waits for memory, no backfill that needs memory starts.
+  Jobs that need VRAM do not hold back CPU-only jobs.
+- A head that only an idle queue admits (`needs_idle_queue`) waits until the
+  queue idles by itself, which a constant stream of work may never do.
+- After the runner dies, the daemon cleans up the scope but no longer tracks
+  descendants that escaped into scopes of their own.
+- The stall check is blind to jobs that work only on files or the network at
+  under 1% of a CPU. Such jobs need `--stall-timeout`.
+- VRAM is summed across cards, and per-process use comes from the probe
+  every 2 s, so a burst between probes is unseen.
 - Uninterruptible D-state after SIGKILL can hold a lease indefinitely
   (visible; no silent release).
 - Strict priority can starve lower priorities.

@@ -43,10 +43,58 @@ streaming queue snapshots.
 
 `--max-parallel-runs N` declares that a job is safe with at most N managed jobs
 active, including itself. A start must fit every active job's cap. Three cap-3
-jobs can share the machine; a default cap-1 job runs alone.
+jobs can share the machine. Without the flag a job is `auto`, which means 1,
+so it runs alone, unless controlled admission is on.
 
-The queue does not measure GPU memory or CPU load, or count external work.
-Keep commands and descendants in the foreground so they stay supervised.
+By default (`[admission] mode = "count"`) the queue does not measure GPU
+memory or CPU load, or count external work. Keep commands and descendants in
+the foreground so they stay supervised.
+
+### Resource admission
+
+With `[isolation] scopes = true`, every attempt runs in its own systemd scope
+in `mlqueue.slice`, with a granted cpuset, thread-pool variables set to it, an
+optional memory cap, and its use measured. `mlq show` reports peaks and
+warnings. With `[admission] mode = "controlled"` the queue also admits by
+measured headroom: free memory, the CPU budget and free VRAM, less what
+running jobs are forecast to grow into. The forecasts are learned from each
+command's earlier runs. Declarations are optional:
+
+```bash
+mlq submit -- python train.py                 # learned from earlier runs
+mlq submit --memory 12G -- python train.py    # hard cap: killed above it
+mlq submit --cpus 8 -- python featurize.py    # grant 8 CPUs, not the learned grant
+mlq submit --vram 20G -- python finetune.py   # bounds the guess until measured
+mlq submit --stall-timeout 1h -- python crawl.py
+mlq set-resources 42 --memory none --cpus 4
+```
+
+An attempt using under 1% of a CPU, with no output and no GPU use, for 15
+minutes (`--stall-timeout`, or `never`) is killed. Its stacks are dumped into
+stderr.log first. Every process a job starts is charged to it, including
+ones it moves into scopes of its own with `systemd-run --scope`.
+[Resource admission](ARCHITECTURE.md#resource-admission) has the details and
+the configuration.
+
+```toml
+# ~/.config/mlqueue/config.toml
+version = 1
+
+[isolation]
+scopes = true
+slice_memory_max = "44G"     # all jobs together
+default_memory_max = "24G"   # per attempt without --memory
+
+[admission]
+mode = "controlled"
+memory_reserve = "10G"       # left free for the desktop
+cpu_budget = 20
+vram_probe = "nvidia-smi"
+vram_reserve = "3.5G"
+
+[admission.pressure]
+desktop_io_full = 20.0
+```
 
 ```bash
 mlq submit --max-parallel-runs 3 -- python evaluate.py
@@ -60,7 +108,8 @@ mlq unpause
 Higher `--priority` values run first; the default is 0. Running jobs are not
 preempted. Time limits apply per attempt, excluding queue wait. Use `hold`,
 `release`, `retry`, `set-priority`, `set-max-parallel-runs`, and `set-time-limit`
-to adjust jobs. See `mlq <command> --help` for options.
+to adjust jobs, and `set-resources` for declarations. See `mlq <command> --help`
+for options.
 
 Commands that checkpoint and resume can opt into `--yield-signal SIGUSR1`.
 `mlq yield JOB --reason TEXT` asks them to checkpoint and exit 75, then requeues
@@ -100,7 +149,9 @@ systemctl --user start mlqd
 ```
 
 Without systemd, stop and restart the foreground daemon around installation.
-v0.3.0 uses protocol 8 and schema 10; back up the state directory before
+v0.3.0 uses protocol 8 and schema 10. Resource admission keeps protocol 8 and
+migrates to schema 11, so the previous daemon cannot open the database
+afterwards. Back up the state directory before
 upgrading if you need to roll back. `mlq daemon update` replaces the Python
 `contrib/mlq-update` script and takes over its systemd units; delete
 `~/.local/bin/mlq-update` if you installed it.
