@@ -1,57 +1,118 @@
 # Resource-aware admission: status
 
-Branch worktree `.worktrees/resources`. Nothing has been deployed: the live mlqd is untouched.
+The branch is in worktree `.worktrees/resources`, built on main. Nothing has been deployed.
 
 ## Built
-- Optional `--memory`, `--vram` and `--cpus` on submit, plus `mlq set-resources`. `--max-parallel-runs` now defaults to `auto`, and an explicit 1 means exclusive. All are stored in migration v11 (`jobs` columns, the `attempt_resources` table). The protocol stays at v8, and every new field is optional.
-- `[admission] mode = "count"` is the default and behaves exactly as before. `"controlled"` requires `[isolation] scopes = true`.
-- Pure controller (`src/controller.rs`):
-  - `ResourceFit` plugs into the existing `plan_pass`, so protection and backfill are unchanged.
-  - Pass-level gates: pressure (desktop-cgroup and jobs-slice PSI), the AIMD ramp window, and a legacy-lease fence.
-  - Headroom covers MemAvailable less the reserve less in-flight growth, the slice room, the CPU budget, and VRAM free less the reserve less unattributed growth.
-- Forecasts (`src/resources.rs`):
-  - Learned from history, looked up by exact command key, then similar key, then job name, then a default.
-  - Memory scales with the CPU grant actually given.
-  - A declaration never becomes the forecast: memory is a cap, VRAM is a floor hint, and CPUs are the grant.
-- Enforcement (`src/process/cgroup.rs`, `runner.rs`, `meter.rs`):
-  - Each attempt runs in a systemd scope (`mlq-<job>-<attempt>-<tok>.scope`) in the configured slice.
-  - The scope gets an AllowedCPUs cpuset and MemoryMax/High/SwapMax=0, through a gated fork: the command does not exec until it is verified inside the scope.
-  - Thread-pool env vars are set from the grant.
-  - The victim policy sets oom_score_adj to 800 while ramping and 300 once settled.
-- Liveness:
-  - The runner waits for an empty pgid and an empty scope: leftovers get SIGTERM, then `cgroup.kill`.
-  - Daemon-side orphan reconciliation and `recover resolve` also require an empty scope (`attempt_scope` in coordinator.rs).
-- Nested scopes (the ranker/cpujob case): descendants that escape into other cgroups, such as `systemd-run --scope`, are found by walking the /proc ppid tree.
-  - They are charged to the attempt: the whole cgroup if the job has it to itself, otherwise per-process RSS.
-  - They are listed in usage.escaped with a warning, and they are signalled on cancel.
-- Measurement:
-  - `usage.json` holds peaks, CPU saturation and OOM events.
-  - OOMs are classified as own-cap, external or CUDA.
-  - A contention OOM is requeued without spending an attempt (at most 3, with backoff).
-  - Over-declaration and overrun warnings appear in `mlq show`.
+- **Declarations**, all optional: `--memory` is a hard cap, `--cpus` is the grant (a cpuset), `--vram` bounds the cold guess, and `--stall-timeout` is a duration or `never`. They are set on submit or with `mlq set-resources`. `--max-parallel-runs` defaults to `auto`, and an explicit 1 means exclusive. Schema v11; the protocol stays at v8.
+- **Modes**: `[admission] mode = "count"` is the default and behaves exactly as before. `[isolation] scopes = true` adds scopes and measurement in either mode. `"controlled"` admits by measured headroom.
+- **Fit** (`src/controller.rs`):
+  - headroom is MemAvailable less the reserve, limited by the slice's room, less the running jobs' forecast growth; plus the CPU budget, and free VRAM less the reserve and unattributed growth;
+  - pass-level gates: PSI, the AIMD ramp window, and a legacy-lease fence;
+  - an idle queue waives only demand above 3/4 of capacity.
+- **Gap 1 is fixed.** A protected head holds its demand back from backfill, so a stream of small jobs cannot starve it. A head that could never fit (`exceeds_host`), or that only an idle queue admits (`needs_idle_queue`), is passed over instead of protected, so it blocks no one. Both are judged again every pass.
+- **Measured admission.** Memory and VRAM forecasts are measured peak plus margin, learned per command and scaled by the CPU grant. A VRAM declaration only bounds the cold guess: a job declared at 24 GiB that measured 10 is charged 11. A measured peak above the declaration wins, because the card cannot be capped.
+- **Stall kill.** An attempt in a scope is killed after `stall_timeout_ms` (15 min) or its `--stall-timeout` when all three hold: under 1% of a CPU, no output growth, and no SM use by its PIDs in `nvidia-smi pmon`.
+  - Before the kill, py-spy dumps each process into stderr.log. The leader names the runner as its Yama ptracer so the dump can attach.
+  - If nothing attaches, the leader gets SIGABRT for faulthandler.
+  - Then SIGTERM, and SIGKILL after the grace. The reason is recorded.
+- **Scopes.** Each attempt runs in a scope through a gated fork: the command runs only once it is verified inside the slice with the requested `memory.max` and `cpuset.cpus`. That includes AllowedCPUs, MemoryMax/High/SwapMax=0, thread env, and an oom_score_adj of 800 while ramping and 300 after. The lease is released only once the pgid and the scope are both empty; the runner, orphan reconciliation and `recover resolve` all check this.
+- **Nested scopes.** Escapes such as `systemd-run --scope` are found from scope members and the leader, then charged and signalled. This holds even when the leader itself moves out and the attempt scope is collected.
+- **OOMs** are classified as own-cap, external or CUDA. A contention OOM next to other leases is requeued without spending an attempt.
+- **Daemon children** (the VRAM probe, slice setup) now run correctly under mlqd's ignored SIGCHLD. Before this fix the probe never produced a reading.
 
 ## Tested
-- `cargo test --lib`: 194 pass, 1 ignored. They cover forecasts, similar keys, grant scaling, the cold VRAM default, the idle ceiling, foreign VRAM, gates, the window, the stale probe, scope args, cpu lists, escaped-descendant attribution, OOM kinds, probe parsing and config validation, plus a randomized oracle for the fit.
-- `cargo test --tests`: all green (194 lib, 61 e2e, 6 follow_output). Existing e2e behaviour is unchanged.
-- **Not yet written:** the e2e scope tests. These need the user bus and should be skipped without it:
-  - a controlled-mode cpuset, thread env and usage test;
-  - the nested `systemd-run --user --scope` attribution test the lead asked for;
-  - set-resources and auto max-parallel through the CLI.
-- clippy has not been run. No red team of the implementation yet.
+- 201 lib tests and 65 e2e tests pass; clippy is clean.
+- Mutation checks: removing the reservation hold fails 3 tests, and removing the passed-over rule fails 2.
+- The e2e tests on the real user bus, each with its own throwaway slice:
+  - cpuset, thread env, measured peak and the status controller line;
+  - a nested `systemd-run --user --scope` charged to the attempt;
+  - a hung Python killed with a py-spy stack, a busy job and an opted-out job left alone;
+  - declarations round-tripping through submit, set-resources and show.
+- The proposed host config was checked against the built mlqd with isolated state and a throwaway slice: the probe reads and the slice limits apply.
 
-## Codex blockers (MLQ-DESIGN.md)
-1. **An empty lease set bypasses the resource checks.** Fixed. An idle queue still applies the measured memory, slice and VRAM checks. Only demand above 3/4 of (total less reserve) is waived, along with the CPU budget, which the cpuset enforces anyway. Tests: `foreign_vram_use_holds_back_the_first_gpu_job_too` and the idle-head test.
-2. **An unknown command gets a zero-VRAM forecast.** Fixed. With a probe configured, a cold command forecasts `default_vram` (4G). Only a measured run teaches zero. A stale probe holds back jobs that need VRAM.
-3. **A scope can land outside the slice.** Fixed. `start_scope` now fails when the scope's cgroup is not under `/<slice>/`: it stops the unit, and the command never execs. It also reads back memory.max and cpuset.cpus and fails on a mismatch. Granted CPUs are intersected with the daemon's own affinity.
-- **Legacy gpuscope waiters hold leases and allocate later:** controlled mode refuses all starts (`legacy_drain`) while any leased attempt predates scopes.
+## Codex blockers
+1. **An empty lease set bypasses the resource checks.** Fixed. Only demand above the idle ceiling is waived; the measured checks always apply.
+2. **A cold command gets a zero-VRAM forecast.** Fixed. It gets `default_vram`, and only a measured run teaches 0.
+3. **A scope can land outside the slice.** Fixed. The launch fails, with readback of memory.max and cpuset.
 
-## Known gaps and next steps
-1. **Starvation:** the reservation protects the protected head's count slot only, not its memory. Small jobs can backfill past a large head that is waiting for memory forever. Fix: carry a resource reservation, so backfill may not consume the head's shortfall. See the TODO in `controller.rs`.
-2. Write the e2e tests above, including the nested-scope one, with a unique test slice and cleanup. Make `kill_leftover_work` in tests also `cgroup.kill` the exec.json cgroup.
-3. Run clippy and the full suite. Get a subagent red team of the implementation covering both over-admission and under-admission.
-4. Docs: ARCHITECTURE.md (revised goals and non-goals, the admission model, the nested-scope policy), README, and skills/queue-ml-jobs/SKILL.md.
-5. Not adopted from Codex yet: throughput-based window growth (useful work per busy second), GPU UUID binding, and dropping cwd from the exact command key.
-6. Rollout, for the lead to decide:
-   - stage 1 is count mode with scopes on, then controlled mode once the legacy wrappers drain;
-   - the updater waits for an idle DB, and rollback is impossible after v11;
-   - suggested host config: memory_reserve 8-10G, slice_memory_max about 44G, cpu_budget 20 (24 threads), vram_probe "nvidia-smi", vram_reserve about 3.5G.
+## Rollout (the lead decides; nothing deployed)
+`mlq daemon update` activates only once no job is queued, held, running or awaiting recovery, which a busy queue never reaches. A deploy today is therefore a manual swap with live runners. The design supports it: runners are detached, the unit has KillMode=process, the new daemon adopts the runners, old-format artifacts parse because every new field defaults, and the protocol stays at 8, so existing `mlq` clients keep working.
+
+1. **Build:**
+   ```
+   git -C ~/Documents/repositories/mlqueue merge --ff-only resources
+   cargo build --release --locked
+   ```
+2. **Stage 1: measure, without changing admission.** In `~/.config/mlqueue/config.toml`:
+   ```toml
+   version = 1
+   [isolation]
+   scopes = true
+   slice_memory_max = "44G"
+   default_memory_max = "24G"
+   stall_timeout_ms = 0        # until casmi's wrappers are gone (see below)
+   [admission]
+   vram_probe = "nvidia-smi"   # mode stays "count"
+   ```
+   Then stop the daemon, back up the database while it is stopped, install the new binaries and start it again:
+   ```
+   systemctl --user stop mlqd
+   sqlite3 ~/.local/state/mlqueue/mlqueue.db ".backup ~/.local/state/mlqueue/mlqueue.pre-v11.db"
+   install -m755 target/release/{mlq,mlqd} ~/.cargo/bin/
+   systemctl --user start mlqd
+   ```
+   Running jobs continue. Check `mlq status` and `mlq show <new job>`: the resources block should list the cpus and scope.
+   - Rollback is possible only before new attempts start: stop mlqd, restore the backup and the old binaries, start it.
+   - After v11, the old mlqd cannot open the database.
+3. **Drain the gpuscope waiters safely.**
+   - A gpuscope job waits inside an mlq lease at 0% CPU with no output, then allocates VRAM later against its own ledger. Neither its current use nor its history says what it will claim.
+   - Controlled mode starts nothing while any lease from before scopes is held (`legacy_drain`). The swap in step 2 is what makes old attempts "legacy".
+   - Attempts started in stage 1 that still wrap gpuscope or cpujob are not fenced.
+   - So enter stage 4 only after casmi's submit lines have dropped the wrappers (next section) and every job submitted before that has finished. Check that this prints nothing:
+     ```
+     mlq status --json | jq -r '.jobs[] | select(.state != "succeeded" and .state != "failed" and .state != "cancelled") | select(.args | join(" ") | test("gpuscope|cpujob")) | .id'
+     ```
+   - Keep `stall_timeout_ms = 0` until then. A waiting gpuscope looks exactly like a stall, and would be killed after 15 min.
+4. **Stage 2: controlled admission.** In the config:
+   ```toml
+   [isolation]
+   stall_timeout_ms = 900000
+   [admission]
+   mode = "controlled"
+   memory_reserve = "10G"
+   cpu_budget = 20             # of 24 threads
+   vram_probe = "nvidia-smi"
+   vram_reserve = "3.5G"
+   [admission.pressure]
+   desktop_io_full = 20.0      # app.slice idles at 3-7% io-full from cagentsd; the 5% default would hold starts
+   ```
+   Then `systemctl --user restart mlqd`; running jobs survive. Watch the `controller:` line in `mlq status`: headroom, CPUs, VRAM, window and gate.
+   - If the window stays at 1, or a gate stays closed, raise the PSI thresholds.
+   - To revert to count mode, change the mode back and restart.
+5. Host notes:
+   - systemd-oomd is inactive. The 44G slice cap and the per-attempt caps are the bound, with the victim order (ramping jobs at 800 die first).
+   - mlqd.service has its own MemoryMax of 20G. That limit no longer bounds jobs, which live in mlqueue.slice.
+
+## casmi migration (read only; for casmi to apply)
+- **cpujob → `mlq submit --memory <cap> --cpus <n>`.**
+  - The cpuset, the thread env (including `MLQ_CPUS`) and the cap come from mlq. casmi's `casmi_threads.pth` and `CASMI_THREADS` readers should fall back to `MLQ_CPUS`.
+  - The `--mem` declaration becomes optional, since the forecast is learned; keep it only as a cap.
+  - The CPU work done "outside the lease" (`scripts/ranker/queue.sh`, `scripts/ranker/lab.py` and `stage1_extra.py` stages, `scripts/omni/snap_submit.py --check`) becomes ordinary mlq jobs, using `--after-success` where a GPU fit waits on them.
+- **gpuscope → plain `mlq submit`, optionally with `--vram`.**
+  - Remove the wrapper prefix in `scripts/omni/snap_submit.py:302` and `scripts/ranker/queue.sh:56`.
+  - Drop the following, because mlq now handles each of them:
+    - `--max-parallel-runs 8`/`4`/`2`: leave the default `auto`;
+    - the DBUS env;
+    - the time-limit extension for the admission wait: mlq doesn't start a job until it fits;
+    - nested `systemd-run` scopes;
+    - `mlq-jobs.slice`.
+  - Also look at `scripts/e2s/coupling_submit.sh`, `scripts/fcp/*` and `src/casmi/studies/*`, which use `--max-parallel-runs N`.
+- Update AGENTS.md lines 89-109 to the skill's wording: submit the command, declare only what you know, and use `--stall-timeout never` for jobs that wait silently.
+- `scripts/chain_sf/rss.py` becomes `mlq show <job>`, which lists peaks against declarations along with the warnings.
+
+## Open
+- The implementation red team (over- and under-admission) is running. Its findings will be folded in before handover.
+- Not adopted from Codex:
+  - throughput-based window growth;
+  - GPU UUID binding (single-GPU host);
+  - dropping cwd from the exact key, which still fragments history across worktrees; the similar key and the job-name fallback cover part of that.
