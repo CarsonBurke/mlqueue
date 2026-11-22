@@ -2151,6 +2151,7 @@ impl Coordinator {
                     })
                 })
                 .collect(),
+            vram_never_fits: Vec::new(),
         });
         if let Some(reason) = trip {
             if adm.gate.as_ref().is_none_or(|(gate, _)| *gate != Blocker::PressureBackoff) {
@@ -2188,6 +2189,10 @@ impl Coordinator {
             .collect();
         let attempt_of: HashMap<JobId, AttemptId> = leases.iter().map(|(attempt, lease)| (lease.job_id, *attempt)).collect();
         let probe = ResourceFit::new(&host, &limits, &running, &demands, 0);
+        if let Some(view) = &mut adm.view {
+            view.vram_never_fits =
+                eligible.iter().filter_map(|candidate| probe.vram_never_fits(candidate.job_id)).collect();
+        }
         adm.fits_beside_parent = eligible
             .iter()
             .filter(|candidate| candidate.urgent)
@@ -2596,6 +2601,7 @@ fn lower_running_charge(
     lower(&mut forecast.memory_bytes, change.memory_bytes, "--memory")?;
     lower(&mut forecast.vram_bytes, change.vram_bytes, "--vram")?;
     forecast.memory_floor = forecast.memory_floor.min(forecast.memory_bytes);
+    forecast.vram_floor = forecast.vram_floor.min(forecast.vram_bytes);
     db::set_attempt_forecast(tx, attempt.id, &forecast)?;
     db::append_event(
         tx,

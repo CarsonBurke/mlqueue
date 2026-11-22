@@ -1394,6 +1394,18 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
                 .collect();
             writeln!(output, "held for growth: {}", jobs.join(", ")).unwrap();
         }
+        for short in &c.vram_never_fits {
+            writeln!(
+                output,
+                "warning: job {} can never run with current desktop VRAM use ({} {}, the card gives {} \
+                 once our jobs end)",
+                short.job,
+                if short.confirmed { "confirmed peak" } else { "charged" },
+                format_bytes(short.need),
+                format_bytes(short.drained),
+            )
+            .unwrap();
+        }
         for (job, full) in &c.at_memory_cap {
             writeln!(
                 output,
@@ -2666,6 +2678,36 @@ mod tests {
             shown.contains("held for growth: 23101 +6.0G (8.0G charged, 2.0G resident), 23100 +1.0G (3.0G charged, 2.0G resident)\n"),
             "{shown}"
         );
+    }
+
+    /// A job the drained card cannot hold waited behind exceeds_host with
+    /// no word of why waiting would not help.
+    #[test]
+    fn status_warns_of_a_job_the_drained_card_cannot_hold() {
+        let gib = 1u64 << 30;
+        let short = |job, need, confirmed| crate::controller::VramShort { job, need, drained: 21 * gib, confirmed };
+        let view = StatusView {
+            controller: Some(crate::protocol::ControllerView {
+                vram_never_fits: vec![short(23088, 22 * gib, true), short(23090, 24 * gib, false)],
+                ..Default::default()
+            }),
+            jobs: vec![],
+            active_leases: 0,
+            effective_limit: None,
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let shown = render_status(&view, false);
+        assert!(
+            shown.contains(
+                "warning: job 23088 can never run with current desktop VRAM use (confirmed peak 22.0G, \
+                 the card gives 21.0G once our jobs end)\n"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("job 23090 can never run with current desktop VRAM use (charged 24.0G,"), "{shown}");
     }
 
     #[test]

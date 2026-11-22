@@ -224,6 +224,12 @@ pub struct Forecast {
     /// 0 when not learned. An idle queue charges no less than this.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub memory_floor: u64,
+    /// The measured VRAM peak behind `vram_bytes`, without the margin; 0
+    /// unless a run that succeeded confirmed it. The margin is charged
+    /// only as far as the drained card holds it: a card cannot be capped,
+    /// but neither can the margin be found on a card that lacks it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vram_floor: u64,
     /// The CPU grant: quota, affinity width and thread-pool size.
     pub cpu_millis: u32,
     pub cpu_basis: Basis,
@@ -386,10 +392,8 @@ pub fn forecast(
         .iter()
         .filter(|sample| sample.succeeded && sample.vram_peak.is_some())
         .count();
-    let learned_vram = samples
-        .iter()
-        .filter_map(|sample| sample.vram_peak)
-        .max()
+    let vram_peak = samples.iter().filter_map(|sample| sample.vram_peak).max();
+    let learned_vram = vram_peak
         .map(|peak| scaled(peak, 1100))
         .map(|peak| match declared.vram_bytes {
             Some(declared) if vram_confirming == 0 => peak.max(declared),
@@ -399,6 +403,12 @@ pub fn forecast(
     // be capped, so the job will take that much again.
     let vram_bytes =
         learned_vram.unwrap_or_else(|| declared.vram_bytes.unwrap_or(policy.default_vram));
+    // Only where the margin is all that lifts the charge above the peak:
+    // a declaration still standing in for an unconfirmed peak is not cut.
+    let vram_floor = match vram_peak {
+        Some(peak) if vram_confirming > 0 && vram_bytes <= scaled(peak, 1100) => peak.min(vram_bytes),
+        _ => 0,
+    };
 
     // Tiny: what it can take is known to be small, not guessed. Memory is
     // bounded by its own cap or by a run that confirmed it, and VRAM is
@@ -414,6 +424,7 @@ pub fn forecast(
         memory_basis,
         memory_floor: memory_floor.min(memory_bytes),
         vram_bytes,
+        vram_floor,
         cpu_millis,
         cpu_basis,
         // Zero: the run did not finish, so its wall says nothing.
@@ -966,7 +977,13 @@ mod tests {
         let real = Sample { vram_peak: Some(10 * GIB), resident_peak: 3 * GIB, ..done };
         let f = forecast(&declared, &[real], &[], &policy);
         assert_eq!(f.vram_bytes, 11 * GIB);
+        assert_eq!(f.vram_floor, 10 * GIB);
         assert_eq!(f.memory_bytes, 15 * GIB / 4);
+        // A declaration standing in for a low peak has no floor to cut to.
+        assert_eq!(one.vram_floor, 0);
+        // Nor does an unconfirmed peak.
+        let failed = Sample { succeeded: false, ..real };
+        assert_eq!(forecast(&Declared::default(), &[failed], &[], &policy).vram_floor, 0);
         // No declaration, no floor.
         assert_eq!(forecast(&Declared::default(), &[early], &[], &policy).vram_bytes, 0);
     }

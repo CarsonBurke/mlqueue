@@ -403,7 +403,15 @@ On an idle queue the CPU budget is waived, and memory is charged down to the
 measured peak when only the margin above it does not fit, never below it:
 below, the job would come out of the desktop's reserve. VRAM is charged at
 most the card less twice its reserve, so a trainer learned at nearly the
-whole card runs once foreign use is within the reserve.
+whole card runs once foreign use is within the reserve. A peak a succeeded
+run confirmed is charged its margin only as far as the drained card holds
+it, min(peak × 1.1, max(peak, drained)), where drained is free VRAM less the
+reserve with every attempt of ours ended: with the desktop holding a few
+GiB, the margin alone had passed over for good a job whose peak fit. A
+declaration, or one standing in for a peak too low to trust, is not cut.
+Whatever still exceeds the drained card (a confirmed peak, a declaration)
+can never start until foreign use shrinks, and `mlq status` says so:
+"warning: job N can never run with current desktop VRAM use".
 
 **EASY backfill.** The head that does not fit is protected. Its shadow start
 is when, releasing running attempts in order of their end, enough is free

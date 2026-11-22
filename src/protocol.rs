@@ -495,6 +495,10 @@ pub struct ControllerView {
     /// room held for its growth, which the headroom already subtracts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_charges: Vec<MemoryCharge>,
+    /// Queued jobs whose VRAM need exceeds what the card gives once every
+    /// job of ours ends: they wait on the desktop, not on the queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vram_never_fits: Vec<crate::controller::VramShort>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

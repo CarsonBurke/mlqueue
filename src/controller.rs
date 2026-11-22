@@ -35,6 +35,10 @@ pub struct Demand {
     /// The measured peak under `memory`'s margin; 0 if none was learned.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub memory_floor: u64,
+    /// The confirmed VRAM peak under `vram`'s margin; 0 if none
+    /// (`Forecast::vram_floor`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vram_floor: u64,
     /// Forecast wall time, from runs of the same argv.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u64>,
@@ -345,6 +349,18 @@ pub struct ResourceFit<'a> {
     pub waits: BTreeMap<JobId, Blocker>,
 }
 
+/// A job whose VRAM need exceeds the drained card (`vram_never_fits`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VramShort {
+    pub job: JobId,
+    /// Its confirmed peak, or its charge when it has none.
+    pub need: u64,
+    /// Free VRAM less the reserve, with every attempt of ours ended.
+    pub drained: u64,
+    pub confirmed: bool,
+}
+
 /// What one running attempt gives back when it ends.
 #[derive(Debug, Clone, Copy)]
 struct Release {
@@ -475,6 +491,22 @@ impl<'a> ResourceFit<'a> {
                 || self.drained_vram.is_none_or(|free| i128::from(demand.vram) <= free - vram))
     }
 
+    /// Whether `job`'s VRAM charge exceeds what the card gives with every
+    /// attempt of ours ended: it can never start until foreign use (the
+    /// desktop's) shrinks. The need is its confirmed peak if it has one,
+    /// else its charge (a declaration or default).
+    pub fn vram_never_fits(&self, job: JobId) -> Option<VramShort> {
+        let drained = self.drained_vram.filter(|_| self.vram_probed)?;
+        let demand = self.demand(job);
+        let charged = self.charged(job, true).vram;
+        (charged > 0 && i128::from(charged) > drained).then(|| VramShort {
+            job,
+            need: if demand.vram_floor > 0 { demand.vram_floor } else { charged },
+            drained: u64::try_from(drained.max(0)).unwrap_or(0),
+            confirmed: demand.vram_floor > 0,
+        })
+    }
+
     fn demand(&self, job: JobId) -> Demand {
         self.demands.get(&job).copied().unwrap_or_default()
     }
@@ -498,7 +530,11 @@ impl<'a> ResourceFit<'a> {
 
 impl ResourceFit<'_> {
     /// What `job` is charged. VRAM is charged at most the card less twice
-    /// its reserve. On an idle queue (or judged as one, for protection),
+    /// its reserve, and a confirmed peak's margin only as far as the
+    /// drained card holds it: min(peak x 1.1, max(peak, drained)). With
+    /// the desktop holding a few GiB, the margin alone otherwise passed a
+    /// job whose peak fit over for good. A declaration is not cut: it is
+    /// what the job asked for. On an idle queue (or judged as one, for protection),
     /// memory is charged down to the measured peak if the margin above it
     /// is what does not fit, but never below it: below the peak the job
     /// would come out of the desktop's reserve. The CPU budget is waived
@@ -507,6 +543,12 @@ impl ResourceFit<'_> {
         let mut demand = self.demand(job);
         if let Some(cap) = self.vram_cap {
             demand.vram = demand.vram.min(cap);
+        }
+        if demand.vram_floor > 0
+            && let Some(drained) = self.drained_vram
+        {
+            let drained = u64::try_from(drained.max(0)).unwrap_or(u64::MAX);
+            demand.vram = demand.vram.min(demand.vram_floor.max(drained));
         }
         if idle {
             let drained = u64::try_from(self.drained_memory.max(0)).unwrap_or(u64::MAX);
@@ -735,6 +777,7 @@ mod tests {
             vram: 0,
             cpu_millis: cpus * 1000,
             memory_floor: 0,
+            vram_floor: 0,
             wall_ms: None,
             tiny: false,
             late_peak: false,
@@ -850,6 +893,7 @@ mod tests {
             vram: 10 * GIB,
             cpu_millis: 1000,
             memory_floor: 0,
+            vram_floor: 0,
             wall_ms: None,
             tiny: false,
             late_peak: false,
@@ -952,6 +996,7 @@ mod tests {
             vram: vram_gib * GIB,
             cpu_millis: 1000,
             memory_floor: 0,
+            vram_floor: 0,
             wall_ms: None,
             tiny: false,
             late_peak: false,
@@ -1018,6 +1063,7 @@ mod tests {
             vram: 8 * GIB,
             cpu_millis: 1000,
             memory_floor: 0,
+            vram_floor: 0,
             wall_ms: None,
             tiny: false,
             late_peak: false,
@@ -1584,6 +1630,59 @@ mod redteam {
         // Foreign use beyond the reserve still holds it back.
         let mut fit = ResourceFit::new(&gpu_host(28 * GIB), &limits(), &[], &demands, 4);
         assert!(starts(&plan_pass_with(&[], &[cand(1)], None, &mut fit)).is_empty());
+    }
+
+    /// A trainer confirmed at 22 GiB is forecast 24.2 with the margin. With
+    /// the desktop holding 5 of the 32 GiB card, the drained card gives 24
+    /// past the reserve: the margin alone passed it over for good, and it
+    /// waited silently. It is charged what the card gives, down to its peak.
+    #[test]
+    fn a_confirmed_vram_peak_is_charged_its_margin_only_as_far_as_the_card_holds_it() {
+        let policy = ForecastPolicy::default();
+        let confirmed = resources::Sample {
+            resident_peak: 4 * GIB,
+            vram_peak: Some(22 * GIB),
+            cpu_peak_millis: 3000,
+            cpu_granted_millis: 4000,
+            wall_ms: 600_000,
+            succeeded: true,
+            confirms: true,
+            ..resources::Sample::default()
+        };
+        let f = resources::forecast(&Declared::default(), &[confirmed], &[], &policy);
+        assert_eq!((f.vram_bytes, f.vram_floor), ((22 * GIB * 11).div_ceil(10), 22 * GIB));
+        let trainer = Demand { memory: 8 * GIB, vram: f.vram_bytes, vram_floor: f.vram_floor, cpu_millis: 4000, ..Demand::default() };
+        let declared = Demand { vram_floor: 0, ..trainer };
+        let demands = BTreeMap::from([(1, trainer), (2, declared)]);
+
+        let mut fit = ResourceFit::new(&gpu_host(27 * GIB), &limits(), &[], &demands, 4);
+        assert_eq!(fit.vram_never_fits(1), None);
+        let outcome = plan_pass_with(&[], &[cand(1)], None, &mut fit);
+        assert_eq!(starts(&outcome), vec![1]);
+        // Charged the 24 the card gives, not 24.2: nothing else fits beside.
+        assert_eq!(fit.charged(1, false).vram, 24 * GIB);
+        // A declaration is what the job asked for: not cut, and flagged.
+        let mut fit = ResourceFit::new(&gpu_host(27 * GIB), &limits(), &[], &demands, 4);
+        assert!(starts(&plan_pass_with(&[], &[cand(2)], None, &mut fit)).is_empty());
+        assert_eq!(fit.waits[&2], Blocker::ExceedsHost);
+        assert_eq!(
+            fit.vram_never_fits(2),
+            Some(VramShort { job: 2, need: f.vram_bytes, drained: 24 * GIB, confirmed: false })
+        );
+
+        // A card that cannot hold the peak itself: flagged, not silent.
+        let mut fit = ResourceFit::new(&gpu_host(24 * GIB + GIB / 2), &limits(), &[], &demands, 4);
+        assert!(starts(&plan_pass_with(&[], &[cand(1)], None, &mut fit)).is_empty());
+        assert_eq!(fit.waits[&1], Blocker::ExceedsHost);
+        assert_eq!(
+            fit.vram_never_fits(1),
+            Some(VramShort { job: 1, need: 22 * GIB, drained: 21 * GIB + GIB / 2, confirmed: true })
+        );
+
+        // Our own job holding the card is no reason to warn: it drains.
+        let ours = run(50, trainer, 4 * GIB, Some(22 * GIB));
+        let fit = ResourceFit::new(&gpu_host(5 * GIB), &limits(), &[ours], &demands, 4);
+        assert_eq!(fit.vram_never_fits(1), None);
     }
 
     /// Second pass, B-b: a job that peaked at 40 GiB, forecast 50 with the
