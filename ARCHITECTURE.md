@@ -243,15 +243,25 @@ flag values, but keeps batch sizes and worker counts.
   or by half of proportional from a single grant, and never by more than
   proportional: weights and datasets do not grow with workers, and a
   saturated job's doubling grant must not compound its memory forecast.
-- **CPU:** the largest peak of runs that did not use their whole grant on
-  average, rounded up. A run that did (saturated) only says the job wanted
-  more: unless a run at a larger grant was unsaturated, the grant is at least
-  twice the saturated one and at least the cold default, so a grant the job
-  was starved at never sizes the next one down. Clamped to `max_job_cpus`;
-  `--cpus` replaces it. A single-threaded job settles at one CPU.
-- **Unconfirmed runs:** a learned memory or VRAM value below 25% of the
-  job's declaration, from fewer than two runs, is charged at least 40% of
-  the declaration (as casmi's cpujob floor does) until a second run agrees.
+- **CPU:** the largest peak of runs the grant did not bound, rounded up. A
+  run it did bound (starved: it used 80% of the grant on average, or peaked
+  at 95% of it, as GPU jobs pinned at their grant do while averaging less)
+  only says the job wanted more. Unless a run at a larger grant was not
+  starved, the grant is at least twice the starved one and at least the cold
+  default, so a grant the job was starved at never sizes the next one down.
+  Memory is scaled to the doubled grant only, not to the default floor.
+  Clamped to `max_job_cpus`; `--cpus` replaces it. A single-threaded job
+  settles at one CPU, but once five runs at one CPU push the unconstrained
+  run out of the history window, the next gets the default again: one
+  over-grant every sixth run.
+- **Confirmation:** runs that succeeded, or were killed at their own memory
+  cap, confirm what they measured. Other learnable runs (failed past the
+  ramp) count, but don't confirm. A learned memory or VRAM value below 25%
+  of the declaration is charged at least 40% of it (as casmi's cpujob floor
+  does) until two runs confirm it, and VRAM is charged its whole declaration
+  until one does: the card cannot be capped. A run cut short by contention
+  (a CUDA OOM, the slice or host out of memory) is a lower bound: charged no
+  less than the declaration, and never a confirmation.
 - **VRAM:** the largest measured peak × 1.1, above or below the
   declaration: a job declared at 24 GiB that used 10 is charged 11, and one
   that used more than declared is charged that, since the card cannot be
@@ -261,8 +271,9 @@ flag values, but keeps batch sizes and worker counts.
 - **Which runs teach:** a sample is trusted over a declaration, so a wrong
   one is worse than none. Learned: runs that succeeded, and failed runs past
   the ramp (`ramp_ms`). Never learned: cancels, stall kills, and any run
-  that averaged under 5% of a CPU over its wall, which was mostly waiting.
-  An OOM always teaches its peak. On 2026-11-22, wrapper waiters cancelled
+  that averaged under 5% of a CPU over its wall without touching the GPU,
+  which was mostly waiting. An OOM always teaches its peak, as a lower bound
+  unless it was at the job's own cap. On 2026-11-22, wrapper waiters cancelled
   after ten minutes had taught their command 40 MB, no VRAM and a tenth of
   a CPU; the resubmits, declared at 24G of VRAM, were charged none, started
   beside two trainers, and hit CUDA OOM. The daemon forgets such samples
@@ -321,12 +332,14 @@ Before any fit, a pass starts nothing when any of these holds:
 - **pressure:** PSI avg10 crossed its threshold on the desktop cgroups
   (`session.slice`, `app.slice`), or jobs memory-full did. Host-wide PSI is
   not used, because jobs throttling at their own limits inflate it. For the
-  same reason, jobs memory-full is the worst attempt scope that is not at
-  its own limit. A scope is at its limit when it is within 5% of its
-  memory.high or memory.max, or when its memory.events high or max count
-  climbed since the last reading; either is held for 30 s while avg10
-  decays. The slice's own memory-full counts only when the slice is within
-  5% of its MemoryMax, where every job reclaims. On 2026-11-22, one job
+  same reason, jobs memory-full is the worst child of the slice that is not
+  an attempt scope at its own limit. A scope is at its limit when its
+  resident memory (page cache excluded) is within 5% of its memory.high or
+  memory.max, or when its memory.events high or max count climbed since the
+  last reading; either is held for 30 s while avg10 decays. While the host
+  is at or below `memory_reserve`, or the slice's resident use is within 5%
+  of its MemoryMax, every job reclaims whatever its limit, so all children
+  and the slice's own memory-full count. On 2026-11-22, one job
   thrashing at an under-declared 3G cap pushed the slice to 75-91% full and
   held every start while the host had 25 GB free. `mlq status` names such
   jobs: `job N is thrashing at its memory cap (memory full X%): raise
