@@ -15,6 +15,9 @@ mlq follow JOB
 Submission returns a job ID. Report it so the work can be found later.
 `follow` waits for the outcome and exits with its status. Its default 55-minute
 timeout exits 124 without stopping the job; reattach rather than resubmit.
+It rides out daemon restarts. Exit 200 means mlqd stayed unreachable for 5
+minutes, not that the job failed: the job may still be running, so reattach
+once mlqd is back.
 
 Submit the command itself. Don't wrap it in your own resource ledger,
 lock or GPU wrapper: a wrapper that waits inside a job holds the job's slot

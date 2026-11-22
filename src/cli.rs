@@ -109,6 +109,8 @@ enum Command {
     },
     /// Subscribe until terminal, printing only the final outcome by default.
     /// Exit with the command's outcome (or 128+signal), or 124 on --timeout.
+    /// Reconnects across daemon restarts; exits 200 if mlqd stays unreachable
+    /// past --reconnect-timeout.
     Follow(crate::follow::FollowArgs),
     /// Cancel a job. Running work receives SIGTERM; --force escalates to
     /// SIGKILL after the configured grace period.

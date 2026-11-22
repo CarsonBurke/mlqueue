@@ -172,6 +172,12 @@ impl JobSubscription {
         })
     }
 
+    /// The durable event id this subscription has delivered through. A new
+    /// subscription opened `after` it neither repeats nor skips an event.
+    pub fn cursor(&self) -> Option<i64> {
+        self.cursor
+    }
+
     /// Keep this future pinned across timer/select ticks: cancelling a frame
     /// read partway through would discard its partial framing state.
     pub async fn next(&mut self) -> Result<JobUpdateView, ClientError> {
