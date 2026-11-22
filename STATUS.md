@@ -79,7 +79,8 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
 - **PSI gate (a08d2ba, bc04db3):**
   - 23035, thrashing at its own 3G cap, pushed the slice's memory full to 75-91% and held all starts with 25 GB free.
   - Jobs memory-full is now the worst child of the slice that isn't an attempt scope at its own limit. At its limit: resident memory within 5% of high or max, or climbing memory.events; held 30 s.
-  - Squeezed (host at or below memory_reserve, or slice resident within 5% of its cap): everything counts, including the slice's PSI.
+  - Squeezed (host within memory_reserve × 1.5, or slice resident within 5% of its cap): everything counts, including the slice's PSI.
+  - Not squeezed, scope pressure counts only beside a scope at its own limit (H). 23122 at 11-21% full, half its 5G cap, 24 GB available, nothing at a limit, had held every start on its own mmap refaults.
   - Page cache alone never marks a scope or the slice.
   - `mlq status` names thrashing jobs: "raise --memory".
 - **Window (after beef283):**
@@ -95,7 +96,8 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
 - **CPU on measured use (F):**
   - The GPU sat at 13% with nine GPU jobs queued. Grants read 20/20 while use was about 15 of 24, because GPU jobs average 0.2-1.4 CPUs on 4-CPU grants.
   - After its ramp, a running attempt is charged its busiest 15 s span of the last five minutes × 1.25, at most its grant. Grants are capped at 2 × online CPUs (`cpu_overcommit`).
-  - Runs starved on a shared cpuset keep their grant.
+  - Runs starved on a cpuset shared for at least half its cpuset-time keep their grant; any lesser overlap is still learned as starved.
+  - The rate counts only once its readings cover the five-minute window (or the whole run); after a restart, a sampling gap or a stale usage file, the grant is charged until then.
   - Cold GPU jobs get 2 CPUs.
   - The similar key masks hex digests and the cwd. casmi's per-submission `.snap/<hash>` had kept 41 of the last day's 66 attempts on defaults. Jobs are re-keyed at daemon start.
   - Status reads `CPUs 6.25/22 in use (granted 18/48)`.

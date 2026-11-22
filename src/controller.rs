@@ -157,18 +157,27 @@ pub struct ScopePressure {
 /// gate. A job thrashing at its own `--memory` cap stalls itself, and the
 /// slice's PSI with it: one under-declared job read as the whole queue
 /// short of memory and held every start while the host had 25 GB free.
-/// So while memory is plentiful (`squeezed` false: the host above its
-/// reserve and the slice's resident use under its cap) it is the worst
-/// child its own limit does not explain. Squeezed, every job reclaims
-/// whatever its limit, and the slice's own PSI counts again.
+/// A job well under its cap stalls on memory too, refaulting its own mmap'd
+/// files or compacting: 23122 read 11-21% full at half its cap with 24 GB
+/// available, and held every start for it. Neither is a shortage more
+/// starts would deepen. So while memory is plentiful (`squeezed` false: the
+/// host clear of its reserve and the slice's resident use under its cap)
+/// scope pressure counts only beside a scope at its own limit, and then
+/// only from the scopes that limit does not explain. Squeezed, every job
+/// reclaims whatever its limit, and the slice's own PSI counts again.
 pub fn jobs_memory_full(slice_full: u32, squeezed: bool, scopes: &[ScopePressure]) -> u32 {
+    if squeezed {
+        return scopes.iter().map(|scope| scope.memory_full).fold(slice_full, u32::max);
+    }
+    if !scopes.iter().any(|scope| scope.at_own_limit) {
+        return 0;
+    }
     scopes
         .iter()
-        .filter(|scope| squeezed || !scope.at_own_limit)
+        .filter(|scope| !scope.at_own_limit)
         .map(|scope| scope.memory_full)
         .max()
         .unwrap_or(0)
-        .max(if squeezed { slice_full } else { 0 })
 }
 
 /// Which pressure threshold tripped, for status and logs.

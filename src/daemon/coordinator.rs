@@ -1968,7 +1968,9 @@ impl Coordinator {
                 continue;
             };
             let usage = admission::usage(paths, *attempt_id);
-            let cpu_rate = usage.as_ref().and_then(|usage| adm.cpu_rate(*attempt_id, usage));
+            let cpu_rate = usage
+                .as_ref()
+                .and_then(|usage| adm.cpu_rate(*attempt_id, usage, row.command_started_at, now));
             // An attempt the probe could not have seen yet holds its whole
             // VRAM forecast.
             let vram = row

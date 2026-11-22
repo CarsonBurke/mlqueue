@@ -335,9 +335,16 @@ budget counts measured use.
     really use the budget.
   - Overlap is at most `cpu_overcommit`-deep on average.
   - The desktop's CPU PSI gate is unchanged.
-  - A run that waited for CPUs on a cpuset another attempt shared is
+  - A run that waited for CPUs on a cpuset other attempts shared for at
+    least half its cpuset-time (CPUs in common times time both ran) is
     learned as contended, not starved. It keeps its grant, since doubling
-    on a neighbour's load would grow overlap without end.
+    on a neighbour's load would grow overlap without end. Any overlap at
+    all would have switched starvation learning off under overcommit.
+  - The rate is trusted only once its readings cover the five-minute
+    window (or the whole run, if shorter). After a daemon restart, a gap
+    in sampling (paused, blocked) or a stale usage file, the attempt is
+    charged its grant until they do, so one quiet span cannot charge every
+    running job a quarter CPU at once.
   - `cpu_overcommit = 1` keeps grants from overlapping, and `cpu_budget`
     still bounds use.
 - **Not chosen:**
@@ -389,9 +396,14 @@ Before any fit, a pass starts nothing when any of these holds:
   resident memory (page cache excluded) is within 5% of its memory.high or
   memory.max, or when its memory.events high or max count climbed since the
   last reading; either is held for 30 s while avg10 decays. While the host
-  is at or below `memory_reserve`, or the slice's resident use is within 5%
-  of its MemoryMax, every job reclaims whatever its limit, so all children
-  and the slice's own memory-full count. On 2026-11-22, one job
+  is short (`MemAvailable` within half of `memory_reserve` above it), or
+  the slice's resident use is within 5% of its MemoryMax, every job
+  reclaims whatever its limit, so all children and the slice's own
+  memory-full count. Otherwise a scope's pressure counts only beside a
+  scope at its own limit: a job well under its cap stalls on its own
+  refaults (mmap'd files) or compaction, which more starts don't deepen.
+  23122 read 11-21% full at half its 5G cap with 24 GB available and no
+  scope at a limit, and held every start. On 2026-11-22, one job
   thrashing at an under-declared 3G cap pushed the slice to 75-91% full and
   held every start while the host had 25 GB free. `mlq status` names such
   jobs: `job N is thrashing at its memory cap (memory full X%): raise

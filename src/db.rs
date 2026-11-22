@@ -932,7 +932,15 @@ pub fn rekey_similar(conn: &mut Connection) -> Result<usize> {
     Ok(changed)
 }
 
-/// Whether another attempt's cpuset overlapped this one's while both ran.
+/// How much of a run's cpuset-time another attempt must have shared for
+/// its waits to be put down to neighbours rather than its own grant. With
+/// grants overcommitted, cpusets overlap most of the time somewhere; one
+/// neighbour on one CPU for a minute cannot explain a run that waited on
+/// all of them throughout.
+const SHARED_PERCENT: u128 = 50;
+
+/// Whether other attempts shared at least [`SHARED_PERCENT`] of this
+/// one's cpuset-time (CPUs in common, times how long both ran), up to `now`.
 fn cpus_shared(conn: &Connection, attempt: AttemptId, now: i64) -> Result<bool> {
     let own: Option<(Option<String>, Option<i64>)> = conn
         .query_row(
@@ -949,21 +957,28 @@ fn cpus_shared(conn: &Connection, attempt: AttemptId, now: i64) -> Result<bool> 
         return Ok(false);
     };
     let own: BTreeSet<u32> = own.into_iter().collect();
+    let capacity = own.len() as u128 * u128::try_from(now.saturating_sub(started)).unwrap_or(0);
+    if capacity == 0 {
+        return Ok(false);
+    }
     let mut stmt = conn.prepare_cached(
-        "SELECT r.cpus FROM attempt_resources r JOIN attempts a ON a.id = r.attempt_id \
+        "SELECT r.cpus, a.command_started_at, MIN(COALESCE(a.finished_at, ?2), ?2) \
+         FROM attempt_resources r JOIN attempts a ON a.id = r.attempt_id \
          WHERE r.attempt_id != ?1 AND r.cpus IS NOT NULL AND a.command_started_at IS NOT NULL \
            AND a.command_started_at < ?2 AND COALESCE(a.finished_at, ?2) > ?3",
     )?;
-    let others = stmt.query_map(params![attempt, now, started], |row| row.get::<_, String>(0))?;
+    let others = stmt.query_map(params![attempt, now, started], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+    })?;
+    let mut shared: u128 = 0;
     for other in others {
-        let other = other?;
-        if crate::process::cgroup::parse_cpu_list(&other)
-            .is_some_and(|cpus| cpus.iter().any(|cpu| own.contains(cpu)))
-        {
-            return Ok(true);
-        }
+        let (cpus, from, to) = other?;
+        let common = crate::process::cgroup::parse_cpu_list(&cpus)
+            .map_or(0, |cpus| cpus.iter().filter(|cpu| own.contains(cpu)).count());
+        let overlap = to.min(now).saturating_sub(from.max(started)).max(0);
+        shared += common as u128 * u128::try_from(overlap).unwrap_or(0);
     }
-    Ok(false)
+    Ok(shared * 100 >= capacity * SHARED_PERCENT)
 }
 
 /// Forget samples the learning rule refuses (see `admission::learnable`
@@ -2000,6 +2015,9 @@ mod tests {
         let (job, attempt) = start("a", "0-3");
         let (_, _) = start("b", "2-5");
         let (alone_job, alone) = start("c", "8-11");
+        // One neighbour CPU of four is not enough to explain the waits.
+        let (_, _) = start("d", "16");
+        let (brushed_job, brushed) = start("e", "16-19");
         let starved = Usage {
             cpu_peak_millis: 2500,
             cpu_granted_millis: 4000,
@@ -2021,6 +2039,8 @@ mod tests {
         assert_eq!(stored(attempt), (false, 4000), "shared: neither starved nor shrunk");
         set_attempt_usage(&conn, alone, alone_job, &starved, None, None, true, true, 200_000).unwrap();
         assert_eq!(stored(alone), (true, 2500), "alone: starved by its grant");
+        set_attempt_usage(&conn, brushed, brushed_job, &starved, None, None, true, true, 200_000).unwrap();
+        assert_eq!(stored(brushed), (true, 2500), "a quarter shared: starved by its grant");
     }
 
     fn resources_forecast() -> Forecast {
