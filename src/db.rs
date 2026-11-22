@@ -1418,7 +1418,8 @@ pub fn eligible_candidates_with(
          AND NOT EXISTS (SELECT 1 FROM jobs s \
            WHERE s.state IN ('queued','starting','running') AND s.id <> j.id \
              AND json_extract(s.env, '$.MLQ_PARENT_JOB') = json_extract(j.env, '$.MLQ_PARENT_JOB') \
-             AND (s.state <> 'queued' OR s.id < j.id)) \
+             AND (s.state <> 'queued' OR (s.id < j.id AND s.ready_seq IS NOT NULL \
+               AND (s.retry_not_before IS NULL OR s.retry_not_before <= ?1)))) \
          FROM jobs j
          WHERE j.state = 'queued'
            AND j.ready_seq IS NOT NULL

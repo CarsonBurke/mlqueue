@@ -192,24 +192,33 @@ environment as `MLQ_PARENT_JOB`. That needs no schema change, and the child
 can read it. The daemon keeps the parent only while that job is starting or
 running.
 - **Priority:** the child ranks at least as high as its parent.
-- **Reservations:** while its parent runs, the parent's oldest queued child
-  is *urgent*, as long as no other child of it is starting or running. It
-  may start past any reservation regardless of priority, cutoff or a
-  consumed bypass, and the fit doesn't hold it out of the protected job's
-  shadow. One child at a time keeps EASY's bound: a sweep driver's two
+- **Reservations:** while its parent runs, the parent's oldest eligible
+  queued child (ready, not backing off before a retry) is *urgent*, as long
+  as no other child of it is starting or running. It may start past any
+  reservation of no higher priority than its own, regardless of cutoff or a
+  consumed bypass, and the fit doesn't hold it out of that protected job's
+  shadow. A higher-priority protected job holds it like any backfill, or
+  one driver's serial children could starve it for the driver's whole
+  life. One child at a time keeps EASY's bound: a sweep driver's two
   hundred children would otherwise refill the protected job's room for as
   long as the driver lives. Its parent
   already holds more than the protected job could gain by waiting, and can't
   progress without it. That is a priority inversion the reservation would
   otherwise cause: np-rank held 13G and 6 CPUs for 17 min while its GPU
   child queued behind a backfill window.
-- **Stalls:** a job with a starting or running child, or an urgent queued
-  child that could start beside it, is never offered to the stall
-  detector. "Beside it" means every other attempt of ours ended and the
-  parent still holding what it holds, in memory, CPU and VRAM (count mode:
-  both run-count limits allow two). A child that can never fit beside its
-  parent waits on the parent's end, and the parent on the child: the stall
-  detector still breaks that cycle.
+- **Stalls:** these parents are never offered to the stall detector:
+  - a parent whose starting or running child is a leaf (no live child of
+    its own): it waits on work that runs;
+  - of the parents whose urgent child could start beside them, only the
+    highest ranked (priority, then age). "Beside" means every other attempt
+    of ours ended, while the parent and its live ancestors keep what they
+    hold, in memory, CPU and VRAM (count mode: their run-count limits allow
+    one more);
+  - every ancestor of an exempt parent.
+  Exempting two waiting parents could deadlock: each child would need the
+  room the other parent holds. So could a driver, sub-driver and worker
+  if the driver were drained. A child that can never fit beside its
+  lineage leaves the lineage to the detector, which breaks the cycle.
 - **Shown:** `mlq show` lists `parent` and `children`.
 - **Lending (a note, not built):**
   - CPU is lent already: an idle parent's measured use is about 0, so it's

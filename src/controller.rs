@@ -358,6 +358,9 @@ struct Release {
 #[derive(Debug, Clone, Copy)]
 struct Shadow {
     job: JobId,
+    /// The protected job's priority: an urgent child of lower priority is
+    /// held to its shadow like any other backfill.
+    priority: i64,
     start: Option<i64>,
     memory: i128,
     cpu: i64,
@@ -443,22 +446,26 @@ impl<'a> ResourceFit<'a> {
         self
     }
 
-    /// Whether `job` could ever start while the attempt `parent` still
-    /// runs: every other attempt of ours ended, the parent holding what it
-    /// holds or is forecast to. A child that cannot fit beside its parent
-    /// waits on the parent's end, and a parent waiting on that child waits
-    /// forever.
-    pub fn fits_beside(&self, job: JobId, parent: AttemptId) -> bool {
-        let Some(held) = self.releases.iter().find(|release| release.attempt_id == parent) else {
-            return true;
-        };
+    /// Whether `job` could ever start while the attempts in `held` (its
+    /// parent and the parent's own waiting ancestors) still run: every
+    /// other attempt of ours ended, those holding what they hold or are
+    /// forecast to. A child that cannot fit beside its parent waits on the
+    /// parent's end, and a parent waiting on that child waits forever.
+    pub fn fits_beside(&self, job: JobId, held: &[AttemptId]) -> bool {
+        let (mut memory, mut cpu, mut grants, mut vram) = (0i128, 0i64, 0i64, 0i128);
+        for release in self.releases.iter().filter(|release| held.contains(&release.attempt_id)) {
+            memory += release.memory;
+            cpu += release.cpu;
+            grants += release.grants;
+            vram += release.vram;
+        }
         let demand = self.charged(job, false);
         demand.memory <= self.memory_ceiling
-            && i128::from(demand.memory) <= self.drained_memory - held.memory
-            && i64::from(demand.cpu_millis) <= (self.drained_cpu - held.cpu).min(self.drained_grants - held.grants)
+            && i128::from(demand.memory) <= self.drained_memory - memory
+            && i64::from(demand.cpu_millis) <= (self.drained_cpu - cpu).min(self.drained_grants - grants)
             && (demand.vram == 0
                 || !self.vram_probed
-                || self.drained_vram.is_none_or(|free| i128::from(demand.vram) <= free - held.vram))
+                || self.drained_vram.is_none_or(|free| i128::from(demand.vram) <= free - vram))
     }
 
     fn demand(&self, job: JobId) -> Demand {
@@ -540,11 +547,11 @@ impl Fit for ResourceFit<'_> {
         // Backfill beside the protected job ends before it is forecast to
         // start or fits in what is left over once it does, so it never
         // takes the room the protected job's start depends on.
-        // A child its running parent waits on is never held for the
-        // protected job: the parent holds more than the child needs.
+        // A child its running parent waits on is not held for a protected
+        // job of no higher priority: the parent can't progress without it.
         if blocker.is_none()
-            && !candidate.urgent
             && let Some(shadow) = self.reserved
+            && !(candidate.urgent && candidate.priority >= shadow.priority)
             && shadow.job != candidate.job_id
             && !self.ends_in_shadow(&shadow, &demand)
         {
@@ -674,6 +681,7 @@ impl Fit for ResourceFit<'_> {
         }
         self.reserved = Some(Shadow {
             job: candidate.job_id,
+            priority: candidate.priority,
             start,
             memory: memory - i128::from(head.memory),
             cpu: cpu - i64::from(head.cpu_millis),
@@ -1067,11 +1075,16 @@ mod tests {
         let ours = [running(9, demand(20, 4), 20)];
         let demands = BTreeMap::from([(1, demand(30, 4)), (2, demand(13, 1))]);
         let child = Candidate { urgent: true, ..cand(2, u32::MAX) };
-        let eligible = [cand(1, u32::MAX), child];
+        let eligible = [cand(1, u32::MAX), child.clone()];
         let mut fit = ResourceFit::new(&host(30), &limits(), &ours, &demands, 8);
         let outcome = plan_pass_with(&[lease(9)], &eligible, None, &mut fit);
         assert_eq!(starts(&outcome), vec![2], "13 GiB beyond the head's 12 of leftover");
         assert_eq!(outcome.create_reservation.map(|r| r.job_id), Some(1));
+        // A protected job of higher priority keeps its room.
+        let eligible = [Candidate { priority: 1, ..cand(1, u32::MAX) }, child];
+        let mut fit = ResourceFit::new(&host(30), &limits(), &ours, &demands, 8);
+        let outcome = plan_pass_with(&[lease(9)], &eligible, None, &mut fit);
+        assert_eq!(starts(&outcome), Vec::<JobId>::new());
     }
 
     /// A parent idle on a child that can never start beside it deadlocks
@@ -1083,11 +1096,14 @@ mod tests {
         let demands = BTreeMap::from([(1, demand(28, 2)), (2, demand(10, 6)), (3, demand(4, 16))]);
         let fit = ResourceFit::new(&host(30), &limits(), &ours, &demands, 8);
         // Drained: 30 - 8 reserve + 18 held = 40; the parent keeps 13.
-        assert!(!fit.fits_beside(1, 9), "28 GiB beyond the 27 the parent leaves");
-        assert!(fit.fits_beside(1, 8), "beside the 5 GiB job, 35 is left");
-        assert!(fit.fits_beside(2, 9));
-        assert!(!fit.fits_beside(3, 9), "16 CPUs beyond the 14 the parent leaves");
-        assert!(fit.fits_beside(2, 77), "an unknown parent holds nothing");
+        assert!(!fit.fits_beside(1, &[9]), "28 GiB beyond the 27 the parent leaves");
+        assert!(fit.fits_beside(1, &[8]), "beside the 5 GiB job, 35 is left");
+        assert!(fit.fits_beside(2, &[9]));
+        assert!(!fit.fits_beside(3, &[9]), "16 CPUs beyond the 14 the parent leaves");
+        assert!(fit.fits_beside(2, &[77]), "an unknown parent holds nothing");
+        // A waiting grandparent is held too: 10 + 13 + 5 of 40 fits, 28 doesn't.
+        assert!(fit.fits_beside(2, &[9, 8]));
+        assert!(!fit.fits_beside(1, &[8, 9]));
     }
 
     /// Tiny jobs are exempt from the ramp window: they do not spend the

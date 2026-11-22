@@ -257,7 +257,7 @@ pub fn plan_pass_with(
                     c.job_id != r.job_id
                         && !passed_over.contains(&c.job_id)
                         && !started.contains(&c.job_id)
-                        && (c.urgent
+                        && ((c.urgent && c.priority >= protected.priority)
                             || (r.cutoff_seq.is_none_or(|cutoff| c.ready_seq <= cutoff)
                                 && c.priority == protected.priority
                                 && !r.consumed.contains(&c.job_id)))
@@ -439,22 +439,28 @@ mod tests {
 
     /// np-rank held 13G and 6 CPUs for 17 min while its GPU child queued
     /// behind a backfill window. A child its running parent waits on is
-    /// not held by a reservation: not by priority, cutoff, or a consumed
-    /// bypass.
+    /// not held by a reservation of no higher priority: not by its
+    /// cutoff, or a consumed bypass. A higher-priority protected job still
+    /// holds it, or one driver's serial children could starve it for the
+    /// driver's whole life.
     #[test]
-    fn a_child_its_parent_waits_on_passes_any_reservation() {
+    fn a_child_its_parent_waits_on_passes_any_reservation_of_its_priority() {
         let active = vec![ActiveLease { job_id: 100, limit: 3 }, ActiveLease { job_id: 101, limit: 3 }];
         let res = ReservationSnapshot {
             job_id: 1,
             cutoff_seq: Some(1),
             consumed: BTreeSet::from([100, 101, 2]),
         };
-        let child = Candidate { urgent: true, ..prioritized(2, 3, 0) };
+        let child = Candidate { urgent: true, ..prioritized(2, 3, 1) };
         let eligible = vec![prioritized(1, 1, 1), child, prioritized(3, 3, 0)];
         let outcome = plan_pass(&active, &eligible, Some(&res));
         assert_eq!(outcome.starts.len(), 1);
         assert_eq!(outcome.starts[0].job_id, 2);
         assert!(outcome.invalidate_reservation.is_none());
+        let child = Candidate { urgent: true, ..prioritized(2, 3, 0) };
+        let eligible = vec![prioritized(1, 1, 1), child, prioritized(3, 3, 0)];
+        let outcome = plan_pass(&active, &eligible, Some(&res));
+        assert!(outcome.starts.is_empty(), "a lower-priority child waits");
     }
 
     #[test]

@@ -1632,30 +1632,8 @@ impl Coordinator {
         }
         // A job waiting on its own child is idle because of the queue, not
         // stalled: killing it wastes the child's purpose (np-rank, 13G and
-        // 6 CPUs, killed after 17 min while its GPU child queued). Unless
-        // the child can never start beside it: then only the parent's end
-        // frees the child, and the stall detector breaks the cycle.
-        let limit_of: HashMap<JobId, u32> = leases.iter().map(|(_, lease)| (lease.job_id, lease.limit)).collect();
-        let parents: HashSet<JobId> = db::live_children(&self.conn)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|child| {
-                !child.queued
-                    || eligible.iter().any(|candidate| {
-                        candidate.job_id == child.job
-                            && candidate.urgent
-                            && limit_of
-                                .get(&child.parent)
-                                .is_some_and(|&limit| scheduler::can_admit(&[limit], candidate.limit))
-                            && (!controlled
-                                || self
-                                    .admission
-                                    .as_ref()
-                                    .is_some_and(|adm| adm.fits_beside_parent.contains(&child.job)))
-                    })
-            })
-            .map(|child| child.parent)
-            .collect();
+        // 6 CPUs, killed after 17 min while its GPU child queued).
+        let parents = self.waiting_parents(leases, eligible, controlled);
         let leases: Vec<_> = leases
             .iter()
             .filter(|(_, lease)| !parents.contains(&lease.job_id))
@@ -1686,6 +1664,66 @@ impl Coordinator {
                 .collect();
         }
         Vec::new()
+    }
+
+    /// The parents the stall detector must leave alone: they wait on a
+    /// child that is making progress or can. A parent whose running child
+    /// is a leaf (no live child of its own) waits on work that runs. Of the
+    /// parents whose urgent child could start beside them and their waiting
+    /// ancestors, only the highest ranked (priority, then age): exempting
+    /// two would let each child need the room the other parent holds, and
+    /// neither ever start. Every exempt parent's ancestors wait on it, and
+    /// are exempt too. A child that can never fit beside its lineage
+    /// leaves the lineage to the detector, which breaks the cycle.
+    fn waiting_parents(
+        &self,
+        leases: &[(AttemptId, scheduler::ActiveLease)],
+        eligible: &[scheduler::Candidate],
+        controlled: bool,
+    ) -> HashSet<JobId> {
+        let children = match db::live_children(&self.conn) {
+            Ok(children) => children,
+            Err(err) => {
+                tracing::warn!("reading live children for the stall detector: {err:#}");
+                return HashSet::new();
+            }
+        };
+        let parent_of: HashMap<JobId, JobId> = children.iter().map(|child| (child.job, child.parent)).collect();
+        let limit_of: HashMap<JobId, u32> = leases.iter().map(|(_, lease)| (lease.job_id, lease.limit)).collect();
+        let mut waiting: Vec<JobId> = children
+            .iter()
+            .filter(|child| !child.queued && !children.iter().any(|other| other.parent == child.job))
+            .map(|child| child.parent)
+            .collect();
+        let beside = |candidate: &scheduler::Candidate| -> Option<JobId> {
+            let parent = *parent_of.get(&candidate.job_id)?;
+            let held: Vec<u32> = lineage(parent, &parent_of)
+                .iter()
+                .filter_map(|job| limit_of.get(job).copied())
+                .collect();
+            let fits = !held.is_empty()
+                && scheduler::can_admit(&held, candidate.limit)
+                && (!controlled
+                    || self
+                        .admission
+                        .as_ref()
+                        .is_some_and(|adm| adm.fits_beside_parent.contains(&candidate.job_id)));
+            fits.then_some(parent)
+        };
+        let chosen = eligible
+            .iter()
+            .filter(|candidate| candidate.urgent)
+            .filter_map(beside)
+            .filter_map(|parent| match db::job_row(&self.conn, parent) {
+                Ok(row) => row.map(|row| (row.priority, parent)),
+                Err(err) => {
+                    tracing::warn!("reading parent {parent}: {err:#}");
+                    None
+                }
+            })
+            .min_by_key(|&(priority, parent)| (std::cmp::Reverse(priority), parent));
+        waiting.extend(chosen.map(|(_, parent)| parent));
+        waiting.into_iter().flat_map(|parent| lineage(parent, &parent_of)).collect()
     }
 
     fn schedule(&mut self) -> Result<()> {
@@ -2102,16 +2140,26 @@ impl Coordinator {
             }
             demands.insert(candidate.job_id, demand);
         }
-        let children = db::live_children(conn)?;
+        let parent_of: HashMap<JobId, JobId> = db::live_children(conn)?
+            .into_iter()
+            .map(|child| (child.job, child.parent))
+            .collect();
+        let attempt_of: HashMap<JobId, AttemptId> = leases.iter().map(|(attempt, lease)| (lease.job_id, *attempt)).collect();
         let probe = ResourceFit::new(&host, &limits, &running, &demands, 0);
         adm.fits_beside_parent = eligible
             .iter()
             .filter(|candidate| candidate.urgent)
-            .filter_map(|candidate| {
-                let parent = children.iter().find(|child| child.job == candidate.job_id)?.parent;
-                let (attempt, _) = leases.iter().find(|(_, lease)| lease.job_id == parent)?;
-                probe.fits_beside(candidate.job_id, *attempt).then_some(candidate.job_id)
+            .filter(|candidate| {
+                let Some(&parent) = parent_of.get(&candidate.job_id) else {
+                    return false;
+                };
+                let held: Vec<AttemptId> = lineage(parent, &parent_of)
+                    .iter()
+                    .filter_map(|job| attempt_of.get(job).copied())
+                    .collect();
+                !held.is_empty() && probe.fits_beside(candidate.job_id, &held)
             })
+            .map(|candidate| candidate.job_id)
             .collect();
         let budget = adm.window.budget(ramping.len());
         if budget == 0 {
@@ -2529,6 +2577,18 @@ fn lower_running_charge(
 /// It then ranks at least as high as the parent, so it is never behind work
 /// the parent itself outranks. A parent that is gone or not running is
 /// dropped: there is nothing to wait on it.
+/// `job` and its live ancestors, nearest first.
+fn lineage(job: JobId, parent_of: &HashMap<JobId, JobId>) -> Vec<JobId> {
+    let mut line = vec![job];
+    while let Some(&parent) = parent_of.get(line.last().expect("never empty")) {
+        if line.contains(&parent) {
+            break;
+        }
+        line.push(parent);
+    }
+    line
+}
+
 fn adopt_parent(tx: &Transaction<'_>, params: &SubmitParams) -> ApiResult<SubmitParams> {
     let mut params = params.clone();
     let Some(parent) = params.env.get(db::PARENT_ENV) else {
@@ -2541,7 +2601,11 @@ fn adopt_parent(tx: &Transaction<'_>, params: &SubmitParams) -> ApiResult<Submit
         .transpose()?
         .filter(|row| matches!(row.state, JobState::Starting | JobState::Running));
     match parent {
-        Some(parent) => params.priority = params.priority.max(parent.priority),
+        Some(parent) => {
+            params.priority = params.priority.max(parent.priority);
+            // Siblings are matched on this text: `05` and `5` must agree.
+            params.env.insert(db::PARENT_ENV.into(), parent.id.to_string());
+        }
         None => {
             params.env.remove(db::PARENT_ENV);
         }
@@ -3531,6 +3595,68 @@ mod tests {
         assert_eq!(contended(1), vec![parent_attempt, other_attempt]);
     }
 
+    /// Red team H1/H2: two idle parents whose children each fit only once
+    /// the other parent drains, or a driver, sub-driver and worker, would
+    /// hold each other forever if every parent were exempt. Only the
+    /// highest-ranked fitting parent is, with its ancestors held beside it
+    /// and exempt; a parent waiting on a running leaf child always is.
+    #[test]
+    fn only_one_lineage_waiting_on_a_queued_child_is_exempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        let now = now_ms();
+        let submit = |parent: Option<JobId>, priority: i64| {
+            let mut params = submission(dir.path());
+            params.priority = priority;
+            if let Some(parent) = parent {
+                params.env.insert(db::PARENT_ENV.into(), parent.to_string());
+            }
+            db::insert_job(&conn, &params, now).unwrap()
+        };
+        let start = |job: JobId| {
+            let row = db::job_row(&conn, job).unwrap().unwrap();
+            db::create_attempt_with_lease(&conn, &row, "a", now).unwrap().id
+        };
+        // Two drivers, each waiting on a queued child; the second ranks higher.
+        let (p1, p2) = (submit(None, 0), submit(None, 1));
+        let (a1, a2) = (start(p1), start(p2));
+        let (c1, c2) = (submit(Some(p1), 0), submit(Some(p2), 1));
+        // A driver, a running sub-driver, and the sub-driver's queued worker.
+        let d = submit(None, 0);
+        let ad = start(d);
+        let sub = submit(Some(d), 0);
+        let asub = start(sub);
+        let worker = submit(Some(sub), 0);
+        // A driver whose child runs, with no child of its own.
+        let p3 = submit(None, 0);
+        let a3 = start(p3);
+        let leaf = submit(Some(p3), 0);
+        let aleaf = start(leaf);
+        let coordinator = Coordinator::new(conn, Config::default(), paths).unwrap();
+        let contended = |limit: u32, candidates: &[(JobId, i64)]| {
+            let leases: Vec<_> = [(a1, p1), (a2, p2), (ad, d), (asub, sub), (a3, p3), (aleaf, leaf)]
+                .into_iter()
+                .map(|(attempt, job_id)| (attempt, scheduler::ActiveLease { job_id, limit }))
+                .collect();
+            let waiting: Vec<_> = candidates
+                .iter()
+                .map(|&(job_id, priority)| scheduler::Candidate { job_id, ready_seq: job_id, limit, priority, urgent: true })
+                .collect();
+            coordinator.contended_attempts(&leases, &waiting, &scheduler::PassOutcome::default(), false)
+        };
+        let all = [(c2, 1), (c1, 0), (worker, 0)];
+        assert_eq!(contended(u32::MAX, &all), vec![a1, ad, asub, aleaf], "p2 ranks first; p3 waits on a leaf");
+        assert_eq!(contended(u32::MAX, &[(c1, 0), (worker, 0)]), vec![a2, ad, asub, aleaf], "p1 is older than sub");
+        assert_eq!(contended(u32::MAX, &[(worker, 0)]), vec![a1, a2, aleaf], "the worker's lineage is held beside it");
+        // Three runs at a time: the worker can't start beside both ancestors.
+        assert_eq!(contended(2, &[(worker, 0)]), vec![a1, a2, ad, asub, aleaf]);
+    }
+
     /// Only one child of a parent at a time passes reservations: the
     /// oldest queued one, while no other is starting or running. A sweep
     /// driver's two hundred children otherwise refill the protected job's
@@ -3548,7 +3674,7 @@ mod tests {
             params.env.insert(db::PARENT_ENV.into(), parent.to_string());
             db::insert_job(&conn, &params, now).unwrap()
         };
-        let (first, second) = (child(), child());
+        let (first, second, third) = (child(), child(), child());
         let urgent = || -> Vec<JobId> {
             db::eligible_candidates(&conn, now)
                 .unwrap()
@@ -3558,9 +3684,19 @@ mod tests {
                 .collect()
         };
         assert_eq!(urgent(), vec![first]);
-        let row = db::job_row(&conn, first).unwrap().unwrap();
-        db::create_attempt_with_lease(&conn, &row, "first", now).unwrap();
-        assert_eq!(urgent(), Vec::<JobId>::new(), "{second} waits for its sibling");
+        // An older sibling backing off before a retry is not eligible, and
+        // does not hold urgency from the next.
+        db::set_job_retry_not_before(&conn, first, Some(now + 60_000), now).unwrap();
+        assert_eq!(urgent(), vec![second]);
+        let row = db::job_row(&conn, second).unwrap().unwrap();
+        db::create_attempt_with_lease(&conn, &row, "second", now).unwrap();
+        assert_eq!(urgent(), Vec::<JobId>::new(), "{third} waits for its sibling");
+        // A hand-set parent id is stored canonically, so siblings agree.
+        let mut params = submission(dir.path());
+        params.env.insert(db::PARENT_ENV.into(), format!("0{parent}"));
+        let tx = conn.unchecked_transaction().unwrap();
+        let adopted = adopt_parent(&tx, &params).unwrap();
+        assert_eq!(adopted.env[db::PARENT_ENV], parent.to_string());
     }
 
     /// A ten-minute run at `avg_millis` of CPU on average.
