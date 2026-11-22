@@ -44,9 +44,9 @@ The daemon does **not**:
 - Parse ROCm telemetry, or place jobs on particular GPUs of a multi-GPU host.
   VRAM is read from an opt-in probe (`nvidia-smi`) and summed over the
   cards.
-- Reserve wall time: there is no EASY backfill against predicted walls. Walls
-  vary too much between runs of the same command for a reservation computed
-  from them to be safe.
+- Promise start times. EASY backfill uses forecast wall times only to let a
+  job run ahead of the protected head when it is forecast to end first; an
+  overrun delays the head, never starves it, since the head stays protected.
 - Infer workload type from commands or repositories. Commands are keyed only
   to look up their own measured history.
 - Preempt, suspend or checkpoint healthy work on its own initiative. An
@@ -237,43 +237,62 @@ A job's demand comes from its command's history in `attempt_resources`,
 looked up by exact key, then similar key, then job name. The exact key is the
 argv and cwd. The similar key masks digits in paths and in seed, run and id
 flag values, but keeps batch sizes and worker counts.
-- **Memory:** the largest recent resident peak × 1.25. A peak measured at a
-  smaller CPU grant is scaled up to the grant the job will now get, since
-  worker pools grow with it. It is bounded by `--memory`. A cold command
-  gets `default_memory`.
+- **Memory:** the largest recent resident peak × 1.25, bounded by
+  `--memory`. A cold command gets `default_memory`. A job granted more CPUs
+  than its runs had grows by the slope measured across the grants it ran at,
+  or by half of proportional from a single grant, and never by more than
+  proportional: weights and datasets do not grow with workers, and a
+  saturated job's doubling grant must not compound its memory forecast.
 - **CPU:** the measured peak rounded up, doubled when the last run used its
   whole grant on average, and clamped to `max_job_cpus`. `--cpus` replaces it.
-- **VRAM:** the largest measured peak × 1.1. A cold command gets
-  `default_vram` (4G when a probe is configured), which a smaller `--vram`
-  lowers. A declaration never raises a forecast: a card held for a 24 GiB
-  declaration against 10 GiB of use sits idle. A measured peak above the
-  declaration still wins, because the card cannot be capped.
+- **VRAM:** the largest measured peak × 1.1, above or below the
+  declaration: a job declared at 24 GiB that used 10 is charged 11, and one
+  that used more than declared is charged that, since the card cannot be
+  capped. A command never measured is charged its `--vram` (`0`: none), or
+  `default_vram` (4G when a probe is configured) without one: two cold
+  trainers charged less than they declared share a card that holds one.
+- **VRAM learning:** each pass, every GPU process the probe lists is
+  attributed by its cgroup, a cgroup an attempt's descendants escaped into,
+  or its ancestry, so a trainer a wrapper put in a scope of its own is
+  still found. A run learns 0 only if a fresh probe reading taken after it
+  started saw it and none of its processes escaped; otherwise it learns
+  nothing, rather than a 0 that would put two trainers on one card.
 
 ### Fit
 
 `ResourceFit` replaces the count check inside the same `plan_pass`, so
 protection, priority and the single-bypass backfill rules are unchanged.
 Headroom per pass:
-- **Memory:** `MemAvailable - memory_reserve`, limited by the slice's room,
-  less each running attempt's forecast growth beyond its resident memory.
+- **Memory:** `MemAvailable - memory_reserve`, limited by the slice's room
+  (`memory.max` less resident use; reclaimable page cache does not count, or
+  a slice full of dataset cache would admit nothing), less each running
+  attempt's forecast growth beyond its resident memory.
 - **CPU:** `cpu_budget` less the running grants.
 - **VRAM:** free VRAM less `vram_reserve`, less each running attempt's growth
   beyond what the probe attributes to it. An attempt the probe has not seen
   yet is charged its whole forecast. A stale probe (older than 15 s) holds
   back jobs that need VRAM.
 
-On an idle queue, demand above three quarters of the host's capacity is
-waived, and so is the CPU budget. The measured checks still apply, so foreign
-load still holds a job back.
+On an idle queue the CPU budget is waived; memory never is, since it would
+come out of the desktop's reserve. VRAM is charged at most the card less its
+reserve.
 
-A protected head holds its demand back from backfill: a backfilled job must
-fit beside it. Otherwise a stream of small jobs starves it. Two kinds of head
-are passed over instead of protected, and judged again every pass:
+**EASY backfill.** The head that does not fit is protected. Its shadow start
+is when, releasing running attempts in order of forecast end (start plus
+forecast wall time; unknown walls last), enough is free for it; what is left
+over then, once it is admitted, is the extra. A backfill candidate must fit
+now, and either end before the shadow start or fit in the extra, which each
+such admission then spends. So backfill never delays the head beyond what
+the forecasts imply, and leaves open whatever the head does not need: a head
+short only on VRAM does not hold memory or CPUs from CPU-only jobs. No timer
+ends backfill. Two kinds of head are passed over instead of protected, and
+judged again every pass:
 - `exceeds_host`: it would not fit even with all of our work drained.
-- `needs_idle_queue`: it is forecast above the idle ceiling, so only an idle
-  queue admits it. Reserving for it would hold everyone behind it for the
-  longest running job's remaining wall time. On cpujob, 2026-11-21, such a
-  head stalled the queue for 9 h.
+- `needs_idle_queue`: its memory is above three quarters of the host's, so
+  it runs alone, once the queue is idle. Reserving for it would hold everyone
+  behind it for the longest running job's remaining wall time. On cpujob,
+  2026-11-21, such a head stalled the queue for 9 h. VRAM has no such
+  ceiling: one trainer owning most of the card is normal.
 
 A head backfill can wait behind is therefore always one that some drain will
 admit.
@@ -297,13 +316,16 @@ but only when other leases were active.
 
 ### Liveness and cleanup
 
-A lease is released only when the process group is empty and the scope is
-empty. Leftovers of an exited command get SIGTERM after 2 s, then
+A lease is released only when the process group is empty, the scope is
+empty, and so is every scope the attempt's descendants escaped into with no
+other process in it (`usage.json` `escapedOwn`). The runner is a subreaper:
+descendants orphaned by a parent's exit are reparented to it, stay found,
+and are reaped. Leftovers of an exited command get SIGTERM after 2 s, then
 `cgroup.kill` one grace period later. Cancel and timeout signal every member
 of the scope, and SIGKILL goes through `cgroup.kill`. The daemon's orphan
 reconciliation and `recover resolve` apply the same rule from the exec
-handshake's recorded cgroup. They accept only an `mlq-*.scope`, so the daemon
-never signals a cgroup that is not an attempt's.
+handshake's recorded cgroup, which must be an `mlq-*.scope`, and from the
+escaped scopes the runner persisted as the job's own.
 
 ### Nested scopes
 
@@ -328,16 +350,30 @@ In a scope, an attempt is stalled when, for its stall window
 hold:
 - its CPU use stays under 1% of one CPU;
 - its stdout and stderr do not grow;
+- it does no I/O: io.stat of its cgroups and every process's rchar/wchar,
+  which include pipes and sockets, so a quiet download is not idle;
 - `nvidia-smi pmon` shows no SM use by its processes.
+
+An idle attempt is killed only while it is contended: the daemon lists, in
+`$XDG_RUNTIME_DIR`'s `contention.json`, the attempts queued work has waited
+on for `stall_contention_ms` (60 s) without a break. In count mode that is
+every lease while an eligible job is left unstarted; in controlled mode every
+attempt while one waits for memory, CPUs or an idle queue, and the attempts
+on the card while one waits only for VRAM. A list older than two minutes
+counts as empty. An idle job nobody waits on costs nothing, and is left.
 
 A hung Python process (a deadlocked DataLoader, a collective wait) sits there
 holding its memory, cpuset, VRAM and lease. Before the kill, the runner runs
-`py-spy dump` on each process into stderr.log. The leader names the runner as
-its Yama ptracer so the dump can attach. When nothing attaches, the leader
-gets SIGABRT, which Python's faulthandler reports. Then comes SIGTERM, then
-SIGKILL after the grace. The attempt fails with the reason recorded, and
-retry policy applies. Jobs that legitimately sit idle without output declare
-`--stall-timeout never` or a longer window.
+`py-spy dump` on each process into stderr.log, on a thread with a 60 s
+budget while supervision goes on. The leader names the runner as its Yama
+ptracer so the dump can attach to it; its children cannot be attached. When
+nothing attaches, the attempt's Python processes get SIGABRT with their core
+limit zeroed, and faulthandler (`PYTHONFAULTHANDLER=1` is set in scoped
+attempts) prints every thread's stack. Then comes SIGTERM, then SIGKILL
+after the grace. The outcome is `stalled`, recorded as failed with the reason
+even if the job exits 0 on SIGTERM, and retry policy applies. Jobs that
+legitimately sit idle without output declare `--stall-timeout never` or a
+longer window.
 
 ### Measurement
 

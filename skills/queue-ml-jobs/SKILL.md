@@ -32,11 +32,12 @@ know:
 - `--cpus 4`: the CPUs the job gets, as a cpuset. Thread-pool variables
   (`OMP_NUM_THREADS` and others, `MLQ_CPUS`) are set to match. Size worker
   pools from `MLQ_CPUS` or `os.sched_getaffinity(0)`, not `os.cpu_count()`.
-- `--vram 20G`: bounds the guess until a run has measured VRAM. It never
-  holds more than the job uses.
+- `--vram 20G`: charged until a run has measured VRAM; then the measured
+  peak is, whatever was declared. `--vram 0` for a job that uses no GPU.
 - `--stall-timeout 1h` or `never`: for jobs that sit under 1% of a CPU
-  with no output and no GPU use, such as downloads or waits. Others are
-  killed after 15 minutes like that, with their stacks in stderr.log.
+  with no output, no I/O and no GPU use, such as waits on an external
+  event. Others are killed after 15 minutes like that while queued work
+  waits for what they hold, with their stacks in stderr.log.
 
 Don't call `systemd-run --scope` inside a job. Its processes are still
 charged to the job, but they leave its cpuset and cap. `mlq show JOB` lists

@@ -64,14 +64,16 @@ command's earlier runs. Declarations are optional:
 mlq submit -- python train.py                 # learned from earlier runs
 mlq submit --memory 12G -- python train.py    # hard cap: killed above it
 mlq submit --cpus 8 -- python featurize.py    # grant 8 CPUs, not the learned grant
-mlq submit --vram 20G -- python finetune.py   # bounds the guess until measured
+mlq submit --vram 20G -- python finetune.py   # charged until VRAM is measured
+mlq submit --vram 0 -- python featurize.py    # uses no VRAM
 mlq submit --stall-timeout 1h -- python crawl.py
 mlq set-resources 42 --memory none --cpus 4
 ```
 
-An attempt using under 1% of a CPU, with no output and no GPU use, for 15
-minutes (`--stall-timeout`, or `never`) is killed. Its stacks are dumped into
-stderr.log first. Every process a job starts is charged to it, including
+An attempt using under 1% of a CPU, with no output, no I/O and no GPU use,
+for 15 minutes (`--stall-timeout`, or `never`), is killed while queued work
+waits for what it holds. Its stacks are dumped into stderr.log first, and it
+is recorded as stalled. Every process a job starts is charged to it, including
 ones it moves into scopes of its own with `systemd-run --scope`.
 [Resource admission](ARCHITECTURE.md#resource-admission) has the details and
 the configuration.
