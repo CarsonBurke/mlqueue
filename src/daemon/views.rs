@@ -93,7 +93,10 @@ fn attempt_resources_view(
         .usage
         .as_ref()
         .map(|usage| usage_warnings(usage, row.forecast.as_ref(), declared))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .chain(vram_warnings(row.vram_peak, declared))
+        .collect();
     Ok(Some(AttemptResourcesView {
         forecast: row.forecast,
         cpus: row.cpus,
@@ -101,6 +104,27 @@ fn attempt_resources_view(
         usage: row.usage,
         warnings,
     }))
+}
+
+/// VRAM against its declaration: the card cannot be capped, so an overrun
+/// is only ever reported.
+fn vram_warnings(peak: Option<u64>, declared: &Declared) -> Option<String> {
+    let (peak, cap) = (peak?, declared.vram_bytes?);
+    if peak > cap {
+        Some(format!(
+            "used {} of VRAM, above its --vram {}: charged what it used",
+            format_bytes(peak),
+            format_bytes(cap)
+        ))
+    } else if peak > 0 && peak.saturating_mul(3) <= cap {
+        Some(format!(
+            "declared --vram {} but peaked at {}",
+            format_bytes(cap),
+            format_bytes(peak)
+        ))
+    } else {
+        None
+    }
 }
 
 /// What an attempt's measurement says about its declarations and grant.

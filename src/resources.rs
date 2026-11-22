@@ -16,8 +16,11 @@ pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
 
 /// Optional per-job declarations. `memory_bytes` is a hard cap (the scope's
-/// MemoryMax) and an upper bound on the forecast; `vram_bytes` is a hint
-/// that only raises the forecast; `cpu_millis` replaces the learned grant.
+/// MemoryMax) and an upper bound on the forecast. `vram_bytes` bounds the
+/// guess for a command the probe never measured, and flags an overrun; it
+/// never raises a forecast, since agents declare 3-10x what jobs use and a
+/// card held for a declaration sits idle. `cpu_millis` replaces the
+/// learned grant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Declared {
@@ -249,9 +252,13 @@ pub fn forecast(
         .filter_map(|sample| sample.vram_peak)
         .max()
         .map(|peak| scaled(peak, 1100));
-    let vram_bytes = learned_vram
-        .unwrap_or(policy.default_vram)
-        .max(declared.vram_bytes.unwrap_or(0));
+    // A measured peak wins even over a smaller declaration: the card cannot
+    // be capped, so the job will take that much again.
+    let vram_bytes = learned_vram.unwrap_or_else(|| {
+        policy
+            .default_vram
+            .min(declared.vram_bytes.unwrap_or(u64::MAX))
+    });
 
     Forecast {
         memory_bytes,
@@ -605,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_cpus_and_vram_are_honoured() {
+    fn declared_cpus_are_the_grant_and_declared_vram_only_bounds_a_guess() {
         let declared = Declared {
             cpu_millis: Some(500),
             vram_bytes: Some(8 * GIB),
@@ -619,6 +626,24 @@ mod tests {
         // A measured VRAM peak above the declaration wins: the card cannot
         // throttle, so an overrun takes room promised to other jobs.
         assert_eq!(f.vram_bytes, 11 * GIB);
+        // Declared 24 GiB, measured 10: charged what it uses, not 24.
+        let big = Declared {
+            vram_bytes: Some(24 * GIB),
+            ..Declared::default()
+        };
+        assert_eq!(forecast(&big, &[s], &[], &ForecastPolicy::default()).vram_bytes, 11 * GIB);
+        // Cold: the default guess, which a smaller declaration lowers and a
+        // larger one never raises.
+        let policy = ForecastPolicy {
+            default_vram: 4 * GIB,
+            ..ForecastPolicy::default()
+        };
+        assert_eq!(forecast(&big, &[], &[], &policy).vram_bytes, 4 * GIB);
+        let small = Declared {
+            vram_bytes: Some(GIB),
+            ..Declared::default()
+        };
+        assert_eq!(forecast(&small, &[], &[], &policy).vram_bytes, GIB);
     }
 
     #[test]

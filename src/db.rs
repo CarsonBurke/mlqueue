@@ -779,6 +779,7 @@ pub struct AttemptResourcesRow {
     pub scope_unit: Option<String>,
     pub usage: Option<Usage>,
     pub oom: Option<OomKind>,
+    pub vram_peak: Option<u64>,
 }
 
 pub fn insert_attempt_resources(
@@ -806,7 +807,7 @@ pub fn insert_attempt_resources(
 pub fn attempt_resources(conn: &Connection, attempt: AttemptId) -> Result<Option<AttemptResourcesRow>> {
     Ok(query_row_cached(
         conn,
-        "SELECT forecast, cpus, scope_unit, usage, oom FROM attempt_resources \
+        "SELECT forecast, cpus, scope_unit, usage, oom, vram_peak FROM attempt_resources \
          WHERE attempt_id = ?1",
         [attempt],
         |row| {
@@ -817,6 +818,7 @@ pub fn attempt_resources(conn: &Connection, attempt: AttemptId) -> Result<Option
                 scope_unit: row.get(2)?,
                 usage: json(3)?.and_then(|text| serde_json::from_str(&text).ok()),
                 oom: json(4)?.and_then(|text| serde_json::from_str(&format!("\"{text}\"")).ok()),
+                vram_peak: row.get::<_, Option<i64>>(5)?.map(|bytes| bytes.max(0) as u64),
             })
         },
     )
