@@ -64,19 +64,29 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
 - A second red team of de2ccd5 found no over-admission and two under-admission blockers, both proven by scratch tests and fixed: a VRAM cap that a full-card trainer could only meet with zero desktop VRAM, now the card less twice the reserve (rt7); and an idle queue charging the memory margin, now charged down to the measured peak but never below it (rt8). Also fixed: wall time is learned only from succeeded runs; I/O under 64 KiB/s (a heartbeat) is not activity; a job that exits on its own before any stall signal is not recorded as stalled; a contention timestamp in the future is stale.
 
 ## Live fixes, 2026-11-22 (after the 14:25 controlled deploy; back in count mode since 14:40)
-- **Learning (c3b6540):**
+- **Learning (c3b6540, bc04db3):**
   - Cancelled wrapper waiters (23010-23019) had taught their command 40 MB, no VRAM and 0.1 CPU. 23032 (declared 24G) was then charged ~0 VRAM, started beside 12G and 9G, and hit CUDA OOM.
-  - Now no run is learned from if it was cancelled, stall-killed, or averaged under 5% of a CPU over its wall; OOMs still teach.
-  - One run below 25% of the declaration is floored at 40% of it until a second run agrees.
-  - A saturated run lifts the grant to at least 2x what it starved at and the cold default, unless a larger grant ran unconstrained.
-  - The daemon forgets stored samples of refused runs at every start (no schema bump, so rollback still works). On the live DB: 22977, 23010-23013, 23019, 23020.
+  - Learned: succeeded runs, failed runs past the ramp, and OOMs.
+  - Never learned: cancels, stall kills, and runs that averaged under 5% of a CPU without touching the GPU.
+  - Confirm: succeeded runs and own-cap OOMs only.
+  - Lower bound: a CUDA or external OOM, charged at least the declaration and never a confirmation.
+  - VRAM is charged its whole declaration until one run confirms it. Memory or VRAM below 25% of the declaration is floored at 40% of it until two runs confirm.
+  - Starved: a run that peaked at 95% of its grant (18203, 18206), or averaged 80% of it. Its next grant is at least 2x and the cold default. Memory is not scaled to the default floor.
+  - The daemon forgets stored samples of refused runs at every start, matching `learnable`. There's no schema bump, so rollback still works. On the live DB: 22977, 23010-23013, 23019, 23020.
   - mlq never sets CUDA_VISIBLE_DEVICES; 23034's "No CUDA GPUs" was its own import.
-- **PSI gate (a08d2ba):**
+  - Known and accepted (S5): a single-threaded job is over-granted once every sixth run, when its unconstrained run leaves the five-sample window.
+- **PSI gate (a08d2ba, bc04db3):**
   - 23035, thrashing at its own 3G cap, pushed the slice's memory full to 75-91% and held all starts with 25 GB free.
-  - Jobs memory-full is now the worst scope not at its own limit (within 5% of high or max, or climbing memory.events, held 30 s); the slice counts only near its own MemoryMax.
+  - Jobs memory-full is now the worst child of the slice that isn't an attempt scope at its own limit. At its limit: resident memory within 5% of high or max, or climbing memory.events; held 30 s.
+  - Squeezed (host at or below memory_reserve, or slice resident within 5% of its cap): everything counts, including the slice's PSI.
+  - Page cache alone never marks a scope or the slice.
   - `mlq status` names thrashing jobs: "raise --memory".
 - **follow (32a4245):** it reconnects across daemon restarts for `--reconnect-timeout` (5m), then exits 200 ("daemon gone"); otherwise it exits only on a terminal state.
-- **Regression tests:** rt9-rt12 each fail on 62b1558 (rt12 with the live message "jobs memory full 75.00% >= 10.00%"). There is also a follow e2e test that restarts the daemon (graceful and crash) under a follower.
+- **Regression tests:**
+  - rt9-rt12 fail on 62b1558.
+  - The tests for blockers B1-B4 and should-fix S4 fail on a08d2ba: rt10, rt11, contention OOMs, the default floor, rt12 with page cache.
+  - S1, S2, S3 and S6 have tests.
+  - A follow e2e test restarts the daemon (graceful and crash) under a follower.
 - **Pre-existing load flakes, under load averages of 48-68:**
   - `a_scoped_attempt_sees_its_cpuset...` and the follow e2e group fail about 1 run in 10 on 62b1558 too, and pass alone.
   - `passes_are_paced...` also flakes under load and passes alone.
