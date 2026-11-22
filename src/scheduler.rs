@@ -28,6 +28,10 @@ pub struct Candidate {
     pub limit: u32,
     /// Higher values rank first. Readiness sequence is the FIFO tiebreaker.
     pub priority: i64,
+    /// Submitted by a running job that waits on it (`MLQ_PARENT_JOB`): the
+    /// parent holds its resources until this runs, so a reservation never
+    /// holds it back, whatever its priority or bypass.
+    pub urgent: bool,
 }
 
 /// The persisted protected-job reservation, if one is active.
@@ -188,19 +192,25 @@ pub fn plan_pass_with(
     }
 
     // A newly eligible higher-priority job supersedes a lower-priority
-    // protected reservation. Running leases remain untouched; the highest
-    // ranked queued job will either start or become the new protected job.
+    // protected reservation, if it can start or be protected itself.
+    // Running leases remain untouched; the highest ranked queued job will
+    // either start or become the new protected job. One the fit won't
+    // protect (it exceeds the host, or needs an idle queue) is passed over
+    // as it would be with no reservation: superseding for it handed the
+    // reservation straight back to the same job, a new one every pass
+    // (2026-11-22: 413 in 92 s, each reseeding the consumed bypasses).
     if let Some(r) = &res {
         let protected = eligible
             .iter()
             .find(|c| c.job_id == r.job_id)
             .expect("protected job verified eligible");
-        if eligible
-            .first()
-            .is_some_and(|head| head.priority > protected.priority)
-        {
-            outcome.invalidate_reservation = Some("higher-priority job superseded protected job");
-            res = None;
+        for higher in eligible.iter().take_while(|c| c.priority > protected.priority) {
+            if fit.fits(&shadow_limits, higher) || fit.protects(higher) {
+                outcome.invalidate_reservation = Some("higher-priority job superseded protected job");
+                res = None;
+                break;
+            }
+            passed_over.insert(higher.job_id);
         }
     }
 
@@ -250,12 +260,13 @@ pub fn plan_pass_with(
                 // only pre-cutoff jobs once frozen — whose single bypass is
                 // unconsumed.
                 let backfill = eligible.iter().find(|c| {
-                    r.cutoff_seq.is_none_or(|cutoff| c.ready_seq <= cutoff)
-                        && c.job_id != r.job_id
+                    c.job_id != r.job_id
                         && !passed_over.contains(&c.job_id)
-                        && c.priority == protected.priority
-                        && !r.consumed.contains(&c.job_id)
                         && !started.contains(&c.job_id)
+                        && ((c.urgent && c.priority >= protected.priority)
+                            || (r.cutoff_seq.is_none_or(|cutoff| c.ready_seq <= cutoff)
+                                && c.priority == protected.priority
+                                && !r.consumed.contains(&c.job_id)))
                         && fit.fits(&shadow_limits, c)
                 });
                 match backfill {
@@ -345,6 +356,7 @@ mod tests {
             ready_seq: job_id,
             limit,
             priority: 0,
+            urgent: false,
         }
     }
 
@@ -354,6 +366,7 @@ mod tests {
             ready_seq: job_id,
             limit,
             priority,
+            urgent: false,
         }
     }
 
@@ -428,6 +441,32 @@ mod tests {
         let outcome = plan_pass(&active, &eligible, Some(&res));
         assert!(outcome.starts.is_empty());
         assert!(outcome.invalidate_reservation.is_none());
+    }
+
+    /// np-rank held 13G and 6 CPUs for 17 min while its GPU child queued
+    /// behind a backfill window. A child its running parent waits on is
+    /// not held by a reservation of no higher priority: not by its
+    /// cutoff, or a consumed bypass. A higher-priority protected job still
+    /// holds it, or one driver's serial children could starve it for the
+    /// driver's whole life.
+    #[test]
+    fn a_child_its_parent_waits_on_passes_any_reservation_of_its_priority() {
+        let active = vec![ActiveLease { job_id: 100, limit: 3 }, ActiveLease { job_id: 101, limit: 3 }];
+        let res = ReservationSnapshot {
+            job_id: 1,
+            cutoff_seq: Some(1),
+            consumed: BTreeSet::from([100, 101, 2]),
+        };
+        let child = Candidate { urgent: true, ..prioritized(2, 3, 1) };
+        let eligible = vec![prioritized(1, 1, 1), child, prioritized(3, 3, 0)];
+        let outcome = plan_pass(&active, &eligible, Some(&res));
+        assert_eq!(outcome.starts.len(), 1);
+        assert_eq!(outcome.starts[0].job_id, 2);
+        assert!(outcome.invalidate_reservation.is_none());
+        let child = Candidate { urgent: true, ..prioritized(2, 3, 0) };
+        let eligible = vec![prioritized(1, 1, 1), child, prioritized(3, 3, 0)];
+        let outcome = plan_pass(&active, &eligible, Some(&res));
+        assert!(outcome.starts.is_empty(), "a lower-priority child waits");
     }
 
     #[test]
@@ -591,18 +630,21 @@ mod tests {
                 ready_seq: 1,
                 limit: 1,
                 priority: 0,
+                urgent: false,
             },
             Candidate {
                 job_id: 200,
                 ready_seq: 5,
                 limit: 3,
                 priority: 0,
+                urgent: false,
             },
             Candidate {
                 job_id: 1,
                 ready_seq: 11,
                 limit: 3,
                 priority: 0,
+                urgent: false,
             },
         ];
         let reservation = ReservationSnapshot {
@@ -722,6 +764,7 @@ mod tests {
                                 ready_seq: next_seq,
                                 limit,
                                 priority,
+                                urgent: false,
                             });
                         }
                     }

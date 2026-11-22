@@ -176,6 +176,10 @@ enum Command {
         json: bool,
     },
     /// Change a queued or held job's resource declarations. `none` clears one.
+    ///
+    /// On a running job, `--memory` and `--vram` lower what admission
+    /// charges its attempt (never raise it); its cpuset and memory limit
+    /// stay as it started, and later attempts get the new declaration.
     SetResources {
         job: JobId,
         /// Hard memory cap (e.g. 6G): the attempt's MemoryMax.
@@ -394,6 +398,12 @@ struct SubmitArgs {
     /// Capture this variable from the submitting environment (repeatable).
     #[arg(long = "inherit-env")]
     inherit_env: Vec<String>,
+    /// Inside a job, don't make this its child. A child (the default when
+    /// MLQ_JOB_ID is set) ranks at least as high as its parent, is never
+    /// held back by a reservation, and keeps the waiting parent from being
+    /// killed as stalled.
+    #[arg(long)]
+    no_parent: bool,
     #[arg(long)]
     json: bool,
     /// The command to run, after `--`.
@@ -817,6 +827,12 @@ fn submit(paths: &Paths, args: SubmitArgs, key: String) -> Result<()> {
         if let Ok(value) = std::env::var(name) {
             env.insert((*name).to_string(), value);
         }
+    }
+    // Submitted from inside a job: that job waits on this one.
+    if !args.no_parent
+        && let Ok(parent) = std::env::var("MLQ_JOB_ID")
+    {
+        env.insert(crate::db::PARENT_ENV.to_string(), parent);
     }
     for name in &args.inherit_env {
         let value = std::env::var(name)
@@ -1321,7 +1337,13 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
             view.active_leases, limit
         )
         .unwrap(),
-        None => writeln!(output, "active leases: 0").unwrap(),
+        None if view.active_leases > 0 && view.controlled => writeln!(
+            output,
+            "active leases: {} (effective limit: none (controlled))",
+            view.active_leases
+        )
+        .unwrap(),
+        None => writeln!(output, "active leases: {}", view.active_leases).unwrap(),
     }
     if let Some(c) = &view.controller {
         use crate::resources::{format_bytes, format_cpus};
@@ -1329,15 +1351,24 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
             .vram_free
             .map(|free| format!(", VRAM free {}", format_bytes(free)))
             .unwrap_or_default();
+        let cpus = if c.cpu_grant_cap_millis == 0 {
+            format!("{}/{}", format_cpus(c.cpu_granted_millis), format_cpus(c.cpu_budget_millis))
+        } else {
+            format!(
+                "{}/{} in use (granted {}/{})",
+                format_cpus(c.cpu_charged_millis),
+                format_cpus(c.cpu_budget_millis),
+                format_cpus(c.cpu_granted_millis),
+                format_cpus(c.cpu_grant_cap_millis),
+            )
+        };
         writeln!(
             output,
-            "controller: memory headroom {} (available {}, reserve {}), CPUs {}/{}{vram}, \
+            "controller: memory headroom {} (available {}, reserve {}), CPUs {cpus}{vram}, \
              window {} ({} ramping){}",
             format_bytes(c.memory_headroom.max(0) as u64),
             format_bytes(c.mem_available),
             format_bytes(c.memory_reserve),
-            format_cpus(c.cpu_granted_millis),
-            format_cpus(c.cpu_budget_millis),
             c.window,
             c.ramping,
             c.gate
@@ -1346,6 +1377,35 @@ fn render_status(view: &StatusView, finished_only: bool) -> String {
                 .unwrap_or_default(),
         )
         .unwrap();
+        let mut held: Vec<_> = c.memory_charges.iter().filter(|m| m.charge > m.resident).collect();
+        if !held.is_empty() {
+            held.sort_by_key(|m| std::cmp::Reverse(m.charge - m.resident));
+            let jobs: Vec<String> = held
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{} +{} ({} charged, {} resident)",
+                        m.job,
+                        format_bytes(m.charge - m.resident),
+                        format_bytes(m.charge),
+                        format_bytes(m.resident)
+                    )
+                })
+                .collect();
+            writeln!(output, "held for growth: {}", jobs.join(", ")).unwrap();
+        }
+        for short in &c.vram_never_fits {
+            writeln!(
+                output,
+                "warning: job {} can never run with current desktop VRAM use ({} {}, the card gives {} \
+                 once our jobs end)",
+                short.job,
+                if short.confirmed { "confirmed peak" } else { "charged" },
+                format_bytes(short.need),
+                format_bytes(short.drained),
+            )
+            .unwrap();
+        }
         for (job, full) in &c.at_memory_cap {
             writeln!(
                 output,
@@ -1539,6 +1599,13 @@ fn print_job_detail(job: &JobView) {
         println!("  yield requested:  {delivered}{hold}");
     }
     println!("  priority:         {}", job.priority);
+    if let Some(parent) = job.parent {
+        println!("  parent:           job {parent} (waits on this one)");
+    }
+    if !job.children.is_empty() {
+        let children: Vec<String> = job.children.iter().map(|id| format!("job {id}")).collect();
+        println!("  children:         {}", children.join(", "));
+    }
     match &job.resources {
         Some(resources) if resources.max_parallel_auto => {
             println!("  maxParallelRuns:  auto");
@@ -2251,6 +2318,8 @@ mod tests {
             id,
             name: format!("{state}-{id}"),
             state: state.into(),
+            parent: None,
+            children: Vec::new(),
             eligibility: None,
             state_reason: None,
             max_parallel_runs: 1,
@@ -2562,10 +2631,83 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: true,
         };
         let shown = render_status(&view, false);
         assert!(shown.contains("paused: new runs will not start"), "{shown}");
+    }
+
+    #[test]
+    fn controlled_status_with_only_auto_leases_has_no_effective_limit() {
+        let view = StatusView {
+            controller: None,
+            jobs: vec![],
+            active_leases: 4,
+            effective_limit: None,
+            controlled: true,
+            reservation: None,
+            admission_blocked: false,
+            paused: false,
+        };
+        let shown = render_status(&view, false);
+        assert!(shown.contains("active leases: 4 (effective limit: none (controlled))"), "{shown}");
+    }
+
+    /// Headroom read 896M with 18.2G available: the charges above resident
+    /// explain it, job by job, largest first.
+    #[test]
+    fn status_shows_memory_held_for_each_jobs_growth() {
+        let gib = 1u64 << 30;
+        let charge = |job, charge, resident| crate::protocol::MemoryCharge { job, charge, resident };
+        let view = StatusView {
+            controller: Some(crate::protocol::ControllerView {
+                memory_charges: vec![charge(23100, 3 * gib, 2 * gib), charge(23101, 8 * gib, 2 * gib), charge(23102, gib, gib)],
+                ..Default::default()
+            }),
+            jobs: vec![],
+            active_leases: 0,
+            effective_limit: None,
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let shown = render_status(&view, false);
+        assert!(
+            shown.contains("held for growth: 23101 +6.0G (8.0G charged, 2.0G resident), 23100 +1.0G (3.0G charged, 2.0G resident)\n"),
+            "{shown}"
+        );
+    }
+
+    /// A job the drained card cannot hold waited behind exceeds_host with
+    /// no word of why waiting would not help.
+    #[test]
+    fn status_warns_of_a_job_the_drained_card_cannot_hold() {
+        let gib = 1u64 << 30;
+        let short = |job, need, confirmed| crate::controller::VramShort { job, need, drained: 21 * gib, confirmed };
+        let view = StatusView {
+            controller: Some(crate::protocol::ControllerView {
+                vram_never_fits: vec![short(23088, 22 * gib, true), short(23090, 24 * gib, false)],
+                ..Default::default()
+            }),
+            jobs: vec![],
+            active_leases: 0,
+            effective_limit: None,
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let shown = render_status(&view, false);
+        assert!(
+            shown.contains(
+                "warning: job 23088 can never run with current desktop VRAM use (confirmed peak 22.0G, \
+                 the card gives 21.0G once our jobs end)\n"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("job 23090 can never run with current desktop VRAM use (charged 24.0G,"), "{shown}");
     }
 
     #[test]
@@ -2580,6 +2722,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         let shown = render_status(&view, false);
@@ -2603,6 +2746,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         let (_, queued, _, _) = status_sections(&view);
@@ -2663,6 +2807,7 @@ mod tests {
             effective_limit: Some(1),
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
 
@@ -2729,6 +2874,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         assert_eq!(render_status(&empty, true).trim(), "no finished runs");
@@ -2740,6 +2886,7 @@ mod tests {
             effective_limit: Some(1),
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         assert_eq!(render_status(&live_only, true).trim(), "no finished runs");
@@ -2751,6 +2898,7 @@ mod tests {
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
+            controlled: false,
             paused: false,
         };
         let shown = render_status(&history, true);

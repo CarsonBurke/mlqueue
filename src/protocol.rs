@@ -373,6 +373,12 @@ pub struct JobView {
     pub id: JobId,
     pub name: String,
     pub state: String,
+    /// The running job that submitted this one and waits on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<JobId>,
+    /// Jobs this one submitted from inside its run (detail views only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<JobId>,
     /// Why a non-terminal job is not running right now (derived, not stored).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eligibility: Option<String>,
@@ -465,7 +471,15 @@ pub struct ControllerView {
     /// Headroom left for new jobs after forecast growth of running ones.
     pub memory_headroom: i64,
     pub cpu_budget_millis: u32,
+    /// Summed grants (cpusets) of running attempts.
     pub cpu_granted_millis: u32,
+    /// What they are charged against the budget: grants while they ramp,
+    /// measured use after.
+    #[serde(default)]
+    pub cpu_charged_millis: u32,
+    /// The cap on summed grants; 0 from a daemon that charged grants.
+    #[serde(default)]
+    pub cpu_grant_cap_millis: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_free: Option<u64>,
     pub window: u32,
@@ -477,6 +491,22 @@ pub struct ControllerView {
     /// pressure in hundredths: under-declared, so they stall themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_memory_cap: Vec<(JobId, u32)>,
+    /// Each running job's memory charge and resident memory: the gap is
+    /// room held for its growth, which the headroom already subtracts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_charges: Vec<MemoryCharge>,
+    /// Queued jobs whose VRAM need exceeds what the card gives once every
+    /// job of ours ends: they wait on the desktop, not on the queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vram_never_fits: Vec<crate::controller::VramShort>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryCharge {
+    pub job: JobId,
+    pub charge: u64,
+    pub resident: u64,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -597,8 +627,14 @@ pub struct StatusView {
     pub jobs: Vec<JobView>,
     pub active_leases: u32,
     /// `min` of active lease limits: the strictest declaration in force.
+    /// Under controlled admission, leases of jobs without
+    /// `--max-parallel-runs` impose none, so it may be absent while leases
+    /// are held.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_limit: Option<u32>,
+    /// Admission is controlled: resources, not lease counts, pace starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controlled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reservation: Option<ReservationView>,
     pub admission_blocked: bool,

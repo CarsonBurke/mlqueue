@@ -2,7 +2,7 @@
 //! readings for the pure controller, forecasting jobs from history,
 //! allocating cpusets, and the optional VRAM probe.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
@@ -54,6 +54,9 @@ pub struct Admission {
     /// Forecasts of queued jobs; cleared whenever an attempt finishes,
     /// since that is when history changes.
     forecasts: HashMap<JobId, Forecast>,
+    /// Per running attempt, CPU usage readings at least [`RATE_STEP_MS`]
+    /// apart over the last [`RATE_WINDOW_MS`]: its recent CPU rate.
+    cpu_samples: HashMap<AttemptId, VecDeque<(i64, u64)>>,
     topology: Vec<Vec<u32>>,
     desktop: Vec<PathBuf>,
     slice: Option<PathBuf>,
@@ -71,12 +74,29 @@ pub struct Admission {
     pub oom_backoff: bool,
     /// Per scope in the slice: its memory.events limit count at the last
     /// reading, and when it was last seen at its own limit.
-    limit_seen: HashMap<String, (u64, Option<Instant>)>,
-    /// `[admission] memory_reserve`: at or below it the host is short, and
-    /// no job's pressure is its own doing alone.
+    /// Also whether the count was the declared one (`max` only).
+    limit_seen: HashMap<String, (u64, Option<Instant>, bool)>,
+    /// What the daemon last set each scope's memory.high and oom_score_adj
+    /// to, past its ramp.
+    elastic: Elastic,
+    /// Each attempt's resident peak as its ramp ended.
+    ramp_peaks: HashMap<AttemptId, u64>,
+    /// `[admission] memory_reserve`: within [`host_short`]'s margin of it
+    /// the host is short, and no job's pressure is its own doing alone.
     memory_reserve: u64,
+    /// `[pressure] jobs_memory_full`: a scope at it is stalling.
+    jobs_memory_full: u32,
+    /// The host read short, and since when it has read clear: it stays
+    /// short until clear for [`controller::EPISODE_CALM`], so the gate
+    /// doesn't flip between counting the slice and ignoring it while
+    /// `MemAvailable` hovers at the line.
+    short: (bool, Option<Instant>),
     /// The last reading of each scope in the slice.
     pub scopes: Vec<ScopePressure>,
+    /// Queued children the last pass found could start beside their
+    /// running parent. A parent waiting on any other queued child is left
+    /// to the stall detector: that child waits on the parent's end.
+    pub fits_beside_parent: HashSet<JobId>,
 }
 
 impl Admission {
@@ -120,10 +140,16 @@ impl Admission {
             vram_covered: HashSet::new(),
             vram_used: HashMap::new(),
             vram_probe_at: 0,
+            cpu_samples: HashMap::new(),
             oom_backoff: false,
             limit_seen: HashMap::new(),
             scopes: Vec::new(),
             memory_reserve: config.admission.limits().memory_reserve,
+            fits_beside_parent: HashSet::new(),
+            elastic: Elastic::default(),
+            ramp_peaks: HashMap::new(),
+            jobs_memory_full: config.admission.limits().jobs_memory_full,
+            short: (false, None),
         }
     }
 
@@ -154,6 +180,140 @@ impl Admission {
         Ok(forecast)
     }
 
+    /// The attempt's highest CPU rate, in millicores, over spans of at
+    /// least [`RATE_STEP_MS`] within the last [`RATE_WINDOW_MS`]. `None`
+    /// (charged its grant) until the readings cover that window, or the
+    /// whole run since `started` if shorter: a daemon restart or a gap in
+    /// sampling (paused, blocked) would otherwise charge a job that bursts
+    /// every few minutes at whatever one quiet span showed. `None` too
+    /// once its runner stopped refreshing the usage file.
+    pub fn cpu_rate(&mut self, attempt: AttemptId, usage: &Usage, started: Option<i64>, now: i64) -> Option<u32> {
+        let samples = self.cpu_samples.entry(attempt).or_default();
+        let at = usage.sampled_at;
+        if now.saturating_sub(at) > RATE_GAP_MS {
+            samples.clear();
+            return None;
+        }
+        if samples.back().is_some_and(|&(last, _)| at - last > RATE_GAP_MS || at < last) {
+            samples.clear();
+        }
+        if samples.back().is_none_or(|&(last, _)| at - last >= RATE_STEP_MS) {
+            samples.push_back((at, usage.cpu_usage_usec));
+        }
+        // Keep one reading at or before the window's start, to span it.
+        while samples.len() > 2 && samples[1].0 <= at - RATE_WINDOW_MS {
+            samples.pop_front();
+        }
+        let ran = started.map_or(RATE_WINDOW_MS, |started| at.saturating_sub(started));
+        let covered = samples.front().map_or(0, |&(first, _)| at - first);
+        if covered < RATE_WINDOW_MS.min(ran.saturating_sub(RATE_STEP_MS)) {
+            return None;
+        }
+        samples
+            .iter()
+            .zip(samples.iter().skip(1))
+            .filter_map(|(&(t0, u0), &(t1, u1))| {
+                let span = u64::try_from(t1 - t0).ok().filter(|&span| span > 0)?;
+                // usec of CPU per ms of wall is millicores.
+                u32::try_from(u1.saturating_sub(u0) / span).ok()
+            })
+            .max()
+    }
+
+    /// Drop rate readings and ramp peaks of attempts no longer leased.
+    pub fn retain_cpu_samples(&mut self, live: &HashSet<AttemptId>) {
+        self.cpu_samples.retain(|attempt, _| live.contains(attempt));
+        self.ramp_peaks.retain(|attempt, _| live.contains(attempt));
+    }
+
+    /// Note the attempt's resident peak the first time a pass sees it past
+    /// its ramp, if that is soon enough after the ramp's end to be its
+    /// ramp-end peak (not after a daemon restart, say).
+    pub fn note_ramp_peak(&mut self, attempt: AttemptId, started: Option<i64>, usage: &Usage, ramp_ms: u64, now: i64) {
+        let Some(started) = started else {
+            return;
+        };
+        let ran = u64::try_from(now.saturating_sub(started)).unwrap_or(0);
+        if ran >= ramp_ms && ran < ramp_ms + RAMP_PEAK_SLACK_MS && !self.ramp_peaks.contains_key(&attempt) {
+            self.ramp_peaks.insert(attempt, usage.resident_peak.max(usage.resident));
+        }
+    }
+
+    pub fn take_ramp_peak(&mut self, attempt: AttemptId) -> Option<u64> {
+        self.ramp_peaks.remove(&attempt)
+    }
+
+    /// Set each leased scope's memory.high and oom_score_adj from its
+    /// charge (see [`elastic_highs`]). `headroom` is the memory the fit
+    /// has left once every charge is held.
+    pub fn apply_elastic(&mut self, scopes: &[ElasticScope], headroom: i128, isolation: &crate::config::Isolation) {
+        let Some(slice) = self.slice.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut plan: Vec<(ElasticScope, u64)> = Vec::new();
+        for scope in scopes {
+            let dir = slice.join(&scope.unit);
+            let Some(max) = fs::read_to_string(dir.join("memory.max")).ok().and_then(|text| text.trim().parse::<u64>().ok()) else {
+                continue;
+            };
+            plan.push((scope.clone(), cgroup::memory_high(max)));
+        }
+        plan.sort_by_key(|(scope, _)| scope.started_at);
+        let inputs: Vec<(u64, u64)> = plan.iter().map(|(scope, ceiling)| (scope.charge, *ceiling)).collect();
+        let highs = elastic_highs(&inputs, headroom);
+        let overcommitted: Vec<usize> =
+            (0..plan.len()).filter(|&i| plan[i].0.charge < plan[i].0.forecast).collect();
+        let mut live = HashSet::new();
+        for (i, ((scope, ceiling), high)) in plan.iter().zip(highs).enumerate() {
+            live.insert(scope.unit.clone());
+            let dir = slice.join(&scope.unit);
+            let last = self.elastic.highs.get(&scope.unit).copied().unwrap_or(*ceiling);
+            if high.abs_diff(last) >= ELASTIC_STEP || (high == *ceiling && last != *ceiling) {
+                match fs::write(dir.join("memory.high"), format!("{high}\n")) {
+                    Ok(()) => {
+                        tracing::debug!("{}: memory.high {last} -> {high}", scope.unit);
+                        self.elastic.highs.insert(scope.unit.clone(), high);
+                    }
+                    Err(err) => tracing::debug!("{}: writing memory.high: {err}", scope.unit),
+                }
+            }
+            // Newest overcommitted highest, all below a ramping job's: a
+            // slice OOM then takes the newcomer, which requeues cheaply, not
+            // a job hours in that its room was lent from.
+            let adj = overcommitted.iter().position(|&k| k == i).map_or(isolation.settled_oom_score_adj, |rank| {
+                let (settled, ramp) = (isolation.settled_oom_score_adj, isolation.ramp_oom_score_adj);
+                settled + (ramp - settled).max(0) * (rank as i32 + 1) / (overcommitted.len() as i32 + 1)
+            });
+            let fresh = self.elastic.adjs.get(&scope.unit).is_some_and(|&(value, at)| {
+                value == adj && now.saturating_duration_since(at) < ELASTIC_ADJ_REFRESH
+            });
+            let settled = adj == isolation.settled_oom_score_adj && !self.elastic.adjs.contains_key(&scope.unit);
+            if !fresh && !settled {
+                write_oom_score_adj(&dir, adj);
+                self.elastic.adjs.insert(scope.unit.clone(), (adj, now));
+            }
+        }
+        self.elastic.highs.retain(|unit, _| live.contains(unit));
+        self.elastic.adjs.retain(|unit, _| live.contains(unit));
+    }
+
+    /// Whether the host counts as short, given whether it reads short now.
+    fn short_held(&mut self, short_now: bool, now: Instant) -> bool {
+        let (short, clear_since) = &mut self.short;
+        if short_now {
+            *short = true;
+            *clear_since = None;
+        } else if *short {
+            let since = *clear_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= controller::EPISODE_CALM {
+                *short = false;
+                *clear_since = None;
+            }
+        }
+        *short
+    }
+
     pub fn cached(&self, job: JobId) -> Option<Forecast> {
         self.forecasts.get(&job).copied()
     }
@@ -182,8 +342,10 @@ impl Admission {
             .and_then(cgroup::limit_reading)
             .is_some_and(|slice| at_limit(&slice));
         self.scopes = self.read_scopes(Instant::now());
-        let squeezed = slice_at_cap || mem_available <= self.memory_reserve;
-        jobs.memory_full = controller::jobs_memory_full(jobs.memory_full, squeezed, &self.scopes);
+        let short = self.short_held(host_short(mem_available, self.memory_reserve), Instant::now());
+        let squeezed = slice_at_cap || short;
+        jobs.memory_full =
+            controller::jobs_memory_full(jobs.memory_full, squeezed, &self.scopes, self.jobs_memory_full);
         let slice_room = self.slice.as_deref().and_then(|dir| {
             let max: u64 = fs::read_to_string(dir.join("memory.max"))
                 .ok()?
@@ -226,15 +388,23 @@ impl Admission {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(reading) = cgroup::limit_reading(&entry.path()) else {
+            let Some(mut reading) = cgroup::limit_reading(&entry.path()) else {
                 continue;
             };
+            // Below a memory.high the daemon lowered, the job reclaims for
+            // the queue's shortage, not its own declaration: judged against
+            // that alone, its pressure counts and no "raise --memory".
+            let lowered = self.elastic.lowered(&name, reading.max);
+            if lowered {
+                reading = reading.against_declared();
+            }
             let job = job_of_scope(&name);
-            let (events, mut last) = self
-                .limit_seen
-                .get(&name)
-                .copied()
-                .unwrap_or((reading.limit_events, None));
+            let (events, mut last) = match self.limit_seen.get(&name) {
+                Some(&(events, last, basis)) if basis == lowered => (events, last),
+                // First sight, or the count's basis changed: no climb yet.
+                Some(&(_, last, _)) => (reading.limit_events, last),
+                None => (reading.limit_events, None),
+            };
             if at_limit(&reading) || reading.limit_events > events {
                 last = Some(now);
             }
@@ -244,7 +414,7 @@ impl Admission {
                 at_own_limit: job.is_some()
                     && last.is_some_and(|at| now.saturating_duration_since(at) < AT_LIMIT_HOLD),
             });
-            seen.insert(name, (reading.limit_events, last));
+            seen.insert(name, (reading.limit_events, last, lowered));
         }
         self.limit_seen = seen;
         scopes.sort_by_key(|scope| scope.job);
@@ -489,27 +659,179 @@ pub fn learnable(usage: &Usage, ending: Ending, ramp_ms: u64) -> bool {
     }
 }
 
-/// Build the controller's view of one leased attempt.
+/// Readings for the CPU rate are kept at least this far apart, so one
+/// rate spans a burst rather than a sampling tick.
+pub const RATE_STEP_MS: i64 = 15_000;
+/// How far back the recent CPU rate looks: a job is charged its busiest
+/// span in this window, so a burst every few minutes stays charged.
+pub const RATE_WINDOW_MS: i64 = 300_000;
+/// Readings further apart than this (or a usage file this stale) are a gap
+/// in sampling, not a span: the history restarts after it.
+const RATE_GAP_MS: i64 = 4 * RATE_STEP_MS;
+/// Smallest CPU charge, and the step charges round up to.
+const CPU_CHARGE_STEP: u32 = 250;
+
+/// The host is short of memory once `MemAvailable` is within half the
+/// reserve of it: a job or two ramping can take it under, so the jobs'
+/// memory stalls may be the machine's and not each job's own.
+fn host_short(mem_available: u64, reserve: u64) -> bool {
+    mem_available <= reserve.saturating_add(reserve / 2)
+}
+
+/// What a running attempt past its ramp is charged against the CPU budget:
+/// its recent rate with a quarter's margin, rounded up, never above its
+/// grant (it cannot use more than its cpuset) nor below a quarter CPU.
+pub fn cpu_charge(rate: u32, grant: u32) -> u32 {
+    let margined = rate.saturating_add(rate / 4);
+    margined.div_ceil(CPU_CHARGE_STEP).max(1).saturating_mul(CPU_CHARGE_STEP).min(grant.max(CPU_CHARGE_STEP))
+}
+
+/// Slack past a time limit and its kill grace, for the runner's poll and
+/// the scope's teardown.
+const DEADLINE_SLACK_MS: u64 = 5_000;
+
+/// The longest a command may run: its time limit, the SIGTERM grace that
+/// follows it, and slack. The runner enforces it, so unlike a forecast wall
+/// it is a bound.
+pub fn bounded_wall(time_limit_ms: Option<i64>, grace_ms: u64) -> Option<u64> {
+    time_limit_ms
+        .and_then(|limit| u64::try_from(limit).ok())
+        .map(|limit| limit.saturating_add(grace_ms).saturating_add(DEADLINE_SLACK_MS))
+}
+
+/// Build the controller's view of one leased attempt. `bound_ms` is
+/// [`bounded_wall`] of its time limit: it ends by then at the latest.
+/// `cpu_rate` is [`Admission::cpu_rate`].
+#[allow(clippy::too_many_arguments)]
 pub fn running(
     attempt: AttemptId,
     forecast: Option<Forecast>,
     started_at: Option<i64>,
     usage: Option<&Usage>,
     vram: Option<u64>,
+    bound_ms: Option<u64>,
+    cpu_rate: Option<u32>,
     ramp_ms: u64,
     now: i64,
 ) -> Running {
     let forecast = forecast.map(demand).unwrap_or_default();
+    let in_ramp = started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64);
+    let wall = match (forecast.wall_ms, bound_ms) {
+        (Some(wall), Some(bound)) => Some(wall.min(bound)),
+        (wall, bound) => wall.or(bound),
+    };
     Running {
         attempt_id: attempt,
         forecast,
         resident: usage.map_or(0, |usage| usage.resident),
         vram,
-        ramping: started_at.is_none_or(|at| now.saturating_sub(at) < ramp_ms as i64),
-        ends_at: started_at.zip(forecast.wall_ms).map(|(at, wall)| {
+        // A tiny job's ramp cannot surprise anyone: it is not in the window.
+        ramping: !forecast.tiny && in_ramp,
+        // While it ramps, or until its rate is known, it may use its whole
+        // grant.
+        cpu_charge: match cpu_rate {
+            Some(rate) if !in_ramp => cpu_charge(rate, forecast.cpu_millis),
+            _ => forecast.cpu_millis,
+        },
+        memory_charge: memory_charge(&forecast, usage, in_ramp),
+        ends_at: started_at.zip(wall).map(|(at, wall)| {
             at.saturating_add(i64::try_from(wall).unwrap_or(i64::MAX))
         }),
     }
+}
+
+/// How long after its ramp ends a pass may first see an attempt and still
+/// take its resident peak for the ramp-end one.
+const RAMP_PEAK_SLACK_MS: u64 = 60_000;
+/// memory.high moves at least this far, so a pass doesn't rewrite it for
+/// every page.
+const ELASTIC_STEP: u64 = 64 << 20;
+/// oom_score_adj is rewritten this often, for processes forked since and
+/// the runner's own settle at ramp end.
+const ELASTIC_ADJ_REFRESH: Duration = Duration::from_secs(15);
+
+/// A leased attempt's scope, for the elastic memory.high.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElasticScope {
+    pub unit: String,
+    pub started_at: i64,
+    /// What the fit charges it ([`memory_charge`]).
+    pub charge: u64,
+    /// What it would be charged without the measured charge: lent room
+    /// when the charge is lower.
+    pub forecast: u64,
+}
+
+#[derive(Debug, Default)]
+struct Elastic {
+    highs: HashMap<String, u64>,
+    adjs: HashMap<String, (i32, Instant)>,
+}
+
+impl Elastic {
+    /// The daemon holds the scope's memory.high below what its memory.max
+    /// implies.
+    fn lowered(&self, unit: &str, max: Option<u64>) -> bool {
+        match (self.highs.get(unit), max) {
+            (Some(&high), Some(max)) => high < cgroup::memory_high(max),
+            _ => false,
+        }
+    }
+}
+
+/// memory.high for each scope, oldest first, from its `(charge, ceiling)`
+/// (ceiling: the memory.high its memory.max implies). A scope charged its
+/// ceiling keeps it. One charged less (its room lent to the queue) may
+/// grow to its charge, plus what is left of `headroom` once older scopes
+/// took theirs. Past that it reclaims in its own scope before the slice
+/// overflows and the kernel picks a victim among its neighbours: the
+/// newest job is throttled first, a job hours in last. The sum of what is
+/// handed out never exceeds `headroom`.
+pub fn elastic_highs(scopes: &[(u64, u64)], headroom: i128) -> Vec<u64> {
+    let mut left = u64::try_from(headroom.max(0)).unwrap_or(u64::MAX);
+    scopes
+        .iter()
+        .map(|&(charge, ceiling)| {
+            if charge >= ceiling {
+                return ceiling;
+            }
+            let share = (ceiling - charge).min(left);
+            left -= share;
+            charge + share
+        })
+        .collect()
+}
+
+/// Write `adj` to every process in the cgroup `dir`, best effort.
+fn write_oom_score_adj(dir: &std::path::Path, adj: i32) {
+    let Ok(procs) = fs::read_to_string(dir.join("cgroup.procs")) else {
+        return;
+    };
+    for pid in procs.lines().filter(|line| !line.is_empty()) {
+        let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), adj.to_string());
+    }
+}
+
+/// What a running attempt is charged against memory. In its ramp, or if
+/// a run of it grew well past its ramp-end peak (np-rank), its forecast:
+/// the declaration while unconfirmed. Past it, its peak so far with a
+/// quarter's margin, no less than its learned peak and never above the
+/// forecast: declarations ran 3-10x real use, and holding them for a whole
+/// run kept the GPU at 15% with eight GPU jobs queued. The scope's
+/// memory.max stays the declaration; the elastic memory.high makes a job
+/// growing past its charge reclaim in its own scope first.
+pub fn memory_charge(forecast: &Demand, usage: Option<&Usage>, in_ramp: bool) -> u64 {
+    let Some(usage) = usage else {
+        return forecast.memory;
+    };
+    let charge = if in_ramp || forecast.late_peak {
+        forecast.memory
+    } else {
+        let peak = usage.resident_peak.max(usage.resident);
+        let margined = (u128::from(peak) * u128::from(resources::MEASURED_MEMORY_PERMILLE) / 1000) as u64;
+        margined.max(forecast.memory_floor).min(forecast.memory)
+    };
+    charge.max(usage.resident)
 }
 
 pub fn demand(forecast: Forecast) -> Demand {
@@ -518,7 +840,10 @@ pub fn demand(forecast: Forecast) -> Demand {
         vram: forecast.vram_bytes,
         cpu_millis: forecast.cpu_millis,
         memory_floor: forecast.memory_floor,
+        vram_floor: forecast.vram_floor,
         wall_ms: forecast.wall_ms,
+        tiny: forecast.tiny,
+        late_peak: forecast.late_peak,
     }
 }
 
@@ -660,6 +985,188 @@ mod tests {
         adm
     }
 
+    /// A time limit bounds when an attempt ends, with its kill grace; a
+    /// forecast wall within it still decides.
+    #[test]
+    fn a_time_limit_bounds_the_end_of_a_running_attempt() {
+        let bound = bounded_wall(Some(900_000), 30_000);
+        assert_eq!(bound, Some(935_000));
+        let forecast = resources::forecast(&resources::Declared::default(), &[], &[], &resources::ForecastPolicy::default());
+        let end = |forecast: Forecast, bound| running(1, Some(forecast), Some(1_000), None, None, bound, None, 30_000, 2_000).ends_at;
+        assert_eq!(end(forecast, None), None);
+        assert_eq!(end(forecast, bound), Some(936_000));
+        let short = Forecast { wall_ms: Some(60_000), ..forecast };
+        assert_eq!(end(short, bound), Some(61_000));
+    }
+
+    /// Live, 2026-11-22: GPU jobs granted 4 CPUs averaged 0.2-1.4, and the
+    /// summed grants held the GPU at 13% with nine GPU jobs queued. Past
+    /// its ramp a job is charged its busiest recent span, with margin.
+    #[test]
+    fn a_running_job_is_charged_its_recent_cpu_use_after_its_ramp() {
+        assert_eq!(cpu_charge(0, 4000), 250, "a floor");
+        assert_eq!(cpu_charge(700, 4000), 1000, "875 rounds up");
+        assert_eq!(cpu_charge(3900, 4000), 4000, "never above the grant");
+        let mut adm = Admission::new(&Config::default());
+        let at = |sampled_at: i64, cpu_secs: u64| Usage {
+            sampled_at,
+            cpu_usage_usec: cpu_secs * 1_000_000,
+            ..Usage::default()
+        };
+        assert_eq!(adm.cpu_rate(7, &at(0, 0), Some(0), 0), None, "one reading is no rate");
+        assert_eq!(adm.cpu_rate(7, &at(5_000, 5), Some(0), 5_000), None, "too close to span a burst");
+        // 15 s at one CPU, then 15 s at three.
+        assert_eq!(adm.cpu_rate(7, &at(15_000, 15), Some(0), 15_000), Some(1000));
+        assert_eq!(adm.cpu_rate(7, &at(30_000, 60), Some(0), 30_000), Some(3000));
+        // The burst is charged until it leaves the five-minute window.
+        let mut cpu = 60;
+        let mut rate = None;
+        for step in 3..=22 {
+            cpu += 15;
+            rate = adm.cpu_rate(7, &at(step * 15_000, cpu), Some(0), step * 15_000);
+            if step * 15_000 < 30_000 + RATE_WINDOW_MS {
+                assert_eq!(rate, Some(3000), "step {step}");
+            }
+        }
+        assert_eq!(rate, Some(1000));
+        // Ramping, or without a rate, it is charged its grant.
+        let forecast = resources::forecast(&resources::Declared::default(), &[], &[], &resources::ForecastPolicy::default());
+        let charge = |started: i64, rate| running(1, Some(forecast), Some(started), None, None, None, rate, 30_000, 100_000).cpu_charge;
+        assert_eq!(charge(0, Some(700)), 1000);
+        assert_eq!(charge(0, None), 4000);
+        assert_eq!(charge(90_000, Some(700)), 4000, "still ramping");
+        adm.retain_cpu_samples(&HashSet::new());
+        assert_eq!(adm.cpu_rate(7, &at(400_000, 500), Some(0), 400_000), None);
+    }
+
+    /// Red team: after a daemon restart (or a gap in sampling) one quiet
+    /// span would charge a job that bursts every two minutes a quarter
+    /// CPU, and every running job at once. Until the readings cover the
+    /// rate window again, it is charged its grant.
+    #[test]
+    fn a_rate_needs_its_window_covered_after_a_gap() {
+        let mut adm = Admission::new(&Config::default());
+        let at = |sampled_at: i64, cpu_secs: u64| Usage {
+            sampled_at,
+            cpu_usage_usec: cpu_secs * 1_000_000,
+            ..Usage::default()
+        };
+        let hour = 3_600_000;
+        // Fresh history on an hour-old attempt.
+        let mut rate = None;
+        for step in 0..=20 {
+            let t = hour + step * 15_000;
+            rate = adm.cpu_rate(7, &at(t, step as u64 * 15), Some(0), t);
+            if step * 15_000 < RATE_WINDOW_MS {
+                assert_eq!(rate, None, "step {step}");
+            }
+        }
+        assert_eq!(rate, Some(1000));
+        // A two-minute gap restarts it.
+        let t = hour + 20 * 15_000 + 120_000;
+        assert_eq!(adm.cpu_rate(7, &at(t, 100), Some(0), t), None);
+        assert_eq!(adm.cpu_rate(7, &at(t + 15_000, 101), Some(0), t + 15_000), None);
+        // A usage file its runner stopped refreshing.
+        assert_eq!(adm.cpu_rate(7, &at(t + 15_000, 101), Some(0), t + 120_000), None);
+    }
+
+    /// Live, 2026-11-22: three jobs charged their 8G declarations used
+    /// 1.1-1.9G and held the GPU at 15%. Past its ramp a job is charged its
+    /// peak so far with margin; np-rank, at 2G now but 11.2G at its peak,
+    /// stays charged near its 13G cap.
+    #[test]
+    fn past_its_ramp_a_job_is_charged_its_peak_with_margin() {
+        let gib = 1u64 << 30;
+        let declared = Demand { memory: 8 * gib, ..Demand::default() };
+        let used = |resident: u64, peak: u64| Usage { resident, resident_peak: peak, ..Usage::default() };
+        let quiet = used(gib, 2 * gib);
+        assert_eq!(memory_charge(&declared, Some(&quiet), true), 8 * gib, "ramping: the declaration");
+        assert_eq!(memory_charge(&declared, Some(&quiet), false), 5 * gib / 2);
+        assert_eq!(memory_charge(&declared, None, false), 8 * gib, "unmeasured");
+        let late = Demand { late_peak: true, ..declared };
+        assert_eq!(memory_charge(&late, Some(&quiet), false), 8 * gib, "a late peak in its history");
+        let learned = Demand { memory_floor: 3 * gib, ..declared };
+        assert_eq!(memory_charge(&learned, Some(&quiet), false), 3 * gib, "no less than its learned peak");
+        let np_rank = Demand { memory: 13 * gib, ..Demand::default() };
+        assert_eq!(memory_charge(&np_rank, Some(&used(2 * gib, 11 * gib + gib / 5)), false), 13 * gib);
+        assert_eq!(memory_charge(&declared, Some(&used(9 * gib, 9 * gib)), false), 9 * gib, "never below what it holds");
+    }
+
+    /// Room lent past the charges goes oldest first, and never sums past
+    /// the headroom; a scope charged its ceiling keeps it.
+    #[test]
+    fn elastic_highs_lend_the_headroom_oldest_first() {
+        let gib = 1u64 << 30;
+        let scopes = [(2 * gib, 7 * gib), (3 * gib, 3 * gib), (gib, 10 * gib)];
+        assert_eq!(elastic_highs(&scopes, 4 * i128::from(gib)), vec![6 * gib, 3 * gib, gib]);
+        assert_eq!(elastic_highs(&scopes, 6 * i128::from(gib)), vec![7 * gib, 3 * gib, 2 * gib]);
+        assert_eq!(elastic_highs(&scopes, -i128::from(gib)), vec![2 * gib, 3 * gib, gib]);
+        assert_eq!(elastic_highs(&scopes, i128::MAX), vec![7 * gib, 3 * gib, 10 * gib]);
+    }
+
+    /// The daemon writes memory.high, restores it once room returns, and
+    /// judges a scope at a high it lowered against its declaration: that
+    /// reclaim is the queue's shortage, its PSI counts, and its owner is
+    /// not told to raise --memory.
+    #[test]
+    fn a_lowered_memory_high_is_written_and_not_the_jobs_own_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let gib = 1u64 << 30;
+        let (old, new) = ("mlq-1-1-abcdef12.scope", "mlq-2-2-abcdef12.scope");
+        fake_slice(dir.path(), 0.0, &[(old, gib, 8 * gib, 0, 0.0), (new, gib, 8 * gib, 0, 0.0)]);
+        let mut adm = fake_admission(dir.path());
+        let scope = |unit: &str, started_at| ElasticScope { unit: unit.into(), started_at, charge: 2 * gib, forecast: 8 * gib };
+        let isolation = Config::default().isolation;
+        let high = |unit: &str| -> u64 { fs::read_to_string(dir.path().join(unit).join("memory.high")).unwrap().trim().parse().unwrap() };
+        adm.apply_elastic(&[scope(new, 2), scope(old, 1)], i128::from(gib), &isolation);
+        assert_eq!((high(old), high(new)), (3 * gib, 2 * gib), "the newest gets none of the room");
+        // The new job reclaims at 2G: high events climb, resident at the line.
+        let limits = Config::default().admission.limits();
+        let at_high = (new, 2 * gib, 8 * gib, 50u64, 30.0);
+        fake_slice(dir.path(), 30.0, &[(old, gib, 8 * gib, 0, 0.0), at_high]);
+        adm.host();
+        fake_slice(dir.path(), 30.0, &[(old, gib, 8 * gib, 0, 0.0), (new, 2 * gib, 8 * gib, 90, 30.0)]);
+        let trip = crate::controller::pressure_trip(&adm.host(), &limits);
+        assert!(adm.scopes.iter().all(|scope| !scope.at_own_limit));
+        assert!(trip.is_none(), "one scope stalling alone, nothing short: {trip:?}");
+        // Room returns: both are restored to what their memory.max implies.
+        adm.apply_elastic(&[scope(new, 2), scope(old, 1)], 100 * i128::from(gib), &isolation);
+        let ceiling = cgroup::memory_high(8 * gib);
+        assert_eq!((high(old), high(new)), (ceiling, ceiling));
+        assert!(!adm.elastic.lowered(new, Some(8 * gib)));
+    }
+
+    /// The ramp-end peak is noted only by a pass that sees the attempt
+    /// soon after its ramp ends, and once.
+    #[test]
+    fn the_ramp_end_peak_is_noted_once_near_the_ramp_end() {
+        let mut adm = Admission::new(&Config::default());
+        let used = |peak: u64| Usage { resident_peak: peak, ..Usage::default() };
+        adm.note_ramp_peak(1, Some(0), &used(1), 120_000, 100_000);
+        assert_eq!(adm.ramp_peaks.get(&1), None, "still ramping");
+        adm.note_ramp_peak(1, Some(0), &used(2), 120_000, 121_000);
+        adm.note_ramp_peak(1, Some(0), &used(3), 120_000, 125_000);
+        assert_eq!(adm.take_ramp_peak(1), Some(2));
+        adm.note_ramp_peak(2, Some(0), &used(5), 120_000, 3_600_000);
+        assert_eq!(adm.take_ramp_peak(2), None, "first seen an hour in: after a restart");
+    }
+
+    /// A tiny job holds no ramp-window slot, even just started.
+    #[test]
+    fn a_tiny_job_is_never_ramping() {
+        let declared = resources::Declared {
+            memory_bytes: Some(1 << 28),
+            cpu_millis: Some(1000),
+            vram_bytes: Some(0),
+            ..resources::Declared::default()
+        };
+        let forecast = resources::forecast(&declared, &[], &[], &resources::ForecastPolicy::default());
+        assert!(forecast.tiny);
+        let just_started = |forecast| running(1, Some(forecast), Some(0), None, None, None, None, 30_000, 1_000).ramping;
+        assert!(!just_started(forecast));
+        assert!(just_started(Forecast { tiny: false, ..forecast }));
+    }
+
     /// Red team rt12 (live, 23035): one job thrashing at its own 3G cap
     /// pushed the slice's memory full to 75-91%, and the gate held every
     /// start while the host had 25 GB available.
@@ -727,8 +1234,10 @@ mod tests {
         fs::write(dir.path().join(unit).join("memory.stat"), format!("file {}\nshmem 0\n", 6u64 << 30)).unwrap();
         let limits = Config::default().admission.limits();
         let mut adm = fake_admission(dir.path());
-        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
         assert!(!adm.scopes[0].at_own_limit);
+        adm.memory_reserve = u64::MAX;
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
     }
 
     /// Red team S3: a cgroup in the slice that is no attempt scope (one a
@@ -740,8 +1249,15 @@ mod tests {
         fake_slice(dir.path(), 30.0, &[("escaped.scope", cap, cap, 50, 30.0)]);
         let limits = Config::default().admission.limits();
         let mut adm = fake_admission(dir.path());
-        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some(), "it always counts");
         assert_eq!(adm.scopes[0].job, None);
+        assert!(!adm.scopes[0].at_own_limit);
+        // Its pressure is never discounted as its own: beside a job at its
+        // cap it counts.
+        let at_cap = ("mlq-2-2-abcdef12.scope", cap, cap, 9, 91.0);
+        fake_slice(dir.path(), 30.0, &[("escaped.scope", cap, cap, 50, 30.0), at_cap]);
+        let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
+        assert!(trip.starts_with("jobs memory full 30.00%"), "{trip}");
     }
 
     #[test]
@@ -775,12 +1291,84 @@ mod tests {
         let limits = Config::default().admission.limits();
         let mut adm = fake_admission(dir.path());
         // First sight: no earlier count to compare with.
-        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        adm.host();
+        assert!(!adm.scopes[0].at_own_limit);
         fake_slice(dir.path(), 40.0, &[(unit, 5 << 30, cap, 180, 40.0)]);
         assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
         // Still held as at its limit while its PSI decays.
         assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
         assert!(adm.scopes[0].at_own_limit);
+    }
+
+    /// Live, 2026-11-22: 23122 read 11-21% memory full at half its 5G cap
+    /// (mmap'd parquet refaulting) with 24 GB available and no scope at a
+    /// limit, and held every start. A job's own churn is not a shortage;
+    /// it counts once the host nears its reserve, or beside a job at its
+    /// cap.
+    #[test]
+    fn a_jobs_own_churn_holds_starts_only_when_memory_is_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let churn = ("mlq-23122-1-abcdef12.scope", 5u64 << 29, 5u64 << 30, 0u64, 20.9);
+        fake_slice(dir.path(), 20.9, &[churn]);
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
+        // Near the reserve, within its margin: short. (The real host's
+        // MemAvailable moves between readings; the bounds leave it room.)
+        let available = cgroup::meminfo().unwrap().1;
+        adm.memory_reserve = available / 10 * 9;
+        let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
+        assert!(trip.starts_with("jobs memory full 20.90%"), "{trip}");
+        // Short is held until clear for a minute (see short_held).
+        adm.memory_reserve = available / 3;
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        let mut adm = fake_admission(dir.path());
+        adm.memory_reserve = available / 3;
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
+        // Beside a job at its own cap, the pressure its limit doesn't explain counts.
+        let cap = 3u64 << 30;
+        fake_slice(dir.path(), 60.0, &[churn, ("mlq-23123-2-abcdef12.scope", cap, cap, 9, 91.0)]);
+        let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
+        assert!(trip.starts_with("jobs memory full 20.90%"), "{trip}");
+        // Two jobs stalling at once evict each other: MemAvailable, page
+        // cache and all, says nothing then.
+        let dir = tempfile::tempdir().unwrap();
+        let mut adm = fake_admission(dir.path());
+        adm.memory_reserve = available / 3;
+        let other = ("mlq-23124-3-abcdef12.scope", 5u64 << 29, 5u64 << 30, 0u64, 12.0);
+        fake_slice(dir.path(), 30.0, &[churn, other]);
+        let trip = crate::controller::pressure_trip(&adm.host(), &limits).unwrap();
+        assert!(trip.starts_with("jobs memory full 20.90%"), "{trip}");
+        let quiet = ("mlq-23124-3-abcdef12.scope", 5u64 << 29, 5u64 << 30, 0u64, 9.0);
+        fake_slice(dir.path(), 30.0, &[churn, quiet]);
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None, "one stalls, alone");
+    }
+
+    /// Red team L1: the host reads short until clear for a minute, so the
+    /// gate doesn't flip between counting the slice and ignoring it while
+    /// MemAvailable hovers at the line.
+    #[test]
+    fn the_host_stays_short_until_clear_for_a_minute() {
+        let mut adm = Admission::new(&Config::default());
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert!(!adm.short_held(false, at(0)));
+        assert!(adm.short_held(true, at(1)));
+        assert!(adm.short_held(false, at(2)));
+        assert!(adm.short_held(false, at(61)), "59 s clear");
+        assert!(adm.short_held(true, at(62)), "short again: the clock restarts");
+        assert!(adm.short_held(false, at(63)));
+        assert!(adm.short_held(false, at(122)));
+        assert!(!adm.short_held(false, at(123)));
+    }
+
+    #[test]
+    fn the_host_is_short_within_half_its_reserve() {
+        let gib = 1u64 << 30;
+        assert!(host_short(15 * gib, 10 * gib));
+        assert!(!host_short(15 * gib + 1, 10 * gib));
+        assert!(host_short(0, 0));
+        assert!(host_short(u64::MAX, u64::MAX));
     }
 
     #[test]

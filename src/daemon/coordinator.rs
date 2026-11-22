@@ -32,7 +32,7 @@ use crate::protocol::{
     self, DaemonStatusView, ErrorBody, JobUpdateView, LogPathsView, Op, Reply, Request, ResolveAs,
     Response, SubmitParams, error_codes,
 };
-use crate::scheduler::{self, ReservationSnapshot};
+use crate::scheduler::{self, Fit, ReservationSnapshot};
 
 use super::admission::{self, Admission};
 use super::views;
@@ -411,6 +411,7 @@ impl Coordinator {
                 &self.paths,
                 self.admission_blocked.is_some(),
                 self.admission.as_ref(),
+                admission::controlled(&self.config),
             )?)),
             Op::SubscribeJob { job, after } => {
                 if after.is_some_and(|cursor| cursor < 0) {
@@ -601,6 +602,14 @@ impl Coordinator {
             tx.commit().map_err(ApiError::from)?;
             (reply, actions)
         };
+        // A forecast is made from the declaration: a changed one is
+        // forecast again (23060, 23071: declared `--vram 0` after submit,
+        // still charged the 4G cold default, and waited for VRAM).
+        if let Op::SetResources { job, .. } = op
+            && let Some(adm) = &mut self.admission
+        {
+            adm.forget(*job);
+        }
         for action in actions {
             self.perform(action);
         }
@@ -1339,7 +1348,13 @@ impl Coordinator {
         {
             let tx = self.conn.transaction()?;
             db::finalize_attempt(&tx, attempt.id, state, exit_code, term_signal, message, now)?;
-            if let Some(usage) = &measured.usage {
+            let usage = measured.usage.clone().map(|mut usage| {
+                if usage.ramp_peak.is_none() {
+                    usage.ramp_peak = self.admission.as_mut().and_then(|adm| adm.take_ramp_peak(attempt.id));
+                }
+                usage
+            });
+            if let Some(usage) = &usage {
                 // A peak teaches the next forecast only when it means
                 // something: the run finished, ran out of memory, or got
                 // past the ramp where most jobs reach their peak.
@@ -1621,6 +1636,16 @@ impl Coordinator {
         if eligible.iter().all(|candidate| started.contains(&candidate.job_id)) {
             return Vec::new();
         }
+        // A job waiting on its own child is idle because of the queue, not
+        // stalled: killing it wastes the child's purpose (np-rank, 13G and
+        // 6 CPUs, killed after 17 min while its GPU child queued).
+        let parents = self.waiting_parents(leases, eligible, controlled);
+        let leases: Vec<_> = leases
+            .iter()
+            .filter(|(_, lease)| !parents.contains(&lease.job_id))
+            .cloned()
+            .collect();
+        let leases = leases.as_slice();
         let all = || leases.iter().map(|(attempt, _)| *attempt).collect();
         if !controlled {
             return all();
@@ -1645,6 +1670,66 @@ impl Coordinator {
                 .collect();
         }
         Vec::new()
+    }
+
+    /// The parents the stall detector must leave alone: they wait on a
+    /// child that is making progress or can. A parent whose running child
+    /// is a leaf (no live child of its own) waits on work that runs. Of the
+    /// parents whose urgent child could start beside them and their waiting
+    /// ancestors, only the highest ranked (priority, then age): exempting
+    /// two would let each child need the room the other parent holds, and
+    /// neither ever start. Every exempt parent's ancestors wait on it, and
+    /// are exempt too. A child that can never fit beside its lineage
+    /// leaves the lineage to the detector, which breaks the cycle.
+    fn waiting_parents(
+        &self,
+        leases: &[(AttemptId, scheduler::ActiveLease)],
+        eligible: &[scheduler::Candidate],
+        controlled: bool,
+    ) -> HashSet<JobId> {
+        let children = match db::live_children(&self.conn) {
+            Ok(children) => children,
+            Err(err) => {
+                tracing::warn!("reading live children for the stall detector: {err:#}");
+                return HashSet::new();
+            }
+        };
+        let parent_of: HashMap<JobId, JobId> = children.iter().map(|child| (child.job, child.parent)).collect();
+        let limit_of: HashMap<JobId, u32> = leases.iter().map(|(_, lease)| (lease.job_id, lease.limit)).collect();
+        let mut waiting: Vec<JobId> = children
+            .iter()
+            .filter(|child| !child.queued && !children.iter().any(|other| other.parent == child.job))
+            .map(|child| child.parent)
+            .collect();
+        let beside = |candidate: &scheduler::Candidate| -> Option<JobId> {
+            let parent = *parent_of.get(&candidate.job_id)?;
+            let held: Vec<u32> = lineage(parent, &parent_of)
+                .iter()
+                .filter_map(|job| limit_of.get(job).copied())
+                .collect();
+            let fits = !held.is_empty()
+                && scheduler::can_admit(&held, candidate.limit)
+                && (!controlled
+                    || self
+                        .admission
+                        .as_ref()
+                        .is_some_and(|adm| adm.fits_beside_parent.contains(&candidate.job_id)));
+            fits.then_some(parent)
+        };
+        let chosen = eligible
+            .iter()
+            .filter(|candidate| candidate.urgent)
+            .filter_map(beside)
+            .filter_map(|parent| match db::job_row(&self.conn, parent) {
+                Ok(row) => row.map(|row| (row.priority, parent)),
+                Err(err) => {
+                    tracing::warn!("reading parent {parent}: {err:#}");
+                    None
+                }
+            })
+            .min_by_key(|&(priority, parent)| (std::cmp::Reverse(priority), parent));
+        waiting.extend(chosen.map(|(_, parent)| parent));
+        waiting.into_iter().flat_map(|parent| lineage(parent, &parent_of)).collect()
     }
 
     fn schedule(&mut self) -> Result<()> {
@@ -1948,6 +2033,7 @@ impl Coordinator {
         let host = adm.host();
         let (probe_at, vram_used) = adm.vram_by_attempt();
         let mut running = Vec::with_capacity(leases.len());
+        let mut elastic = Vec::with_capacity(leases.len());
         let mut legacy = Vec::new();
         for (attempt_id, _) in leases {
             let row = db::attempt_row(conn, *attempt_id)?.context("leased attempt exists")?;
@@ -1959,21 +2045,57 @@ impl Coordinator {
                 continue;
             };
             let usage = admission::usage(paths, *attempt_id);
+            let cpu_rate = usage
+                .as_ref()
+                .and_then(|usage| adm.cpu_rate(*attempt_id, usage, row.command_started_at, now));
+            if let Some(usage) = &usage {
+                adm.note_ramp_peak(*attempt_id, row.command_started_at, usage, config.admission.ramp_ms, now);
+            }
             // An attempt the probe could not have seen yet holds its whole
             // VRAM forecast.
             let vram = row
                 .command_started_at
                 .filter(|started| *started < probe_at)
                 .map(|_| vram_used.get(attempt_id).copied().unwrap_or(0));
+            // A quarantined attempt has no runner to enforce its limit.
+            let time_limit = match row.state {
+                AttemptState::Quarantined => None,
+                _ => db::job_time_limit(conn, row.job_id)?.and_then(|(limit, _)| limit),
+            };
             running.push(admission::running(
                 *attempt_id,
                 resources.forecast,
                 row.command_started_at,
                 usage.as_ref(),
                 vram,
+                admission::bounded_wall(time_limit, config.cancel_grace_ms),
+                cpu_rate,
                 config.admission.ramp_ms,
                 now,
             ));
+            let attempt = running.last().expect("just pushed");
+            if let Some(unit) = resources.scope_unit {
+                elastic.push(admission::ElasticScope {
+                    unit,
+                    started_at: row.command_started_at.unwrap_or(now),
+                    charge: attempt.memory_charge,
+                    forecast: attempt.forecast.memory.max(attempt.resident),
+                });
+            }
+        }
+        let leased: HashSet<AttemptId> = leases.iter().map(|(attempt, _)| *attempt).collect();
+        adm.retain_cpu_samples(&leased);
+        if legacy.is_empty() {
+            // Before any gate: under pressure is when it matters most.
+            let growth: i128 = running
+                .iter()
+                .map(|a| i128::from(a.memory_charge.saturating_sub(a.resident)))
+                .sum();
+            let mut room = i128::from(host.mem_available) - i128::from(limits.memory_reserve);
+            if let Some(slice) = host.slice_room {
+                room = room.min(i128::from(slice));
+            }
+            adm.apply_elastic(&elastic, room - growth, &config.isolation);
         }
         let ramping: Vec<AttemptId> = running
             .iter()
@@ -1991,11 +2113,11 @@ impl Coordinator {
         }
         let trip = controller::pressure_trip(&host, &limits);
         let backoff = trip.is_some() || std::mem::take(&mut adm.oom_backoff);
-        adm.window.observe(&ramping, !running.is_empty(), backoff);
+        adm.window.observe(&ramping, !running.is_empty(), backoff, Instant::now());
 
         let growth: i128 = running
             .iter()
-            .map(|a| i128::from(a.forecast.memory.saturating_sub(a.resident)))
+            .map(|a| i128::from(a.memory_charge.saturating_sub(a.resident)))
             .sum();
         adm.view = Some(protocol::ControllerView {
             mem_available: host.mem_available,
@@ -2006,6 +2128,8 @@ impl Coordinator {
                 .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
             cpu_budget_millis: limits.cpu_budget_millis,
             cpu_granted_millis: running.iter().map(|a| a.forecast.cpu_millis).sum(),
+            cpu_charged_millis: running.iter().map(|a| a.cpu_charge).sum(),
+            cpu_grant_cap_millis: limits.cpu_grant_cap_millis,
             vram_free: host.vram_free,
             window: adm.window.size,
             ramping: ramping.len() as u32,
@@ -2016,6 +2140,18 @@ impl Coordinator {
                 .filter(|scope| scope.at_own_limit && scope.memory_full >= limits.jobs_memory_full)
                 .filter_map(|scope| Some((scope.job?, scope.memory_full)))
                 .collect(),
+            memory_charges: running
+                .iter()
+                .filter_map(|a| {
+                    let (_, lease) = leases.iter().find(|(attempt, _)| *attempt == a.attempt_id)?;
+                    Some(protocol::MemoryCharge {
+                        job: lease.job_id,
+                        charge: a.memory_charge.max(a.resident),
+                        resident: a.resident,
+                    })
+                })
+                .collect(),
+            vram_never_fits: Vec::new(),
         });
         if let Some(reason) = trip {
             if adm.gate.as_ref().is_none_or(|(gate, _)| *gate != Blocker::PressureBackoff) {
@@ -2028,25 +2164,6 @@ impl Coordinator {
             adm.gate = Some((Blocker::PressureBackoff, reason));
             return Ok(None);
         }
-        let budget = adm.window.budget(ramping.len());
-        if budget == 0 {
-            let reason = format!(
-                "{} attempts ramping; window is {}",
-                ramping.len(),
-                adm.window.size
-            );
-            adm.waits.clear();
-            if !eligible.is_empty() {
-                if let Some(view) = &mut adm.view {
-                    view.gate = Some(reason.clone());
-                }
-                adm.gate = Some((Blocker::RampLimit, reason));
-            } else {
-                adm.gate = None;
-            }
-            return Ok(None);
-        }
-        adm.gate = None;
         let mut demands = BTreeMap::new();
         for candidate in eligible {
             let forecast = match adm.cached(candidate.job_id) {
@@ -2056,8 +2173,86 @@ impl Coordinator {
                     adm.forecast(conn, config, &job)?
                 }
             };
-            demands.insert(candidate.job_id, admission::demand(forecast));
+            let mut demand = admission::demand(forecast);
+            // A time limit bounds the wall the forecast only estimates, so a
+            // job limited to end before the protected job's start backfills
+            // even with no history.
+            let limit = db::job_time_limit(conn, candidate.job_id)?.and_then(|(limit, _)| limit);
+            if let Some(bound) = admission::bounded_wall(limit, config.cancel_grace_ms) {
+                demand.wall_ms = Some(demand.wall_ms.map_or(bound, |wall| wall.min(bound)));
+            }
+            demands.insert(candidate.job_id, demand);
         }
+        let parent_of: HashMap<JobId, JobId> = db::live_children(conn)?
+            .into_iter()
+            .map(|child| (child.job, child.parent))
+            .collect();
+        let attempt_of: HashMap<JobId, AttemptId> = leases.iter().map(|(attempt, lease)| (lease.job_id, *attempt)).collect();
+        let probe = ResourceFit::new(&host, &limits, &running, &demands, 0);
+        if let Some(view) = &mut adm.view {
+            view.vram_never_fits =
+                eligible.iter().filter_map(|candidate| probe.vram_never_fits(candidate.job_id)).collect();
+        }
+        adm.fits_beside_parent = eligible
+            .iter()
+            .filter(|candidate| candidate.urgent)
+            .filter(|candidate| {
+                let Some(&parent) = parent_of.get(&candidate.job_id) else {
+                    return false;
+                };
+                let held: Vec<AttemptId> = lineage(parent, &parent_of)
+                    .iter()
+                    .filter_map(|job| attempt_of.get(job).copied())
+                    .collect();
+                !held.is_empty() && probe.fits_beside(candidate.job_id, &held)
+            })
+            .map(|candidate| candidate.job_id)
+            .collect();
+        let budget = adm.window.budget(ramping.len());
+        if budget == 0 {
+            let reason = format!(
+                "{} attempts ramping; window is {}",
+                ramping.len(),
+                adm.window.size
+            );
+            adm.waits.clear();
+            if eligible.is_empty() {
+                adm.gate = None;
+                return Ok(None);
+            }
+            if let Some(view) = &mut adm.view {
+                view.gate = Some(reason.clone());
+            }
+            adm.gate = Some((Blocker::RampLimit, reason));
+            // Tiny jobs start outside the window, in queue order, each if it
+            // fits: the window holds the others, not resources. None is
+            // protected or bypasses anyone, so this makes no reservation
+            // (one in force keeps its shadow: beside it they wait), and
+            // only those at the head's priority start, so a stream of
+            // lower-priority tiny jobs cannot eat what the head will need.
+            if snapshot.is_some() {
+                return Ok(None);
+            }
+            let head_priority = eligible[0].priority;
+            let mut fit = ResourceFit::new(&host, &limits, &running, &demands, u32::MAX).at(now);
+            let mut limits_held: Vec<u32> = active.iter().map(|lease| lease.limit).collect();
+            let mut outcome = scheduler::PassOutcome::default();
+            for candidate in eligible.iter().filter(|candidate| {
+                candidate.priority >= head_priority
+                    && demands.get(&candidate.job_id).is_some_and(|d| d.tiny)
+            }) {
+                if fit.fits(&limits_held, candidate) {
+                    fit.admit(candidate);
+                    limits_held.push(candidate.limit);
+                    outcome.starts.push(scheduler::Start {
+                        job_id: candidate.job_id,
+                        bypasses: None,
+                    });
+                }
+            }
+            return Ok((!outcome.starts.is_empty()).then_some(outcome));
+        }
+        adm.gate = None;
         let mut fit = ResourceFit::new(&host, &limits, &running, &demands, budget).at(now);
         let outcome = scheduler::plan_pass_with(active, eligible, snapshot, &mut fit);
         let started: HashSet<JobId> = outcome.starts.iter().map(|s| s.job_id).collect();
@@ -2358,6 +2553,114 @@ fn invalidate_reservation_if_protected(
     Ok(())
 }
 
+/// An operator's lower charge for a running job: admission holds the new
+/// value for its live attempt from the next pass, and later attempts are
+/// declared it. Only memory and VRAM, and only down: the cpuset and the
+/// scope's memory limit stay as the attempt started with them, and the fit
+/// still charges at least what the attempt is measured holding. 23022
+/// declared 13G of VRAM, used 1.3G, and held ten GPU jobs for its run.
+fn lower_running_charge(
+    tx: &Transaction<'_>,
+    row: &db::JobRow,
+    change: &crate::resources::Declared,
+) -> ApiResult<()> {
+    let invalid = |message: String| Err(ApiError::new(error_codes::INVALID_ARGUMENT, message));
+    if change.cpu_millis.is_some() || change.stall_timeout_ms.is_some() {
+        return invalid(format!(
+            "job {} is {}: only --memory and --vram can change while it runs \
+             (its attempt keeps the CPUs and stall window it started with)",
+            row.id, row.state
+        ));
+    }
+    // `none` (memory 0, VRAM the clear sentinel) names no charge to hold.
+    if change.memory_bytes == Some(0) || change.vram_bytes == Some(crate::resources::VRAM_CLEAR) {
+        return invalid(format!("job {} is {}: a running charge needs a size, not none", row.id, row.state));
+    }
+    let Some(attempt) = db::live_attempt_for_job(tx, row.id)? else {
+        return Ok(());
+    };
+    let Some(mut forecast) = db::attempt_resources(tx, attempt.id)?.and_then(|r| r.forecast) else {
+        // Count admission: nothing is charged, so only the declaration changes.
+        return Ok(());
+    };
+    let before = forecast;
+    let lower = |current: &mut u64, new: Option<u64>, flag: &str| -> ApiResult<()> {
+        match new {
+            Some(new) if new > *current => invalid(format!(
+                "job {} runs charged {flag} {}; a running charge can only be lowered",
+                row.id,
+                crate::resources::format_bytes(*current)
+            )),
+            Some(new) => {
+                *current = new;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    };
+    lower(&mut forecast.memory_bytes, change.memory_bytes, "--memory")?;
+    lower(&mut forecast.vram_bytes, change.vram_bytes, "--vram")?;
+    forecast.memory_floor = forecast.memory_floor.min(forecast.memory_bytes);
+    forecast.vram_floor = forecast.vram_floor.min(forecast.vram_bytes);
+    db::set_attempt_forecast(tx, attempt.id, &forecast)?;
+    db::append_event(
+        tx,
+        Some(row.id),
+        Some(attempt.id),
+        "charge_lowered",
+        "client",
+        Some(
+            &json!({
+                "memoryBytes": { "from": before.memory_bytes, "to": forecast.memory_bytes },
+                "vramBytes": { "from": before.vram_bytes, "to": forecast.vram_bytes },
+            })
+            .to_string(),
+        ),
+    )?;
+    Ok(())
+}
+
+/// A submission naming a parent (`MLQ_PARENT_JOB`, set by `mlq submit`
+/// inside a job) keeps it only while that job runs: the parent waits on it.
+/// It then ranks at least as high as the parent, so it is never behind work
+/// the parent itself outranks. A parent that is gone or not running is
+/// dropped: there is nothing to wait on it.
+/// `job` and its live ancestors, nearest first.
+fn lineage(job: JobId, parent_of: &HashMap<JobId, JobId>) -> Vec<JobId> {
+    let mut line = vec![job];
+    while let Some(&parent) = parent_of.get(line.last().expect("never empty")) {
+        if line.contains(&parent) {
+            break;
+        }
+        line.push(parent);
+    }
+    line
+}
+
+fn adopt_parent(tx: &Transaction<'_>, params: &SubmitParams) -> ApiResult<SubmitParams> {
+    let mut params = params.clone();
+    let Some(parent) = params.env.get(db::PARENT_ENV) else {
+        return Ok(params);
+    };
+    let parent = parent
+        .parse::<JobId>()
+        .ok()
+        .and_then(|id| db::job_row(tx, id).transpose())
+        .transpose()?
+        .filter(|row| matches!(row.state, JobState::Starting | JobState::Running));
+    match parent {
+        Some(parent) => {
+            params.priority = params.priority.max(parent.priority);
+            // Siblings are matched on this text: `05` and `5` must agree.
+            params.env.insert(db::PARENT_ENV.into(), parent.id.to_string());
+        }
+        None => {
+            params.env.remove(db::PARENT_ENV);
+        }
+    }
+    Ok(params)
+}
+
 fn job_reply(tx: &Transaction<'_>, paths: &Paths, job: JobId) -> ApiResult<Reply> {
     let row = db::job_row(tx, job)?.ok_or_else(|| api_not_found(job))?;
     Ok(Reply::Job {
@@ -2375,16 +2678,6 @@ fn apply_mutation(
     match op {
         Op::SetResources { job, resources } => {
             let row = db::job_row(tx, *job)?.ok_or_else(|| api_not_found(*job))?;
-            if !matches!(row.state, JobState::Queued | JobState::Held) {
-                return Err(ApiError::new(
-                    error_codes::INVALID_STATE,
-                    format!(
-                        "resources can only change while a job waits; job {} is {} \
-                         (a running attempt keeps the grant it started with)",
-                        row.id, row.state
-                    ),
-                ));
-            }
             if resources.is_empty() {
                 return Err(ApiError::new(
                     error_codes::INVALID_ARGUMENT,
@@ -2392,6 +2685,14 @@ fn apply_mutation(
                 ));
             }
             validate_resources(resources, true)?;
+            if matches!(row.state, JobState::Starting | JobState::Running) {
+                lower_running_charge(tx, &row, resources)?;
+            } else if !matches!(row.state, JobState::Queued | JobState::Held) {
+                return Err(ApiError::new(
+                    error_codes::INVALID_STATE,
+                    format!("resources can only change while a job waits or runs; job {} is {}", row.id, row.state),
+                ));
+            }
             invalidate_reservation_if_protected(
                 tx,
                 row.id,
@@ -2412,6 +2713,7 @@ fn apply_mutation(
         Op::Submit(params) => {
             validate_resources(&params.resources, false)?;
             validate_submission_parents(tx, params)?;
+            let params = &adopt_parent(tx, params)?;
             let job = db::insert_job(tx, params, now)?;
             db::set_job_context(tx, job, context)?;
             db::append_event(
@@ -3302,6 +3604,149 @@ mod tests {
             .len()
     }
 
+    /// np-rank, idle in `mlq follow` on its queued GPU child, was killed
+    /// as stalled after 17 min. A job with a live child is never offered
+    /// to the stall detector; the others still are.
+    #[test]
+    fn a_job_waiting_on_its_live_child_is_not_contended() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        let now = now_ms();
+        let start = |name: &str| {
+            let mut params = submission(dir.path());
+            params.name = name.into();
+            let job = db::insert_job(&conn, &params, now).unwrap();
+            let row = db::job_row(&conn, job).unwrap().unwrap();
+            (job, db::create_attempt_with_lease(&conn, &row, name, now).unwrap().id)
+        };
+        let (parent, parent_attempt) = start("parent");
+        let (other, other_attempt) = start("other");
+        let mut child = submission(dir.path());
+        child.env.insert(db::PARENT_ENV.into(), parent.to_string());
+        let child = db::insert_job(&conn, &child, now).unwrap();
+        let coordinator = Coordinator::new(conn, Config::default(), paths).unwrap();
+        let lease = |job_id, limit| scheduler::ActiveLease { job_id, limit };
+        let contended = |limit| {
+            let leases = [(parent_attempt, lease(parent, limit)), (other_attempt, lease(other, limit))];
+            let waiting = [scheduler::Candidate { job_id: child, ready_seq: 1, limit, priority: 0, urgent: true }];
+            coordinator.contended_attempts(&leases, &waiting, &scheduler::PassOutcome::default(), false)
+        };
+        assert_eq!(contended(u32::MAX), vec![other_attempt]);
+        // A child that can never start beside its parent (one run at a
+        // time) waits on the parent's end: exempting the parent would
+        // deadlock them, so the stall detector still sees it.
+        assert_eq!(contended(1), vec![parent_attempt, other_attempt]);
+    }
+
+    /// Red team H1/H2: two idle parents whose children each fit only once
+    /// the other parent drains, or a driver, sub-driver and worker, would
+    /// hold each other forever if every parent were exempt. Only the
+    /// highest-ranked fitting parent is, with its ancestors held beside it
+    /// and exempt; a parent waiting on a running leaf child always is.
+    #[test]
+    fn only_one_lineage_waiting_on_a_queued_child_is_exempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        let now = now_ms();
+        let submit = |parent: Option<JobId>, priority: i64| {
+            let mut params = submission(dir.path());
+            params.priority = priority;
+            if let Some(parent) = parent {
+                params.env.insert(db::PARENT_ENV.into(), parent.to_string());
+            }
+            db::insert_job(&conn, &params, now).unwrap()
+        };
+        let start = |job: JobId| {
+            let row = db::job_row(&conn, job).unwrap().unwrap();
+            db::create_attempt_with_lease(&conn, &row, "a", now).unwrap().id
+        };
+        // Two drivers, each waiting on a queued child; the second ranks higher.
+        let (p1, p2) = (submit(None, 0), submit(None, 1));
+        let (a1, a2) = (start(p1), start(p2));
+        let (c1, c2) = (submit(Some(p1), 0), submit(Some(p2), 1));
+        // A driver, a running sub-driver, and the sub-driver's queued worker.
+        let d = submit(None, 0);
+        let ad = start(d);
+        let sub = submit(Some(d), 0);
+        let asub = start(sub);
+        let worker = submit(Some(sub), 0);
+        // A driver whose child runs, with no child of its own.
+        let p3 = submit(None, 0);
+        let a3 = start(p3);
+        let leaf = submit(Some(p3), 0);
+        let aleaf = start(leaf);
+        let coordinator = Coordinator::new(conn, Config::default(), paths).unwrap();
+        let contended = |limit: u32, candidates: &[(JobId, i64)]| {
+            let leases: Vec<_> = [(a1, p1), (a2, p2), (ad, d), (asub, sub), (a3, p3), (aleaf, leaf)]
+                .into_iter()
+                .map(|(attempt, job_id)| (attempt, scheduler::ActiveLease { job_id, limit }))
+                .collect();
+            let waiting: Vec<_> = candidates
+                .iter()
+                .map(|&(job_id, priority)| scheduler::Candidate { job_id, ready_seq: job_id, limit, priority, urgent: true })
+                .collect();
+            coordinator.contended_attempts(&leases, &waiting, &scheduler::PassOutcome::default(), false)
+        };
+        let all = [(c2, 1), (c1, 0), (worker, 0)];
+        assert_eq!(contended(u32::MAX, &all), vec![a1, ad, asub, aleaf], "p2 ranks first; p3 waits on a leaf");
+        assert_eq!(contended(u32::MAX, &[(c1, 0), (worker, 0)]), vec![a2, ad, asub, aleaf], "p1 is older than sub");
+        assert_eq!(contended(u32::MAX, &[(worker, 0)]), vec![a1, a2, aleaf], "the worker's lineage is held beside it");
+        // Three runs at a time: the worker can't start beside both ancestors.
+        assert_eq!(contended(2, &[(worker, 0)]), vec![a1, a2, ad, asub, aleaf]);
+    }
+
+    /// Only one child of a parent at a time passes reservations: the
+    /// oldest queued one, while no other is starting or running. A sweep
+    /// driver's two hundred children otherwise refill the protected job's
+    /// room for as long as the driver lives.
+    #[test]
+    fn only_a_parents_oldest_waiting_child_is_urgent() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open_in_memory().unwrap();
+        let now = now_ms();
+        let parent = db::insert_job(&conn, &submission(dir.path()), now).unwrap();
+        let row = db::job_row(&conn, parent).unwrap().unwrap();
+        db::create_attempt_with_lease(&conn, &row, "parent", now).unwrap();
+        let child = || {
+            let mut params = submission(dir.path());
+            params.env.insert(db::PARENT_ENV.into(), parent.to_string());
+            db::insert_job(&conn, &params, now).unwrap()
+        };
+        let (first, second, third) = (child(), child(), child());
+        let urgent = || -> Vec<JobId> {
+            db::eligible_candidates(&conn, now)
+                .unwrap()
+                .into_iter()
+                .filter(|candidate| candidate.urgent)
+                .map(|candidate| candidate.job_id)
+                .collect()
+        };
+        assert_eq!(urgent(), vec![first]);
+        // An older sibling backing off before a retry is not eligible, and
+        // does not hold urgency from the next.
+        db::set_job_retry_not_before(&conn, first, Some(now + 60_000), now).unwrap();
+        assert_eq!(urgent(), vec![second]);
+        let row = db::job_row(&conn, second).unwrap().unwrap();
+        db::create_attempt_with_lease(&conn, &row, "second", now).unwrap();
+        assert_eq!(urgent(), Vec::<JobId>::new(), "{third} waits for its sibling");
+        // A hand-set parent id is stored canonically, so siblings agree.
+        let mut params = submission(dir.path());
+        params.env.insert(db::PARENT_ENV.into(), format!("0{parent}"));
+        let tx = conn.unchecked_transaction().unwrap();
+        let adopted = adopt_parent(&tx, &params).unwrap();
+        assert_eq!(adopted.env[db::PARENT_ENV], parent.to_string());
+    }
+
     /// A ten-minute run at `avg_millis` of CPU on average.
     fn run_at(avg_millis: u64) -> artifacts::Usage {
         artifacts::Usage {
@@ -3392,6 +3837,39 @@ mod tests {
         assert_eq!(samples.iter().filter(|s| s.confirms).count(), 3);
         assert_eq!(samples.iter().filter(|s| s.bound).count(), 1);
         assert_eq!(db::forget_unlearnable(&conn).unwrap(), 0);
+    }
+
+    /// Live, 2026-11-22: status said "effective limit 1" whenever a job
+    /// without --max-parallel-runs ran under controlled admission, which
+    /// correctly ignores its count.
+    #[test]
+    fn status_counts_leases_as_controlled_admission_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        let lease = |limit: u32, auto: bool| {
+            let mut params = submission(dir.path());
+            params.max_parallel_runs = limit;
+            let now = now_ms();
+            let job = db::insert_job(&conn, &params, now).unwrap();
+            db::set_job_max_parallel_auto(&conn, job, auto, now).unwrap();
+            let row = db::job_row(&conn, job).unwrap().unwrap();
+            db::create_attempt_with_lease(&conn, &row, "token", now).unwrap();
+        };
+        lease(1, true);
+        let view = views::status_view(&conn, &paths, false, None, true).unwrap();
+        assert_eq!((view.active_leases, view.effective_limit, view.controlled), (1, None, true));
+        // Count mode: the auto job is exclusive.
+        let view = views::status_view(&conn, &paths, false, None, false).unwrap();
+        assert_eq!(view.effective_limit, Some(1));
+        // An explicit limit still binds under controlled admission.
+        lease(3, false);
+        let view = views::status_view(&conn, &paths, false, None, true).unwrap();
+        assert_eq!((view.active_leases, view.effective_limit), (2, Some(3)));
     }
 
     #[test]
@@ -3773,7 +4251,7 @@ mod tests {
             coordinator.publish_revision();
         });
         time("status", 200, &mut || {
-            views::status_view(&coordinator.conn, &paths, false, None).unwrap();
+            views::status_view(&coordinator.conn, &paths, false, None, false).unwrap();
         });
     }
 }

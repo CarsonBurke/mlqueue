@@ -79,9 +79,32 @@ The branch is `feat/resources`, in worktree `.worktrees/resources`, built on mai
 - **PSI gate (a08d2ba, bc04db3):**
   - 23035, thrashing at its own 3G cap, pushed the slice's memory full to 75-91% and held all starts with 25 GB free.
   - Jobs memory-full is now the worst child of the slice that isn't an attempt scope at its own limit. At its limit: resident memory within 5% of high or max, or climbing memory.events; held 30 s.
-  - Squeezed (host at or below memory_reserve, or slice resident within 5% of its cap): everything counts, including the slice's PSI.
+  - Squeezed (host within memory_reserve × 1.5, or slice resident within 5% of its cap): everything counts, including the slice's PSI.
+  - Not squeezed, an attempt scope's pressure counts only beside a scope at its own limit or a second stalling attempt scope; non-attempt children always count; short is held 60 s after it clears (H). 23122 at 11-21% full, half its 5G cap, 24 GB available, nothing at a limit, had held every start on its own mmap refaults.
   - Page cache alone never marks a scope or the slice.
   - `mlq status` names thrashing jobs: "raise --memory".
+- **Window (after beef283):**
+  - Pressure episodes are hysteretic: one ends only after 60 s continuously below every threshold. Desktop io-full at 20.2-21.1% against 20 had halved the window at each crossing, and held it at 1. The 20% threshold is unchanged. Every back-off within an episode still marks the ramps it lands in, so they don't grow the window.
+  - Tiny jobs bypass the window and don't count in it: at most 1 GiB, known from a `--memory` cap or a confirmed learned peak; at most one CPU; VRAM declared 0 or confirmed none. Cold jobs never qualify. They still pass the pressure gate and the fit, and don't start while a reservation is active.
+  - The app.slice io-full driver (one-minute sample, 2026-11-22) is desktop work, not a job; mlqueue.slice did under 0.2 MB/s.
+- **Charges (after a6253ca):**
+  - `set-resources` on a queued job is forecast again. The daemon had cached the forecast from submit: 23060 kept 8 CPUs and 4G of VRAM after `--cpus 6 --vram 0`, and waited for CPUs.
+  - On a running job, `--memory`/`--vram` lower its attempt's charge (never raise; an event `charge_lowered` logs from/to). The cpuset and MemoryMax stay; the fit still charges at least the measured use. For 23022: 13G declared, 1.3G used. A follow-up: after a grace period, charge measured peak × 1.25 for a job whose history shows the declaration is loose.
+  - `default_vram` is now 0: an undeclared job with no measured VRAM is charged none.
+  - A memory declaration is the forecast floor until a run confirms a lower peak (23060: 13G declared, charged the 2G default). A cold declaration above three quarters of the host's memory now waits for an idle queue (`needs_idle_queue`).
+  - EASY backfill bounds ends by time limits plus the kill grace, for running attempts and candidates alike. Unknown ends release smallest first. A backfill candidate's reason now names the fit's blocker, e.g. `backfill_window_open: job N (waiting_for_vram)`.
+- **CPU on measured use (F):**
+  - The GPU sat at 13% with nine GPU jobs queued. Grants read 20/20 while use was about 15 of 24, because GPU jobs average 0.2-1.4 CPUs on 4-CPU grants.
+  - After its ramp, a running attempt is charged its busiest 15 s span of the last five minutes × 1.25, at most its grant. Grants are capped at 2 × online CPUs (`cpu_overcommit`).
+  - Runs starved on a cpuset shared for at least half its cpuset-time keep their grant; any lesser overlap is still learned as starved.
+  - The rate counts only once its readings cover the five-minute window (or the whole run); after a restart, a sampling gap or a stale usage file, the grant is charged until then.
+  - Cold GPU jobs get 2 CPUs.
+  - The similar key masks hex digests and the cwd. casmi's per-submission `.snap/<hash>` had kept 41 of the last day's 66 attempts on defaults. Jobs are re-keyed at daemon start.
+  - Status reads `CPUs 6.25/22 in use (granted 18/48)`.
+  - Design note: ARCHITECTURE.md, "CPU on measured use".
+- **Memory on measured use (I):** past its ramp a running attempt is charged max(resident, peak × 1.25, learned peak), capped at its forecast; in its ramp, or if its history grew late (rampPeak recorded per run), its forecast. Each pass sets memory.high to charge plus headroom lent oldest first, and oom_score_adj newest-highest on overcommitted scopes. Design note: ARCHITECTURE.md, "Memory on measured use".
+- **VRAM margin within the drained card:** a confirmed VRAM peak is charged min(peak × 1.1, max(peak, drained)), drained being free VRAM less the reserve with all our attempts ended (`vramFloor` in the forecast JSON; no schema change). Declarations are not cut. Any queued job whose VRAM need still exceeds the drained card gets a status warning, "can never run with current desktop VRAM use", instead of waiting silently on `exceeds_host`. 23088 was declared `--vram 24` (24G) against a drained 23.98G, so this cut would not have applied to it, but the warning would have named it.
+- **Parent and child jobs (G):** `mlq submit` inside a job records `MLQ_PARENT_JOB` in the child's env (no schema change). The child inherits max(own, parent) priority. While its parent runs, the parent's oldest eligible queued child (none of its siblings starting or running) starts past any reservation of no higher priority. Exempt from stall kills: parents of a running leaf child, the single highest-ranked parent whose urgent child fits beside it and its ancestors, and every exempt parent's ancestors. Deadlock-free by construction: a child that can't fit beside its lineage leaves it to the stall detector. `mlq show` lists parent and children. CPU lending already falls out of the measured CPU charge. Memory lending is a note in ARCHITECTURE.md, "Children".
 - **follow (32a4245):** it reconnects across daemon restarts for `--reconnect-timeout` (5m), then exits 200 ("daemon gone"); otherwise it exits only on a terminal state.
 - **Regression tests:**
   - rt9-rt12 fail on 62b1558.

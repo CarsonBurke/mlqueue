@@ -72,6 +72,7 @@ mlq submit --vram 20G -- python finetune.py   # charged until VRAM is measured
 mlq submit --vram 0 -- python featurize.py    # uses no VRAM
 mlq submit --stall-timeout 1h -- python crawl.py
 mlq set-resources 42 --memory none --cpus 4
+mlq set-resources 43 --vram 2G                # running: lower a loose charge
 ```
 
 An attempt using under 1% of a CPU, with no output, no I/O and no GPU use,
@@ -79,6 +80,13 @@ for 15 minutes (`--stall-timeout`, or `never`), is killed while queued work
 waits for what it holds. Its stacks are dumped into stderr.log first, and it
 is recorded as stalled. Every process a job starts is charged to it, including
 ones it moves into scopes of its own with `systemd-run --scope`.
+
+`mlq submit` inside a job makes the new job its child (`--no-parent` opts
+out). A child ranks at least as high as its parent, and a reservation of no higher
+priority never holds back a parent's oldest waiting child (one at a time). A
+parent waiting on a running child is never killed as stalled; of the parents
+waiting on a queued child that could start beside them, the highest ranked
+isn't either.
 [Resource admission](ARCHITECTURE.md#resource-admission) has the details and
 the configuration.
 

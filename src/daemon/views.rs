@@ -213,6 +213,15 @@ fn eligibility_reason(
         (Some(reason), Some(blocker)) if reason == "protected_drain" => {
             Some(format!("protected_drain: {}", blocker.code()))
         }
+        // A backfill candidate's own reason: what the fit refused it on. A
+        // higher-priority job the fit won't protect says why.
+        (Some(reason), Some(blocker))
+            if reason.starts_with("backfill_window_open")
+                || reason.starts_with("backfill_eligible")
+                || reason.starts_with("supersedes_lower_priority") =>
+        {
+            Some(format!("{reason} ({})", blocker.code()))
+        }
         (reason, _) => reason,
     })
 }
@@ -353,6 +362,8 @@ pub fn job_view(
         id: job.id,
         name: job.name.clone(),
         state: job.state.as_str().to_string(),
+        parent: job.env.get(db::PARENT_ENV).and_then(|id| id.parse().ok()),
+        children: if include_attempts { db::children_of(conn, job.id)? } else { Vec::new() },
         eligibility: eligibility_reason(conn, job, reservation.as_ref(), now_ms(), live)?,
         state_reason: job.state_reason.clone(),
         max_parallel_runs: job.max_parallel_runs,
@@ -384,8 +395,11 @@ pub fn status_view(
     paths: &Paths,
     admission_blocked: bool,
     live: Option<&Admission>,
+    controlled: bool,
 ) -> Result<StatusView> {
-    let leases = db::active_leases(conn)?;
+    // As admission counts them: under controlled admission a job without
+    // `--max-parallel-runs` limits no one.
+    let leases = db::active_leases_with(conn, controlled)?;
     let reservation = db::active_reservation(conn)?;
     let mut jobs = db::status_jobs(conn, 25)?
         .iter()
@@ -398,7 +412,12 @@ pub fn status_view(
     Ok(StatusView {
         jobs,
         active_leases: leases.len() as u32,
-        effective_limit: leases.iter().map(|(_, lease)| lease.limit).min(),
+        effective_limit: leases
+            .iter()
+            .map(|(_, lease)| lease.limit)
+            .filter(|&limit| limit != u32::MAX)
+            .min(),
+        controlled,
         reservation: match reservation {
             Some(res) => {
                 let (window_open, cutoff) = match db::backfill_frontier(conn, &res)? {

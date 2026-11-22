@@ -186,6 +186,50 @@ limits, it becomes the **protected** job. One global reservation is persisted.
 Orphaned/quarantined blockers keep their leases (containment) but count as
 drained for the window so they cannot hold it open forever.
 
+**Children.** `mlq submit` inside a job (`MLQ_JOB_ID` set, no
+`--no-parent`) records the job as the child's parent, in its persisted
+environment as `MLQ_PARENT_JOB`. That needs no schema change, and the child
+can read it. The daemon keeps the parent only while that job is starting or
+running.
+- **Priority:** the child ranks at least as high as its parent.
+- **Reservations:** while its parent runs, the parent's oldest eligible
+  queued child (ready, not backing off before a retry) is *urgent*, as long
+  as no other child of it is starting or running. It may start past any
+  reservation of no higher priority than its own, regardless of cutoff or a
+  consumed bypass, and the fit doesn't hold it out of that protected job's
+  shadow. A higher-priority protected job holds it like any backfill, or
+  one driver's serial children could starve it for the driver's whole
+  life. One child at a time keeps EASY's bound: a sweep driver's two
+  hundred children would otherwise refill the protected job's room for as
+  long as the driver lives. Its parent
+  already holds more than the protected job could gain by waiting, and can't
+  progress without it. That is a priority inversion the reservation would
+  otherwise cause: np-rank held 13G and 6 CPUs for 17 min while its GPU
+  child queued behind a backfill window.
+- **Stalls:** these parents are never offered to the stall detector:
+  - a parent whose starting or running child is a leaf (no live child of
+    its own): it waits on work that runs;
+  - of the parents whose urgent child could start beside them, only the
+    highest ranked (priority, then age). "Beside" means every other attempt
+    of ours ended, while the parent and its live ancestors keep what they
+    hold, in memory, CPU and VRAM (count mode: their run-count limits allow
+    one more);
+  - every ancestor of an exempt parent.
+  Exempting two waiting parents could deadlock: each child would need the
+  room the other parent holds. So could a driver, sub-driver and worker
+  if the driver were drained. A child that can never fit beside its
+  lineage leaves the lineage to the detector, which breaks the cycle.
+- **Shown:** `mlq show` lists `parent` and `children`.
+- **Lending (a note, not built):**
+  - CPU is lent already: an idle parent's measured use is about 0, so it's
+    charged a quarter CPU rather than its grant.
+  - Memory could be lent by capping a waiting parent's forecast growth at
+    what it holds. But a parent resumes when its child ends, and may then
+    grow into what it was forecast. Lending is sound only if the child must
+    end first, which a `follow` with a timeout doesn't guarantee.
+  - Under count admission, a parent at `--max-parallel-runs 1` still keeps
+    its child out. Controlled admission has no count cap by default.
+
 ### Live mutations
 
 | Mutation | Allowed when | Notes |
@@ -235,10 +279,17 @@ at once and reads as pressure that shuts admission.
 
 A job's demand comes from its command's history in `attempt_resources`,
 looked up by exact key, then similar key, then job name. The exact key is the
-argv and cwd. The similar key masks digits in paths and in seed, run and id
-flag values, but keeps batch sizes and worker counts.
+argv and cwd. The similar key masks digits in the cwd and in paths, hex
+digests (7+ hex characters with a digit: a snapshot or commit), and seed,
+run and id flag values, but keeps batch sizes and worker counts. casmi runs
+each submission from a fresh `.snap/<hash>`, so before digests were masked
+no run shared a key with another and most ran on the defaults. The daemon
+re-keys stored jobs at start, so older runs still teach.
 - **Memory:** the largest recent resident peak × 1.25, bounded by
-  `--memory`. A cold command gets `default_memory`. A job granted more CPUs
+  `--memory`. The declaration is also the floor until a run confirms a
+  lower peak, as for VRAM: a cold declared command is charged its
+  `--memory`, and an undeclared one `default_memory`. On 2026-11-22, 23060
+  declared 13G for a stage that peaks at 9G and was charged the 2G default. A job granted more CPUs
   than its runs had grows by the slope measured across the grants it ran at,
   or by half of proportional from a single grant, and never by more than
   proportional: weights and datasets do not grow with workers, and a
@@ -267,9 +318,11 @@ flag values, but keeps batch sizes and worker counts.
 - **VRAM:** the largest measured peak × 1.1, above or below the
   declaration: a job declared at 24 GiB that used 10 is charged 11, and one
   that used more than declared is charged that, since the card cannot be
-  capped. A command never measured is charged its `--vram` (`0`: none), or
-  `default_vram` (4G when a probe is configured) without one: two cold
-  trainers charged less than they declared share a card that holds one.
+  capped. A command never measured is charged its `--vram` (`0`: none): two
+  cold trainers charged less than they declared share a card that holds
+  one. Without a declaration it is charged `default_vram`, 0 unless set: a
+  GPU job declares. A 4G default had held CPU-only jobs (23060, 23071) off
+  a busy card.
 - **Which runs teach:** a sample is trusted over a declaration, so a wrong
   one is worse than none. Learned: runs that succeeded, and failed runs past
   the ramp (`ramp_ms`). Never learned: cancels, stall kills, and any run
@@ -296,24 +349,80 @@ Headroom per pass:
   (`memory.max` less resident use; reclaimable page cache does not count, or
   a slice full of dataset cache would admit nothing), less each running
   attempt's forecast growth beyond its resident memory.
-- **CPU:** `cpu_budget` less the running grants.
+- **CPU:** `cpu_budget` less what running attempts are charged: the grant
+  while an attempt ramps or has no rate yet, then its busiest 15 s span of
+  the last five minutes, × 1.25, rounded up to a quarter CPU, at most the
+  grant. Separately, the grants together stay under `cpu_overcommit` (2) ×
+  the online CPUs. See [CPU on measured use](#cpu-on-measured-use).
 - **VRAM:** free VRAM less `vram_reserve`, less each running attempt's growth
   beyond what the probe attributes to it. An attempt the probe has not seen
   yet is charged its whole forecast. A stale probe (older than 15 s) holds
   back jobs that need VRAM.
 
+#### CPU on measured use
+
+Charging grants left the GPU at 13% with nine GPU jobs queued
+(2026-11-22): the budget read 20/20 while the host's load was 14.8 of 24.
+GPU jobs averaged 0.2-1.4 CPUs on 4-CPU grants, with one-second peaks of 2
+to 4. Learning can't close that gap, since it learns the peak, which pool
+sizes need. So a grant now sizes the cpuset and thread pools, and the
+budget counts measured use.
+- **The trade-off.** Utilisation is bought with noisy neighbours. Grants
+  past the host's CPUs overlap, since the allocator takes the least-loaded
+  CPUs, so pins share only once every CPU is taken. A job bursting above
+  its measured use then competes with whoever shares its CPUs, and a job
+  charged at its quiet phase can be crowded when it wakes.
+- **What bounds the trade-off:**
+  - The charge is the busiest span of five minutes plus a quarter, so a
+    burst every few minutes stays charged.
+  - Measured use can't exceed the host's CPUs, so admission stops once jobs
+    really use the budget.
+  - Overlap is at most `cpu_overcommit`-deep on average.
+  - The desktop's CPU PSI gate is unchanged.
+  - A run that waited for CPUs on a cpuset other attempts shared for at
+    least half its cpuset-time (CPUs in common times time both ran) is
+    learned as contended, not starved. It keeps its grant, since doubling
+    on a neighbour's load would grow overlap without end. Any overlap at
+    all would have switched starvation learning off under overcommit.
+  - The rate is trusted only once its readings cover the five-minute
+    window (or the whole run, if shorter). After a daemon restart, a gap
+    in sampling (paused, blocked) or a stale usage file, the attempt is
+    charged its grant until they do, so one quiet span cannot charge every
+    running job a quarter CPU at once.
+  - `cpu_overcommit = 1` keeps grants from overlapping, and `cpu_budget`
+    still bounds use.
+- **Not chosen:**
+  - cpu.weight instead of cpusets would lose the pinning that keeps a
+    pool's threads on its own cores.
+  - Charging by a jobs-slice CPU PSI switch would flap, since pools contend
+    within their own cpusets too.
+- **Also:** a cold job that declares VRAM, or was measured using it, is
+  granted `default_gpu_cpus` (2), not `default_cpus` (4).
+
 On an idle queue the CPU budget is waived, and memory is charged down to the
 measured peak when only the margin above it does not fit, never below it:
 below, the job would come out of the desktop's reserve. VRAM is charged at
 most the card less twice its reserve, so a trainer learned at nearly the
-whole card runs once foreign use is within the reserve.
+whole card runs once foreign use is within the reserve. A peak a succeeded
+run confirmed is charged its margin only as far as the drained card holds
+it, min(peak × 1.1, max(peak, drained)), where drained is free VRAM less the
+reserve with every attempt of ours ended: with the desktop holding a few
+GiB, the margin alone had passed over for good a job whose peak fit. A
+declaration, or one standing in for a peak too low to trust, is not cut.
+Whatever still exceeds the drained card (a confirmed peak, a declaration)
+can never start until foreign use shrinks, and `mlq status` says so:
+"warning: job N can never run with current desktop VRAM use".
 
 **EASY backfill.** The head that does not fit is protected. Its shadow start
-is when, releasing running attempts in order of forecast end (start plus
-forecast wall time; unknown walls last), enough is free for it; what is left
-over then, once it is admitted, is the extra. A backfill candidate must fit
-now, and either end before the shadow start or fit in the extra, which each
-such admission then spends. So backfill never delays the head beyond what
+is when, releasing running attempts in order of their end, enough is free
+for it; what is left over then, once it is admitted, is the extra. An end is
+the start plus the forecast wall, or the time limit with its kill grace if
+that is sooner: the runner enforces a limit, so it bounds what a forecast
+only estimates. Unknown ends come last and, being in no known order,
+release smallest first, so the extra is the least it could be. A backfill
+candidate must fit now, and either end before the shadow start (its wall
+bounded the same way, so a time-limited job with no history qualifies) or
+fit in the extra, which each such admission then spends. So backfill never delays the head beyond what
 the forecasts imply, and leaves open whatever the head does not need: a head
 short only on VRAM does not hold memory or CPUs from CPU-only jobs. No timer
 ends backfill. Two kinds of head are passed over instead of protected, and
@@ -328,6 +437,39 @@ judged again every pass:
 A head backfill can wait behind is therefore always one that some drain will
 admit.
 
+#### Memory on measured use
+
+Declarations as the forecast floor made memory the limit: on 2026-11-22
+three jobs charged their 8G declarations used 1.1-1.9G, headroom read 2G,
+and the GPU sat at 15% with eight GPU jobs queued.
+- **The charge.** In its ramp a running attempt is charged its forecast
+  (the declaration while unconfirmed). Past it, max(resident, peak so far
+  × 1.25, learned peak), capped at the forecast. np-rank, at 2G now but
+  11.2G at its peak, stays charged near its 13G cap. The declaration stays
+  the scope's memory.max.
+- **Late peaks.** The daemon notes each attempt's resident peak as its ramp
+  ends and stores it with the run's usage (`rampPeak`). A command with a
+  run that grew past 1.25× that and by at least 512M is charged its
+  forecast all run. Runs without the reading say nothing either way.
+- **The risk** is a cold job peaking late, about a quarter of CASMI's peak
+  after the ramp. The desktop is safe behind the slice's MemoryMax. The
+  danger is a slice OOM, where the kernel kills by badness: usually the
+  biggest long-running neighbour, whose hours are lost.
+- **Elastic memory.high.** Every pass, each scope's memory.high is its
+  charge plus a share of what headroom is left, oldest first, up to what
+  its memory.max implies. A job growing past its charge reclaims in its
+  own scope, the newest first. The next pass sees it grow, raises its
+  charge (which stops admission), and returns room as it frees. A scope
+  at a high the daemon lowered is judged against its declaration: its
+  PSI counts as shortage, and no "raise --memory" warning.
+- **OOM order.** Overcommitted scopes (charged below their forecast) get
+  oom_score_adj between `settled_oom_score_adj` and
+  `ramp_oom_score_adj`, the newest highest, so a slice OOM that still
+  happens takes the newcomer, which requeues cheaply.
+- **Left open.** A job allocating faster than a pass can still reach the
+  slice cap; the OOM order is the backstop. Rolling back to an older
+  daemon leaves lowered highs in place until those attempts end.
+
 ### Gates and the window
 
 Before any fit, a pass starts nothing when any of these holds:
@@ -339,21 +481,42 @@ Before any fit, a pass starts nothing when any of these holds:
   resident memory (page cache excluded) is within 5% of its memory.high or
   memory.max, or when its memory.events high or max count climbed since the
   last reading; either is held for 30 s while avg10 decays. While the host
-  is at or below `memory_reserve`, or the slice's resident use is within 5%
-  of its MemoryMax, every job reclaims whatever its limit, so all children
-  and the slice's own memory-full count. On 2026-11-22, one job
+  is short (`MemAvailable` within half of `memory_reserve` above it), or
+  the slice's resident use is within 5% of its MemoryMax, every job
+  reclaims whatever its limit, so all children and the slice's own
+  memory-full count. The host stays short until it has read clear for
+  60 s, so the gate doesn't flip at the line. Otherwise an attempt scope
+  stalling alone is its own churn: a job well under its cap stalls on its
+  own refaults (mmap'd files) or compaction, which more starts don't
+  deepen. Its pressure counts beside a scope at its own limit, or when a
+  second attempt scope stalls too (at `jobs_memory_full`): jobs evicting
+  each other's page cache leave `MemAvailable` high. A child of the slice
+  that is no attempt scope always counts.
+  23122 read 11-21% full at half its 5G cap with 24 GB available and no
+  scope at a limit, and held every start. On 2026-11-22, one job
   thrashing at an under-declared 3G cap pushed the slice to 75-91% full and
   held every start while the host had 25 GB free. `mlq status` names such
   jobs: `job N is thrashing at its memory cap (memory full X%): raise
   --memory`.
-- **ramp_limit:** the slow-start window is full of ramping attempts.
+- **ramp_limit:** the slow-start window is full of ramping attempts. Tiny
+  jobs are exempt, both from the window and from counting in it: what they
+  can take is known small, not guessed. A job is tiny when its memory is
+  bounded at 1 GiB, by its own `--memory` cap or by a learned peak that a
+  confirming run measured; its grant is at most one CPU; and its VRAM is
+  declared `0` or measured none by a run that succeeded. A cold job is never
+  tiny. Tiny jobs still pass the pressure gate and the resource fit, and
+  start in queue order; none starts while a reservation protects a head.
 - **legacy_drain:** attempts started before scopes still hold leases. Their
   use says nothing about what a wrapper inside them may claim later.
 
 A closed gate protects no one. The window starts at `initial_window`, grows
 by one per attempt that leaves its ramp, or succeeds, without a back-off, and
-halves once per pressure episode. An OOM kill that the job's own cap did not
-cause (memory.events.local) counts as an episode, as does a CUDA OOM. Such an
+halves once per pressure episode. An episode ends only after 60 s with no
+back-off, so a signal hovering at its threshold is one episode, not a halving
+per crossing (on 2026-11-22, desktop io-full at 20.2-21.1% against 20 pinned
+the window at 1). Every back-off, the first or a later one, keeps the ramps
+it lands in from growing the window. An OOM kill that the job's own cap did
+not cause (memory.events.local) counts as a back-off, as does a CUDA OOM. Such an
 attempt is requeued without spending an attempt, up to `oom_requeues` times,
 but only when other leases were active.
 

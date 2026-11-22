@@ -129,7 +129,26 @@ pub struct Sample {
     pub bound: bool,
     /// The runner measured CPU wait, so `saturated` is the wait rule.
     pub wait_measured: bool,
+    /// The resident peak when its ramp ended, if the daemon saw it.
+    pub ramp_peak: Option<u64>,
 }
+
+impl Sample {
+    /// The run grew well past what it held when its ramp ended: by more
+    /// than the post-ramp charge's margin, and by [`LATE_GROWTH_MIN`].
+    pub fn grew_late(&self) -> bool {
+        self.ramp_peak.is_some_and(|ramp| {
+            self.resident_peak > scaled(ramp, MEASURED_MEMORY_PERMILLE)
+                && self.resident_peak - ramp >= LATE_GROWTH_MIN
+        })
+    }
+}
+
+/// Past its ramp, a running attempt is charged its peak so far times this
+/// (permille), if its history shows no late growth.
+pub const MEASURED_MEMORY_PERMILLE: u32 = 1250;
+/// Growth after the ramp smaller than this is noise, not a late peak.
+pub const LATE_GROWTH_MIN: u64 = 512 * MIB;
 
 impl Sample {
     /// The grant bounded what the run could show. Measured runs say so
@@ -154,12 +173,17 @@ pub struct ForecastPolicy {
     /// Forecast for a command with no history and no declaration.
     pub default_memory: u64,
     pub default_cpu_millis: u32,
+    /// The cold grant for a job that declares VRAM or was measured using
+    /// it: a GPU job's CPU mostly waits on the card (live, 2026-11-22: 0.2
+    /// to 1.4 CPUs average against the 4 granted).
+    pub default_gpu_cpu_millis: u32,
     pub max_cpu_millis: u32,
     /// Margin over the largest measured peak, per mille (1250 = 1.25x).
     pub memory_margin_permille: u32,
-    /// VRAM charged to a command whose history never had its VRAM
-    /// measured: a cold command may be a GPU job, and the card cannot be
-    /// capped. Zero when no probe measures VRAM.
+    /// VRAM charged to an undeclared command whose history never had its
+    /// VRAM measured. Zero by default: a GPU job declares `--vram`, and a
+    /// guess charged to every CPU job held them off a busy card (23060,
+    /// 23071). Always zero when no probe measures VRAM.
     pub default_vram: u64,
 }
 
@@ -168,6 +192,7 @@ impl Default for ForecastPolicy {
         Self {
             default_memory: 2 * GIB,
             default_cpu_millis: 4000,
+            default_gpu_cpu_millis: 2000,
             max_cpu_millis: 16_000,
             memory_margin_permille: 1250,
             default_vram: 0,
@@ -199,13 +224,34 @@ pub struct Forecast {
     /// 0 when not learned. An idle queue charges no less than this.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub memory_floor: u64,
+    /// The measured VRAM peak behind `vram_bytes`, without the margin; 0
+    /// unless a run that succeeded confirmed it. The margin is charged
+    /// only as far as the drained card holds it: a card cannot be capped,
+    /// but neither can the margin be found on a card that lacks it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vram_floor: u64,
     /// The CPU grant: quota, affinity width and thread-pool size.
     pub cpu_millis: u32,
     pub cpu_basis: Basis,
     /// Expected wall time, from runs of the same argv only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u64>,
+    /// Known small (at most [`TINY_MEMORY`] by a cap or a confirmed run,
+    /// [`TINY_CPU_MILLIS`], and no VRAM by declaration or a confirmed run):
+    /// exempt from the ramp window, never from the pressure gate or the fit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tiny: bool,
+    /// A run of it grew well past its peak at ramp end: past its ramp it is
+    /// still charged its forecast, not its peak so far.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late_peak: bool,
 }
+
+/// At most this much memory, by a hard cap or a confirmed measurement,
+/// for a job to be tiny.
+pub const TINY_MEMORY: u64 = GIB;
+/// At most this CPU grant, for a job to be tiny.
+pub const TINY_CPU_MILLIS: u32 = 1000;
 
 impl Forecast {
     /// CPUs in the affinity mask: the quota rounded up to whole CPUs.
@@ -294,7 +340,16 @@ pub fn forecast(
     let (cpu_millis, cpu_basis) = match (declared.cpu_millis, learned_cpu) {
         (Some(millis), _) => (millis, Basis::Declared),
         (None, Some(millis)) => (millis.div_ceil(1000) * 1000, learned),
-        (None, None) => (policy.default_cpu_millis, Basis::Default),
+        (None, None) => {
+            let gpu = declared.vram_bytes.is_some_and(|vram| vram > 0)
+                || samples.iter().any(|sample| sample.vram_peak.is_some_and(|vram| vram > 0));
+            let default = if gpu {
+                policy.default_gpu_cpu_millis.min(policy.default_cpu_millis)
+            } else {
+                policy.default_cpu_millis
+            };
+            (default, Basis::Default)
+        }
     };
     let cpu_millis = cpu_millis.clamp(1, policy.max_cpu_millis.max(1));
 
@@ -302,12 +357,18 @@ pub fn forecast(
     // with it, whatever lifted it.
     let learned_memory = memory_at_grant(samples, cpu_millis, policy.memory_margin_permille)
         .filter(|&peak| peak > 0);
-    let (memory_bytes, memory_basis) = match learned_memory {
-        Some(peak) => (
+    // The declaration is the floor until a run confirms a lower peak, as
+    // for VRAM: a run that failed, was cut short, or never reached its
+    // largest stage measures less than the job needs. 23060 declared 13G
+    // for a stage that peaks at 9G and was charged the 2G cold default.
+    let (memory_bytes, memory_basis) = match (learned_memory, declared.memory_bytes) {
+        (Some(_), Some(cap)) if confirming == 0 => (cap, Basis::Declared),
+        (Some(peak), _) => (
             unconfirmed_floor(peak.max(64 * MIB), declared.memory_bytes, confirming),
             learned,
         ),
-        None => (policy.default_memory, Basis::Default),
+        (None, Some(cap)) => (cap, Basis::Declared),
+        (None, None) => (policy.default_memory, Basis::Default),
     };
     let memory_floor = learned_memory.map_or(0, |peak| {
         (u128::from(peak) * 1000 / u128::from(policy.memory_margin_permille.max(1000))) as u64
@@ -331,10 +392,8 @@ pub fn forecast(
         .iter()
         .filter(|sample| sample.succeeded && sample.vram_peak.is_some())
         .count();
-    let learned_vram = samples
-        .iter()
-        .filter_map(|sample| sample.vram_peak)
-        .max()
+    let vram_peak = samples.iter().filter_map(|sample| sample.vram_peak).max();
+    let learned_vram = vram_peak
         .map(|peak| scaled(peak, 1100))
         .map(|peak| match declared.vram_bytes {
             Some(declared) if vram_confirming == 0 => peak.max(declared),
@@ -344,16 +403,34 @@ pub fn forecast(
     // be capped, so the job will take that much again.
     let vram_bytes =
         learned_vram.unwrap_or_else(|| declared.vram_bytes.unwrap_or(policy.default_vram));
+    // Only where the margin is all that lifts the charge above the peak:
+    // a declaration still standing in for an unconfirmed peak is not cut.
+    let vram_floor = match vram_peak {
+        Some(peak) if vram_confirming > 0 && vram_bytes <= scaled(peak, 1100) => peak.min(vram_bytes),
+        _ => 0,
+    };
+
+    // Tiny: what it can take is known to be small, not guessed. Memory is
+    // bounded by its own cap or by a run that confirmed it, and VRAM is
+    // declared or confirmed none. A cold job is charged a guess, so it
+    // never is; the ramp window exists for guesses.
+    let memory_known_small = declared.memory_bytes.is_some_and(|cap| cap <= TINY_MEMORY)
+        || (confirming > 0 && memory_basis != Basis::Default && memory_bytes <= TINY_MEMORY);
+    let no_vram = vram_bytes == 0 && (declared.vram_bytes == Some(0) || vram_confirming > 0);
+    let tiny = memory_known_small && no_vram && cpu_millis <= TINY_CPU_MILLIS;
 
     Forecast {
         memory_bytes,
         memory_basis,
         memory_floor: memory_floor.min(memory_bytes),
         vram_bytes,
+        vram_floor,
         cpu_millis,
         cpu_basis,
         // Zero: the run did not finish, so its wall says nothing.
         wall_ms: exact.iter().map(|sample| sample.wall_ms).filter(|&wall| wall > 0).max(),
+        tiny,
+        late_peak: samples.iter().any(Sample::grew_late),
     }
 }
 
@@ -437,7 +514,7 @@ fn memory_at_grant(samples: &[Sample], cpu_millis: u32, margin_permille: u32) ->
 /// never lands in an index verbatim.
 pub fn command_keys(argv: &[String], cwd: &str) -> (String, String) {
     use sha2::{Digest, Sha256};
-    let digest = |parts: &mut dyn Iterator<Item = String>| {
+    let digest = |cwd: &str, parts: &mut dyn Iterator<Item = String>| {
         let mut hasher = Sha256::new();
         hasher.update(cwd.as_bytes());
         for part in parts {
@@ -469,12 +546,46 @@ pub fn command_keys(argv: &[String], cwd: &str) -> (String, String) {
         masked.push(masked_arg);
     }
     (
-        digest(&mut argv.iter().cloned()),
-        digest(&mut masked.into_iter()),
+        digest(cwd, &mut argv.iter().cloned()),
+        digest(&mask_digits(cwd), &mut masked.into_iter()),
     )
 }
 
+/// Shortest run of hex characters, with a digit in it, taken for a digest:
+/// a content-addressed snapshot or a commit, which names a copy of the
+/// same code (casmi's `.snap/4b2ed6303037`), not a different job.
+const HEX_DIGEST_MIN: usize = 7;
+
+/// Digits as `#`, and hex digests as one `#`.
 fn mask_digits(text: &str) -> String {
+    let text = mask_hex_digests(text);
+    mask_digit_runs(&text)
+}
+
+fn mask_hex_digests(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= HEX_DIGEST_MIN && run.chars().any(|c| c.is_ascii_digit()) {
+            out.push('#');
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+fn mask_digit_runs(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut digits = false;
     for c in text.chars() {
@@ -619,6 +730,21 @@ mod tests {
         assert!(parse_cpus("0").is_err());
     }
 
+    /// A run that grew well past its ramp-end peak marks the command as
+    /// peaking late: its next runs stay charged their forecast past the
+    /// ramp. Small growth, or no ramp-end reading, doesn't.
+    #[test]
+    fn a_run_that_grew_after_its_ramp_marks_a_late_peak() {
+        let with_ramp = |peak_gib: u64, ramp: Option<u64>| Sample { ramp_peak: ramp, ..sample(peak_gib) };
+        let policy = ForecastPolicy::default();
+        let late = |samples: &[Sample]| forecast(&Declared::default(), samples, &[], &policy).late_peak;
+        assert!(late(&[with_ramp(6, Some(2 * GIB))]));
+        assert!(!late(&[with_ramp(2, Some(2 * GIB - 100 * MIB))]), "within noise");
+        assert!(!late(&[with_ramp(3, Some(5 * GIB / 2))]), "within the margin");
+        assert!(!late(&[with_ramp(6, None)]), "unknown is not late");
+        assert!(late(&[with_ramp(2, None), with_ramp(6, Some(GIB))]), "any run");
+    }
+
     #[test]
     fn an_unknown_command_gets_the_defaults() {
         let f = forecast(&Declared::default(), &[], &[], &ForecastPolicy::default());
@@ -647,25 +773,55 @@ mod tests {
         assert_eq!(f.wall_ms, Some(60_000));
     }
 
+    /// 23060 declared 13G for a stage that peaks at 9G, and was charged the
+    /// 2G default. The declaration is the floor until runs confirm lower.
     #[test]
-    fn a_declaration_alone_never_becomes_the_forecast() {
-        // A 40 GiB guess with no history is admitted at the optimistic
-        // default; the cap only enforces.
+    fn a_declaration_is_the_floor_until_runs_confirm_lower() {
         let declared = Declared {
-            memory_bytes: Some(40 * GIB),
+            memory_bytes: Some(13 * GIB),
             ..Declared::default()
         };
-        let f = forecast(&declared, &[], &[], &ForecastPolicy::default());
-        assert_eq!(f.memory_bytes, 2 * GIB);
-        assert_eq!(f.memory_basis, Basis::Default);
-        // A cap below the default bounds it.
-        let declared = Declared {
-            memory_bytes: Some(GIB),
-            ..Declared::default()
+        let policy = ForecastPolicy::default();
+        let f = forecast(&declared, &[], &[], &policy);
+        assert_eq!((f.memory_bytes, f.memory_basis), (13 * GIB, Basis::Declared), "cold");
+        // A run that did not confirm (it failed before its big stage) says
+        // nothing lower: still the declaration.
+        let early = Sample {
+            succeeded: false,
+            confirms: false,
+            ..sample(1)
         };
-        let f = forecast(&declared, &[], &[], &ForecastPolicy::default());
-        assert_eq!(f.memory_bytes, GIB);
-        assert_eq!(f.memory_basis, Basis::Declared);
+        assert_eq!(forecast(&declared, &[early], &[], &policy).memory_bytes, 13 * GIB);
+        // A confirmed 4G peak is charged with margin: 5G.
+        assert_eq!(forecast(&declared, &[sample(4)], &[], &policy).memory_bytes, 5 * GIB);
+        // A confirmed 1G peak, under a quarter of the declaration, is
+        // floored at 40% of it until a second run confirms.
+        let floored = forecast(&declared, &[sample(1)], &[], &policy).memory_bytes;
+        assert_eq!(floored, scaled(13 * GIB, UNCONFIRMED_FLOOR_PERMILLE));
+        let confirmed = forecast(&declared, &[sample(1), sample(1)], &[], &policy).memory_bytes;
+        assert_eq!(confirmed, GIB * 5 / 4);
+        // Undeclared and cold: the default.
+        let f = forecast(&Declared::default(), &[], &[], &policy);
+        assert_eq!((f.memory_bytes, f.memory_basis), (2 * GIB, Basis::Default));
+    }
+
+    /// 23060 and 23071, CPU-only and undeclared, were charged a 4G VRAM
+    /// guess and held off a busy card. A GPU job declares.
+    #[test]
+    fn an_undeclared_cold_job_is_charged_no_vram_by_default() {
+        let f = forecast(&Declared::default(), &[], &[], &ForecastPolicy::default());
+        assert_eq!(f.vram_bytes, 0);
+        let config = crate::config::Admission {
+            vram_probe: Some("nvidia-smi".into()),
+            ..crate::config::Admission::default()
+        };
+        assert_eq!(config.forecast_policy().default_vram, 0);
+        // A command whose history measured VRAM is charged that.
+        let gpu = Sample {
+            vram_peak: Some(10 * GIB),
+            ..sample(1)
+        };
+        assert_eq!(forecast(&Declared::default(), &[gpu], &[], &ForecastPolicy::default()).vram_bytes, 11 * GIB);
     }
 
     #[test]
@@ -697,6 +853,28 @@ mod tests {
                 .map(String::from)
                 .to_vec();
         assert_eq!(command_keys(&batch("8"), cwd).1, command_keys(&rerun, cwd).1);
+    }
+
+    /// casmi submits from a content-addressed snapshot of the worktree,
+    /// `.snap/<12 hex>`, new per submission: no run ever shared a key with
+    /// another, and 41 of the last day's 66 attempts ran on the defaults.
+    #[test]
+    fn snapshots_of_the_same_worktree_share_a_similar_key() {
+        let snap = |hash: &str| format!("/r/casmi/.worktrees/omni-scale/.snap/{hash}");
+        let argv = |hash: &str| -> Vec<String> {
+            ["bash", "-c", "\"$@\"", &format!("{}/logs/run.log", snap(hash)), "python", "train.py"]
+                .map(String::from)
+                .to_vec()
+        };
+        let (exact_a, similar_a) = command_keys(&argv("b99e5fd4b86a"), &snap("b99e5fd4b86a"));
+        let (exact_b, similar_b) = command_keys(&argv("7b3a14ef98bc"), &snap("7b3a14ef98bc"));
+        assert_ne!(exact_a, exact_b);
+        assert_eq!(similar_a, similar_b);
+        // Another worktree is another job; words of hex letters stay.
+        let other = "/r/casmi/.worktrees/gen/.snap/b99e5fd4b86a";
+        assert_ne!(command_keys(&argv("b99e5fd4b86a"), other).1, similar_a);
+        assert_eq!(mask_digits("decade/feed/abc123"), "decade/feed/abc#");
+        assert_eq!(mask_digits("run-4b2ed63"), "run-#");
     }
 
     #[test]
@@ -740,6 +918,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: false,
+            ramp_peak: None,
         };
         let one = forecast(&Declared::default(), &[run(4000)], &[], &policy);
         assert_eq!(one.cpu_millis, 8000);
@@ -775,6 +954,7 @@ mod tests {
             confirms: false,
             bound: false,
             wait_measured: false,
+            ramp_peak: None,
         };
         let policy = ForecastPolicy::default();
         for history in [vec![early], vec![early, early, early]] {
@@ -797,7 +977,13 @@ mod tests {
         let real = Sample { vram_peak: Some(10 * GIB), resident_peak: 3 * GIB, ..done };
         let f = forecast(&declared, &[real], &[], &policy);
         assert_eq!(f.vram_bytes, 11 * GIB);
+        assert_eq!(f.vram_floor, 10 * GIB);
         assert_eq!(f.memory_bytes, 15 * GIB / 4);
+        // A declaration standing in for a low peak has no floor to cut to.
+        assert_eq!(one.vram_floor, 0);
+        // Nor does an unconfirmed peak.
+        let failed = Sample { succeeded: false, ..real };
+        assert_eq!(forecast(&Declared::default(), &[failed], &[], &policy).vram_floor, 0);
         // No declaration, no floor.
         assert_eq!(forecast(&Declared::default(), &[early], &[], &policy).vram_bytes, 0);
     }
@@ -825,6 +1011,7 @@ mod tests {
             confirms: false,
             bound: true,
             wait_measured: false,
+            ramp_peak: None,
         };
         let policy = ForecastPolicy::default();
         let f = forecast(&declared, &[cut, cut], &[], &policy);
@@ -858,6 +1045,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: false,
+            ramp_peak: None,
         };
         let f = forecast(&Declared::default(), &[pinned], &[], &policy);
         assert!(f.cpu_millis >= policy.default_cpu_millis, "grant {}", f.cpu_millis);
@@ -894,6 +1082,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: true,
+            ramp_peak: None,
         };
         let f = forecast(&Declared::default(), &[starved], &[], &policy);
         assert_eq!(f.cpu_millis, 4000);
@@ -919,6 +1108,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: true,
+            ramp_peak: None,
         };
         let mut history: Vec<Sample> = Vec::new();
         let mut grant = policy.default_cpu_millis;
@@ -954,6 +1144,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: true,
+            ramp_peak: None,
         };
         let f = forecast(&declared, &[capped, capped], &[], &ForecastPolicy::default());
         assert_eq!(f.vram_bytes, 24 * GIB);
@@ -1050,6 +1241,48 @@ mod tests {
         };
         assert_eq!(forecast(&none, &[], &[], &policy).vram_bytes, 0);
         assert_eq!(forecast(&Declared::default(), &[], &[], &policy).vram_bytes, 4 * GIB);
+    }
+
+    /// Tiny is known small, never guessed small: a declared cap of 1 GiB
+    /// or less, or a confirmed learned peak; at most one CPU; VRAM declared
+    /// or confirmed none.
+    #[test]
+    fn tiny_needs_known_small_memory_one_cpu_and_no_vram() {
+        let policy = ForecastPolicy::default();
+        let tiny = |declared: &Declared, exact: &[Sample]| forecast(declared, exact, &[], &policy).tiny;
+        let declared = Declared {
+            memory_bytes: Some(GIB),
+            cpu_millis: Some(1000),
+            vram_bytes: Some(0),
+            ..Declared::default()
+        };
+        assert!(tiny(&declared, &[]), "declared small: tiny even cold");
+        assert!(!tiny(&Declared { memory_bytes: Some(GIB + 1), ..declared }, &[]));
+        assert!(!tiny(&Declared { cpu_millis: Some(1500), ..declared }, &[]));
+        assert!(!tiny(&Declared { vram_bytes: None, ..declared }, &[]), "VRAM unknown");
+        assert!(!tiny(&Declared::default(), &[]), "cold and undeclared");
+        // Learned: a confirmed small peak at one CPU, with no VRAM measured.
+        let run = Sample {
+            resident_peak: 300 * MIB,
+            cpu_peak_millis: 400,
+            cpu_granted_millis: 1000,
+            vram_peak: Some(0),
+            ..sample(0)
+        };
+        assert!(tiny(&Declared::default(), &[run]));
+        // Not confirmed: a failed run proves nothing.
+        let failed = Sample {
+            succeeded: false,
+            confirms: false,
+            ..run
+        };
+        assert!(!tiny(&Declared::default(), &[failed]));
+        // Too big, too many CPUs, or VRAM in use.
+        assert!(!tiny(&Declared::default(), &[Sample { resident_peak: GIB, ..run }]));
+        assert!(!tiny(&Declared::default(), &[Sample { cpu_peak_millis: 1800, ..run }]));
+        assert!(!tiny(&Declared::default(), &[Sample { vram_peak: Some(GIB), ..run }]));
+        // VRAM never probed: unknown, so not tiny.
+        assert!(!tiny(&Declared::default(), &[Sample { vram_peak: None, ..run }]));
     }
 
     #[test]

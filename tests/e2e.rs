@@ -3219,7 +3219,9 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
     let slice = TestSlice::new("grant");
     let q = scoped_queue(
         &slice,
-        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n",
+        // No desktop cgroups: the real desktop's PSI must not gate a test.
+        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n\
+         [admission.pressure]\ndesktop_cgroups = []\n",
     );
     let job = q.submit(
         &["--cpus", "2", "--memory", "512M"],
@@ -3261,6 +3263,122 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
     assert_eq!(detail["attempts"][0]["resources"]["cpus"], cpus);
     let status = q.cli(&["status"]);
     assert!(status.contains("controller: memory headroom"), "{status}");
+}
+
+/// A tiny job, known small and GPU-free, starts while the ramp window is
+/// full; a job the window would otherwise admit waits.
+#[test]
+fn a_tiny_job_starts_outside_a_full_ramp_window() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("tiny");
+    let q = scoped_queue(
+        &slice,
+        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n\
+         initial_window = 1\nmax_window = 1\nramp_ms = 120000\n\
+         [admission.pressure]\ndesktop_cgroups = []\n",
+    );
+    let tiny_args = ["--cpus", "1", "--memory", "256M", "--vram", "0"];
+    // A running tiny job holds no slot in the window of one.
+    let tiny_long = q.submit(&tiny_args, &["sleep", "120"]);
+    q.wait_state(tiny_long, "running", Duration::from_secs(30));
+    let ramping = q.submit(&["--cpus", "2", "--memory", "512M"], &["sleep", "120"]);
+    q.wait_state(ramping, "running", Duration::from_secs(30));
+    // Now the window is full: the next job waits, a tiny one at its
+    // priority does not, and one below it waits too.
+    let held = q.submit(&["--cpus", "2", "--memory", "512M", "--priority", "1"], &["true"]);
+    let low = q.submit(&[&tiny_args[..], &["--priority", "0"]].concat(), &["true"]);
+    let tiny = q.submit(&[&tiny_args[..], &["--priority", "1"]].concat(), &["true"]);
+    q.wait_state(tiny, "succeeded", Duration::from_secs(30));
+    assert_eq!(q.job_state(held), "queued", "the window holds the non-tiny job");
+    assert_eq!(q.job_state(low), "queued", "below the head's priority");
+    q.cli(&["cancel", &ramping.to_string()]);
+    q.cli(&["cancel", &tiny_long.to_string()]);
+}
+
+/// 23060: `set-resources --cpus 6 --vram 0` on a queued job left its
+/// forecast at the old 8 CPUs and 4G of VRAM, and admission used it.
+/// A running job's charge can be lowered (23022: 13G of VRAM declared,
+/// 1.3G used, held ten GPU jobs for its run).
+#[test]
+fn set_resources_recharges_queued_and_running_jobs() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("recharge");
+    let q = scoped_queue(
+        &slice,
+        "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n\
+         initial_window = 1\nmax_window = 1\nramp_ms = 120000\n\
+         [admission.pressure]\ndesktop_cgroups = []\n",
+    );
+    let running = q.submit(&["--cpus", "2", "--memory", "512M", "--vram", "8G"], &["sleep", "120"]);
+    q.wait_state(running, "running", Duration::from_secs(30));
+    // Held by the window of one: forecast, not started.
+    let queued = q.submit(&["--cpus", "2", "--memory", "512M"], &["true"]);
+    let forecast = |job: i64| q.job(job)["resources"]["forecast"].clone();
+    wait_for("the queued job's forecast", Duration::from_secs(15), || {
+        forecast(queued)["cpuMillis"] == 2000
+    });
+    q.cli(&["set-resources", &queued.to_string(), "--cpus", "3"]);
+    wait_for("the new declaration's forecast", Duration::from_secs(15), || {
+        forecast(queued)["cpuMillis"] == 3000
+    });
+
+    let charge = || q.job(running)["attempts"][0]["resources"]["forecast"].clone();
+    assert_eq!(charge()["vramBytes"], 8u64 << 30);
+    let id = running.to_string();
+    // Only down, only memory and VRAM.
+    assert!(!q.try_cli(&["set-resources", &id, "--vram", "9G"]).status.success());
+    assert!(!q.try_cli(&["set-resources", &id, "--cpus", "1"]).status.success());
+    assert!(!q.try_cli(&["set-resources", &id, "--vram", "none"]).status.success());
+    q.cli(&["set-resources", &id, "--vram", "1G", "--memory", "256M"]);
+    let lowered = charge();
+    assert_eq!(lowered["vramBytes"], 1u64 << 30, "{lowered}");
+    assert_eq!(lowered["memoryBytes"], 256u64 << 20, "{lowered}");
+    assert_eq!(lowered["cpuMillis"], 2000, "the grant is unchanged");
+    assert_eq!(q.job(running)["resources"]["declared"]["vramBytes"], 1u64 << 30);
+    q.cli(&["cancel", &id]);
+}
+
+/// A driver job that submits a child and waits on it: the child records
+/// its parent, ranks at least as high, and both show the link.
+#[test]
+fn a_job_submitted_from_inside_a_job_is_its_child() {
+    let q = TestQueue::new();
+    let dir = q.dir.path();
+    let script = format!(
+        "\"$MLQ\" submit --name child --priority 0 --json -- true > {out}/child.json; \
+         \"$MLQ\" submit --name loose --no-parent --json -- true > {out}/loose.json; sleep 1",
+        out = dir.display()
+    );
+    let mlq = format!("MLQ={}", env!("CARGO_BIN_EXE_mlq"));
+    let state = format!("MLQUEUE_STATE_DIR={}", q.state_dir().display());
+    let runtime = format!("MLQUEUE_RUNTIME_DIR={}", dir.join("runtime").display());
+    let config = format!("MLQUEUE_CONFIG_FILE={}", dir.join("config.toml").display());
+    let parent = q.submit(
+        &["--priority", "5", "--max-parallel-runs", "4", "--env", &mlq, "--env", &state, "--env", &runtime, "--env", &config],
+        &["sh", "-c", &script],
+    );
+    q.wait_state(parent, "succeeded", Duration::from_secs(30));
+    let id = |file: &str| -> i64 {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"].as_i64().unwrap()
+    };
+    let (child, loose) = (id("child.json"), id("loose.json"));
+    let child_view = q.job(child);
+    assert_eq!(child_view["parent"], parent, "{child_view}");
+    assert_eq!(child_view["priority"], 5, "inherits the parent's priority");
+    assert!(q.job(loose).get("parent").is_none());
+    assert_eq!(q.job(parent)["children"], serde_json::json!([child]));
+    let human = q.cli(&["show", &child.to_string()]);
+    assert!(human.contains(&format!("parent:           job {parent}")), "{human}");
+    // Submitted from outside a running job, the variable names nothing.
+    let orphan = q.submit(&["--env", &format!("MLQ_PARENT_JOB={parent}")], &["true"]);
+    assert!(q.job(orphan).get("parent").is_none(), "the parent is no longer running");
 }
 
 #[test]
