@@ -119,6 +119,11 @@ pub struct Sample {
     pub wall_ms: u64,
 }
 
+/// Averaged over its wall time, a run using less CPU than this (in
+/// millicores) was mostly waiting: in a wrapper's queue, on a lock, for a
+/// card. Its peaks are those of the wait, not of the work.
+pub const IDLE_MILLIS: u64 = 50;
+
 /// Knobs for turning history into a forecast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForecastPolicy {
@@ -215,18 +220,34 @@ pub fn forecast(
         (similar, Basis::LearnedFromSimilar)
     };
 
-    let learned_cpu = samples.first().map(|newest| {
-        let mut millis = samples
+    // An unsaturated run shows what the job takes; a saturated one only
+    // that it wanted more than its grant. That bound stands unless a run
+    // at a larger grant showed the job unconstrained, and with nothing
+    // better known it is at least the cold default: a grant the job was
+    // starved at never sizes the next one down, or the shrunken grant
+    // would teach itself forever.
+    let learned_cpu = (!samples.is_empty()).then(|| {
+        let shown = samples
             .iter()
+            .filter(|sample| !sample.saturated)
             .map(|sample| sample.cpu_peak_millis)
             .max()
             .unwrap_or(0);
-        // A grant caps what the next run can show, so a saturated run would
-        // otherwise teach the controller its own too-small grant forever.
-        if newest.saturated {
-            millis = millis.max(newest.cpu_granted_millis.saturating_mul(2));
+        let widest_unconstrained = samples
+            .iter()
+            .filter(|sample| !sample.saturated)
+            .map(|sample| sample.cpu_granted_millis)
+            .max()
+            .unwrap_or(0);
+        let starved = samples
+            .iter()
+            .filter(|sample| sample.saturated && sample.cpu_granted_millis >= widest_unconstrained)
+            .map(|sample| sample.cpu_granted_millis)
+            .max();
+        match starved {
+            Some(granted) => shown.max(granted.saturating_mul(2)).max(policy.default_cpu_millis),
+            None => shown,
         }
-        millis
     });
     let (cpu_millis, cpu_basis) = match (declared.cpu_millis, learned_cpu) {
         (Some(millis), _) => (millis, Basis::Declared),
@@ -238,7 +259,10 @@ pub fn forecast(
     let learned_memory = memory_at_grant(samples, cpu_millis, policy.memory_margin_permille)
         .filter(|&peak| peak > 0);
     let (memory_bytes, memory_basis) = match learned_memory {
-        Some(peak) => (peak.max(64 * MIB), learned),
+        Some(peak) => (
+            unconfirmed_floor(peak.max(64 * MIB), declared.memory_bytes, samples.len()),
+            learned,
+        ),
         None => (policy.default_memory, Basis::Default),
     };
     let memory_floor = learned_memory.map_or(0, |peak| {
@@ -256,11 +280,12 @@ pub fn forecast(
     // charging a declared trainer less lets two onto a card that holds
     // one, and the CUDA OOM kills whichever allocates next. An
     // over-declaration costs one cold run.
+    let vram_runs = samples.iter().filter(|sample| sample.vram_peak.is_some()).count();
     let learned_vram = samples
         .iter()
         .filter_map(|sample| sample.vram_peak)
         .max()
-        .map(|peak| scaled(peak, 1100));
+        .map(|peak| unconfirmed_floor(scaled(peak, 1100), declared.vram_bytes, vram_runs));
     // A measured peak wins even over a smaller declaration: the card cannot
     // be capped, so the job will take that much again.
     let vram_bytes =
@@ -275,6 +300,30 @@ pub fn forecast(
         cpu_basis,
         // Zero: the run did not finish, so its wall says nothing.
         wall_ms: exact.iter().map(|sample| sample.wall_ms).filter(|&wall| wall > 0).max(),
+    }
+}
+
+/// A learned value below this share of the declaration, from fewer than
+/// [`CONFIRMING_RUNS`] runs, is not trusted on its own.
+const UNCONFIRMED_BELOW_PERMILLE: u32 = 250;
+/// What such a value is charged at least: this share of the declaration.
+const UNCONFIRMED_FLOOR_PERMILLE: u32 = 400;
+const CONFIRMING_RUNS: usize = 2;
+
+/// `learned`, or a floor under it while one run contradicts the
+/// declaration. A run can measure far less than a job needs: it waited
+/// inside a wrapper, failed early, or never reached the GPU phase. Charged
+/// that, the job starts beside work it cannot fit beside. The floor holds
+/// until a second run agrees.
+fn unconfirmed_floor(learned: u64, declared: Option<u64>, runs: usize) -> u64 {
+    match declared {
+        Some(declared)
+            if runs < CONFIRMING_RUNS
+                && learned < scaled(declared, UNCONFIRMED_BELOW_PERMILLE) =>
+        {
+            learned.max(scaled(declared, UNCONFIRMED_FLOOR_PERMILLE))
+        }
+        _ => learned,
     }
 }
 
@@ -639,6 +688,83 @@ mod tests {
         assert_eq!(two.cpu_millis, 16_000);
         // Flat across 4 and 8 CPUs: no growth per CPU to extrapolate.
         assert_eq!(two.memory_bytes, 6 * GIB * 5 / 4);
+    }
+
+    /// Red team rt10 (live, 23032): one run that measured 40 MB and no
+    /// VRAM was trusted over the job's own --vram 24G --memory 7G. It was
+    /// admitted beside 12 and 9 GiB trainers, and CUDA OOMed. One run far
+    /// below the declaration is floored at 40% of it until a second agrees.
+    #[test]
+    fn rt10_one_run_far_below_the_declaration_is_not_trusted_alone() {
+        let declared = Declared {
+            memory_bytes: Some(7 * GIB),
+            vram_bytes: Some(24 * GIB),
+            ..Declared::default()
+        };
+        let waiter = Sample {
+            resident_peak: 40 * MIB,
+            vram_peak: Some(0),
+            cpu_peak_millis: 900,
+            cpu_granted_millis: 4000,
+            saturated: false,
+            wall_ms: 600_000,
+        };
+        let policy = ForecastPolicy::default();
+        let one = forecast(&declared, &[waiter], &[], &policy);
+        assert!(one.vram_bytes >= 24 * GIB * 2 / 5, "vram {}", one.vram_bytes);
+        assert!(one.memory_bytes >= 7 * GIB * 2 / 5, "memory {}", one.memory_bytes);
+        // The same from a similar command's single run.
+        let similar = forecast(&declared, &[], &[waiter], &policy);
+        assert!(similar.vram_bytes >= 24 * GIB * 2 / 5);
+        // Two runs agree: the measurement stands.
+        let two = forecast(&declared, &[waiter, waiter], &[], &policy);
+        assert_eq!(two.vram_bytes, 0);
+        assert_eq!(two.memory_bytes, 64 * MIB);
+        // A run within reach of the declaration is trusted at once.
+        let mut real = waiter;
+        real.vram_peak = Some(10 * GIB);
+        real.resident_peak = 3 * GIB;
+        let f = forecast(&declared, &[real], &[], &policy);
+        assert_eq!(f.vram_bytes, 11 * GIB);
+        assert_eq!(f.memory_bytes, 15 * GIB / 4);
+        // No declaration, no floor.
+        let f = forecast(&Declared::default(), &[waiter], &[], &policy);
+        assert_eq!(f.vram_bytes, 0);
+    }
+
+    /// Red team rt11 (live, 23031-23035): a grant learned from idle waiters
+    /// (one CPU) starved the resubmits at 99.5% of it, and the next grant
+    /// only doubled to two: a starved run sized the grant from below.
+    #[test]
+    fn rt11_a_starved_run_never_sizes_the_grant_below_the_default() {
+        let policy = ForecastPolicy::default();
+        let starved = Sample {
+            resident_peak: 3 * GIB,
+            vram_peak: Some(11 * GIB),
+            cpu_peak_millis: 995,
+            cpu_granted_millis: 1000,
+            saturated: true,
+            wall_ms: 192_000,
+        };
+        let f = forecast(&Declared::default(), &[starved], &[], &policy);
+        assert!(f.cpu_millis >= policy.default_cpu_millis, "grant {}", f.cpu_millis);
+        // A newer unconstrained run at a smaller grant does not cancel what
+        // a starved run at a larger one showed.
+        let mut wide = starved;
+        wide.cpu_granted_millis = 8000;
+        wide.cpu_peak_millis = 8000;
+        let mut narrow = starved;
+        narrow.saturated = false;
+        narrow.cpu_peak_millis = 700;
+        let f = forecast(&Declared::default(), &[narrow, wide], &[], &policy);
+        assert_eq!(f.cpu_millis, 16_000);
+        // But one at a larger grant does: the job ran unconstrained there.
+        // A single-threaded job settles at one CPU instead of oscillating.
+        let mut roomy = narrow;
+        roomy.cpu_granted_millis = 4000;
+        roomy.cpu_peak_millis = 1000;
+        let f = forecast(&Declared::default(), &[starved, roomy], &[], &policy);
+        assert_eq!(f.cpu_millis, 1000);
     }
 
     #[test]

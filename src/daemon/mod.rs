@@ -55,6 +55,10 @@ pub fn run(paths: Paths) -> Result<()> {
     let _ = writeln!(lock_file, "{}", std::process::id());
 
     let conn = db::open(&paths.db())?;
+    let forgotten = db::forget_unlearnable(&conn)?;
+    if forgotten > 0 {
+        tracing::info!("forgot {forgotten} resource samples of cancelled, stalled or idle runs");
+    }
     tracing::info!(
         "mlqd {} starting (db {}, socket {})",
         env!("CARGO_PKG_VERSION"),

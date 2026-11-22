@@ -93,6 +93,8 @@ type ApiResult<T> = Result<T, ApiError>;
 struct Measured {
     usage: Option<artifacts::Usage>,
     oom: Option<OomKind>,
+    /// The runner killed it for making no progress.
+    stalled: bool,
 }
 
 /// Side effects that must happen after (never inside) the mutation
@@ -1272,6 +1274,7 @@ impl Coordinator {
             Measured {
                 usage: result.usage.clone(),
                 oom: result.oom,
+                stalled: result.outcome == ResultOutcome::Stalled,
             },
         )
     }
@@ -1299,7 +1302,7 @@ impl Coordinator {
             term_signal,
             message,
             actor,
-            Measured { usage, oom: None },
+            Measured { usage, oom: None, stalled: false },
         )
     }
 
@@ -1340,10 +1343,15 @@ impl Coordinator {
                 // A peak teaches the next forecast only when it means
                 // something: the run finished, ran out of memory, or got
                 // past the ramp where most jobs reach their peak.
-                let learnable = usage.resident_peak > 0
-                    && (state == AttemptState::Succeeded
-                        || measured.oom.is_some()
-                        || usage.wall_ms >= ramp_ms);
+                let learnable = admission::learnable(
+                    usage,
+                    admission::Ending {
+                        state,
+                        stalled: measured.stalled,
+                        oom: measured.oom.is_some(),
+                    },
+                    ramp_ms,
+                );
                 db::set_attempt_usage(
                     &tx,
                     attempt.id,
@@ -3253,6 +3261,112 @@ mod tests {
             dependencies: Vec::new(),
             yield_policy: None,
         }
+    }
+
+    /// Finish one attempt of a fresh `test-job` the way its runner reports
+    /// it, and count the samples its command's history now holds.
+    fn learned_after(outcome: ResultOutcome, exit_code: Option<i32>, message: Option<&str>, usage: artifacts::Usage, oom: Option<OomKind>) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        let params = submission(dir.path());
+        let now = now_ms();
+        let job = db::insert_job(&conn, &params, now).unwrap();
+        let row = db::job_row(&conn, job).unwrap().unwrap();
+        let attempt = db::create_attempt_with_lease(&conn, &row, "token", now).unwrap();
+        let mut coordinator = Coordinator::new(conn, Config::default(), paths).unwrap();
+        let result = ResultFile {
+            token: "token".into(),
+            outcome,
+            exit_code,
+            term_signal: None,
+            message: message.map(str::to_string),
+            finished_at: now,
+            usage: Some(usage),
+            oom,
+        };
+        coordinator.finalize_from_result(&attempt, &result).unwrap();
+        db::resource_history(&coordinator.conn, db::HistoryKey::Name, "test-job", 5)
+            .unwrap()
+            .len()
+    }
+
+    /// A ten-minute run at `avg_millis` of CPU on average.
+    fn run_at(avg_millis: u64) -> artifacts::Usage {
+        artifacts::Usage {
+            resident_peak: 40 << 20,
+            cpu_usage_usec: avg_millis * 600_000,
+            cpu_peak_millis: 110,
+            cpu_granted_millis: 4000,
+            wall_ms: 600_000,
+            ..artifacts::Usage::default()
+        }
+    }
+
+    /// Red team rt9 (live, 23010-23019): attempts that sat in gpuscope's
+    /// queue for ten minutes, then were cancelled, taught their command
+    /// 40 MB, no VRAM and a tenth of a CPU. The resubmits were admitted on
+    /// that beside a full card, and CUDA OOMed.
+    #[test]
+    fn rt9_cancelled_stalled_and_idle_runs_teach_nothing() {
+        let exited = |code| (ResultOutcome::Exited, Some(code), None);
+        let cancelled = (ResultOutcome::Cancelled, None, Some("cancelled by user"));
+        let stalled = (ResultOutcome::Stalled, None, Some("stalled: under 1% of a CPU"));
+        let learned = |(outcome, code, message): (ResultOutcome, Option<i32>, Option<&str>), usage, oom| {
+            learned_after(outcome, code, message, usage, oom)
+        };
+        // The waiter, cancelled.
+        assert_eq!(learned(cancelled, run_at(10), None), 0);
+        // Even a busy run says nothing once cancelled: it may not have
+        // reached its peak phase.
+        assert_eq!(learned(cancelled, run_at(900), None), 0);
+        assert_eq!(learned(stalled, run_at(900), None), 0);
+        // A waiter that got its turn and finished: the wait dominates.
+        assert_eq!(learned(exited(0), run_at(10), None), 0);
+        assert_eq!(learned(exited(1), run_at(10), None), 0);
+        // Work done: learned.
+        assert_eq!(learned(exited(0), run_at(900), None), 1);
+        assert_eq!(learned(exited(1), run_at(900), None), 1);
+        // An OOM's peak is what the job is known to need, busy or not.
+        assert_eq!(learned(exited(1), run_at(10), Some(OomKind::OwnCap)), 1);
+    }
+
+    /// Samples an older daemon learned from the runs rt9 refuses are
+    /// forgotten at start, and the others kept, idempotently.
+    #[test]
+    fn samples_of_runs_the_rule_refuses_are_forgotten_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open_in_memory().unwrap();
+        let params = submission(dir.path());
+        // (state, message, average millicores, OOM, kept)
+        let rows = [
+            (AttemptState::Cancelled, None, 10, None, false),
+            (AttemptState::Cancelled, None, 900, None, false),
+            (AttemptState::Failed, Some("stalled: no output"), 900, None, false),
+            (AttemptState::Succeeded, None, 10, None, false),
+            (AttemptState::Succeeded, None, 900, None, true),
+            (AttemptState::Failed, None, 10, Some(OomKind::OwnCap), true),
+        ];
+        for (state, message, avg, oom, _) in rows {
+            let now = now_ms();
+            let job = db::insert_job(&conn, &params, now).unwrap();
+            let row = db::job_row(&conn, job).unwrap().unwrap();
+            let attempt = db::create_attempt_with_lease(&conn, &row, "token", now).unwrap();
+            db::finalize_attempt(&conn, attempt.id, state, None, None, message, now).unwrap();
+            db::set_attempt_usage(&conn, attempt.id, job, &run_at(avg), Some(0), oom, true, false, now)
+                .unwrap();
+        }
+        let history = |conn: &Connection| {
+            db::resource_history(conn, db::HistoryKey::Name, "test-job", 10).unwrap().len()
+        };
+        assert_eq!(history(&conn), 6);
+        assert_eq!(db::forget_unlearnable(&conn).unwrap(), 4);
+        assert_eq!(history(&conn), rows.iter().filter(|row| row.4).count());
+        assert_eq!(db::forget_unlearnable(&conn).unwrap(), 0);
     }
 
     #[test]

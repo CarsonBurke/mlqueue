@@ -884,6 +884,28 @@ pub fn set_attempt_usage(
     Ok(())
 }
 
+/// Forget samples the learning rule refuses (see
+/// `admission::learnable` in the daemon) that an older daemon stored:
+/// cancels, stall kills and mostly idle runs, OOMs excepted. Wrapper
+/// waiters cancelled before controlled admission had taught their commands
+/// ~40 MB, no VRAM and a tenth of a CPU. Idempotent, and run at every
+/// start rather than as a migration, so the schema (and a rollback to the
+/// previous daemon) is unchanged. Returns the rows forgotten.
+pub fn forget_unlearnable(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE attempt_resources \
+            SET resident_peak = NULL, vram_peak = NULL, cpu_peak_millis = NULL \
+          WHERE resident_peak IS NOT NULL AND oom IS NULL \
+            AND (attempt_id IN (SELECT id FROM attempts \
+                                 WHERE state = 'cancelled' \
+                                    OR (state = 'failed' AND message LIKE 'stalled:%')) \
+                 OR (usage IS NOT NULL \
+                     AND json_extract(usage, '$.cpuUsageUsec') \
+                         < ?1 * json_extract(usage, '$.wallMs')))",
+        [crate::resources::IDLE_MILLIS as i64],
+    )?)
+}
+
 /// The newest learnable samples of jobs matching `key` on `column`
 /// (`command_key`, `similar_key` or `name`), newest first.
 pub fn resource_history(

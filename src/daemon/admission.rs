@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use crate::config::{AdmissionMode, Config};
 use crate::controller::{Blocker, Demand, Host, Running, Window};
 use crate::db::{self, HistoryKey, JobRow};
-use crate::domain::{AttemptId, JobId, now_ms};
+use crate::domain::{AttemptId, AttemptState, JobId, now_ms};
 use crate::paths::Paths;
 use crate::process::artifacts::{self, USAGE_FILE, Usage};
 use crate::process::cgroup::{self, Pressure, ScopeSpec};
@@ -369,6 +369,40 @@ pub fn usage(paths: &Paths, attempt: AttemptId) -> Option<Usage> {
     artifacts::read_artifact(&paths.attempt_dir(attempt).join(USAGE_FILE))
         .ok()
         .flatten()
+}
+
+/// How an attempt ended, as far as learning from it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ending {
+    pub state: AttemptState,
+    /// Killed for making no progress.
+    pub stalled: bool,
+    /// Ran out of memory: its own cap, the slice's, or the card's.
+    pub oom: bool,
+}
+
+/// Whether a finished attempt's peaks may teach the next forecast. A
+/// sample is trusted over a declaration, so a wrong one is worse than
+/// none: the job is charged what it did not show and starts beside work it
+/// cannot fit beside. Only a run that did its work counts: one that
+/// succeeded, or failed after the ramp where most jobs reach their peak.
+/// Never a cancel or a stall kill, whose run may have been waiting all
+/// along, nor any mostly idle run. An OOM always counts: its peak is a
+/// floor the job is known to need.
+pub fn learnable(usage: &Usage, ending: Ending, ramp_ms: u64) -> bool {
+    if usage.resident_peak == 0 {
+        return false;
+    }
+    if ending.oom {
+        return ending.state != AttemptState::Cancelled;
+    }
+    let idle = usage.cpu_usage_usec < resources::IDLE_MILLIS.saturating_mul(usage.wall_ms);
+    match ending.state {
+        AttemptState::Cancelled => false,
+        _ if ending.stalled || idle => false,
+        AttemptState::Succeeded => true,
+        _ => usage.wall_ms >= ramp_ms,
+    }
 }
 
 /// Build the controller's view of one leased attempt.
