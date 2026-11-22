@@ -32,7 +32,7 @@ const VRAM_STALE: Duration = Duration::from_secs(15);
 const AT_LIMIT_PERMILLE: u64 = 950;
 /// How long a scope seen at its own limit still counts as at it: PSI avg10
 /// takes about this long to decay once the reclaim stops.
-const AT_LIMIT_HOLD_MS: i64 = 30_000;
+const AT_LIMIT_HOLD: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default)]
 pub struct VramReading {
@@ -71,7 +71,10 @@ pub struct Admission {
     pub oom_backoff: bool,
     /// Per scope in the slice: its memory.events limit count at the last
     /// reading, and when it was last seen at its own limit.
-    limit_seen: HashMap<String, (u64, Option<i64>)>,
+    limit_seen: HashMap<String, (u64, Option<Instant>)>,
+    /// `[admission] memory_reserve`: at or below it the host is short, and
+    /// no job's pressure is its own doing alone.
+    memory_reserve: u64,
     /// The last reading of each scope in the slice.
     pub scopes: Vec<ScopePressure>,
 }
@@ -120,6 +123,7 @@ impl Admission {
             oom_backoff: false,
             limit_seen: HashMap::new(),
             scopes: Vec::new(),
+            memory_reserve: config.admission.limits().memory_reserve,
         }
     }
 
@@ -177,8 +181,9 @@ impl Admission {
             .as_deref()
             .and_then(cgroup::limit_reading)
             .is_some_and(|slice| at_limit(&slice));
-        self.scopes = self.read_scopes(now_ms());
-        jobs.memory_full = controller::jobs_memory_full(jobs.memory_full, slice_at_cap, &self.scopes);
+        self.scopes = self.read_scopes(Instant::now());
+        let squeezed = slice_at_cap || mem_available <= self.memory_reserve;
+        jobs.memory_full = controller::jobs_memory_full(jobs.memory_full, squeezed, &self.scopes);
         let slice_room = self.slice.as_deref().and_then(|dir| {
             let max: u64 = fs::read_to_string(dir.join("memory.max"))
                 .ok()?
@@ -206,35 +211,38 @@ impl Admission {
         }
     }
 
-    /// Read every attempt scope in the slice, and whether its own limit
-    /// explains its memory pressure: it is within 5% of it, its
-    /// memory.events count of reclaim there climbed since the last
-    /// reading, or either held within the last [`AT_LIMIT_HOLD_MS`].
-    fn read_scopes(&mut self, now: i64) -> Vec<ScopePressure> {
+    /// Read every child cgroup of the slice, and whether an attempt
+    /// scope's own limit explains its memory pressure: its resident memory
+    /// is within 5% of it, its memory.events count of reclaim there climbed
+    /// since the last reading, or either held within [`AT_LIMIT_HOLD`].
+    fn read_scopes(&mut self, now: Instant) -> Vec<ScopePressure> {
         let Some(slice) = self.slice.as_deref() else {
             return Vec::new();
         };
         let mut scopes = Vec::new();
         let mut seen = HashMap::new();
         for entry in fs::read_dir(slice).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(job) = job_of_scope(&name) else {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
-            };
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
             let Some(reading) = cgroup::limit_reading(&entry.path()) else {
                 continue;
             };
-            let (events, mut last) = self.limit_seen.get(&name).copied().unwrap_or((
-                reading.limit_events,
-                None,
-            ));
+            let job = job_of_scope(&name);
+            let (events, mut last) = self
+                .limit_seen
+                .get(&name)
+                .copied()
+                .unwrap_or((reading.limit_events, None));
             if at_limit(&reading) || reading.limit_events > events {
                 last = Some(now);
             }
             scopes.push(ScopePressure {
                 job,
                 memory_full: reading.memory_full,
-                at_own_limit: last.is_some_and(|at| now.saturating_sub(at) < AT_LIMIT_HOLD_MS),
+                at_own_limit: job.is_some()
+                    && last.is_some_and(|at| now.saturating_duration_since(at) < AT_LIMIT_HOLD),
             });
             seen.insert(name, (reading.limit_events, last));
         }
@@ -409,7 +417,7 @@ fn job_of_scope(name: &str) -> Option<JobId> {
 
 fn at_limit(reading: &cgroup::LimitReading) -> bool {
     reading.limit.is_some_and(|limit| {
-        u128::from(reading.current) * 1000 >= u128::from(limit) * u128::from(AT_LIMIT_PERMILLE)
+        u128::from(reading.resident) * 1000 >= u128::from(limit) * u128::from(AT_LIMIT_PERMILLE)
     })
 }
 
@@ -451,6 +459,8 @@ pub struct Ending {
     pub stalled: bool,
     /// Ran out of memory: its own cap, the slice's, or the card's.
     pub oom: bool,
+    /// The probe saw it use VRAM.
+    pub used_gpu: bool,
 }
 
 /// Whether a finished attempt's peaks may teach the next forecast. A
@@ -459,18 +469,20 @@ pub struct Ending {
 /// cannot fit beside. Only a run that did its work counts: one that
 /// succeeded, or failed after the ramp where most jobs reach their peak.
 /// Never a cancel or a stall kill, whose run may have been waiting all
-/// along, nor any mostly idle run. An OOM always counts: its peak is a
-/// floor the job is known to need.
+/// along, nor a mostly idle run that never touched the GPU (a GPU-bound
+/// job may barely use a CPU). An OOM always counts: at its own cap the
+/// peak is the job's, and one cut short by contention is kept as a lower
+/// bound (`Sample::bound`).
 pub fn learnable(usage: &Usage, ending: Ending, ramp_ms: u64) -> bool {
-    if usage.resident_peak == 0 {
+    if usage.resident_peak == 0 || ending.state == AttemptState::Cancelled {
         return false;
     }
     if ending.oom {
-        return ending.state != AttemptState::Cancelled;
+        return true;
     }
-    let idle = usage.cpu_usage_usec < resources::IDLE_MILLIS.saturating_mul(usage.wall_ms);
+    let idle = !ending.used_gpu
+        && usage.cpu_usage_usec < resources::IDLE_MILLIS.saturating_mul(usage.wall_ms);
     match ending.state {
-        AttemptState::Cancelled => false,
         _ if ending.stalled || idle => false,
         AttemptState::Succeeded => true,
         _ => usage.wall_ms >= ramp_ms,
@@ -667,6 +679,69 @@ mod tests {
         assert_eq!(crate::controller::pressure_trip(&host, &limits), None);
     }
 
+    /// Red team B2: the jobs slice sits near its cap on page cache alone
+    /// (rt3: 43 of 44 GiB, 30 of it cache, and cache of finished scopes
+    /// stays charged). Measured raw, it read as squeezed and the slice's
+    /// PSI, the thrashing job's, held every start again.
+    #[test]
+    fn rt12_a_slice_full_of_page_cache_is_not_squeezed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 3u64 << 30;
+        fake_slice(dir.path(), 75.0, &[("mlq-23035-18206-87a4d1ba.scope", cap - (20 << 20), cap, 8306, 91.0)]);
+        fs::write(dir.path().join("memory.max"), format!("{}\n", 44u64 << 30)).unwrap();
+        fs::write(dir.path().join("memory.current"), format!("{}\n", 43u64 << 30)).unwrap();
+        fs::write(dir.path().join("memory.stat"), format!("file {}\nshmem 0\n", 30u64 << 30)).unwrap();
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
+        // Resident at the cap: squeezed, and the slice counts.
+        fs::write(dir.path().join("memory.stat"), "file 0\nshmem 0\n").unwrap();
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+    }
+
+    /// Red team S2: with the host at its reserve, a job at its own limit is
+    /// squeezed by everyone, not just itself.
+    #[test]
+    fn a_host_at_its_reserve_counts_scopes_at_their_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 3u64 << 30;
+        fake_slice(dir.path(), 40.0, &[("mlq-1-1-abcdef12.scope", cap, cap, 9, 91.0)]);
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        assert_eq!(crate::controller::pressure_trip(&adm.host(), &limits), None);
+        adm.memory_reserve = u64::MAX;
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+    }
+
+    /// Red team S2: page cache filling a scope to its limit is not the job
+    /// thrashing there; only resident memory (or climbing limit events)
+    /// marks it.
+    #[test]
+    fn page_cache_alone_does_not_put_a_scope_at_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 8u64 << 30;
+        let unit = "mlq-5-50-abcdef12.scope";
+        fake_slice(dir.path(), 30.0, &[(unit, cap, cap, 0, 30.0)]);
+        fs::write(dir.path().join(unit).join("memory.stat"), format!("file {}\nshmem 0\n", 6u64 << 30)).unwrap();
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        assert!(!adm.scopes[0].at_own_limit);
+    }
+
+    /// Red team S3: a cgroup in the slice that is no attempt scope (one a
+    /// descendant escaped into, a nested slice) still counts.
+    #[test]
+    fn other_children_of_the_slice_are_never_at_their_own_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 1u64 << 30;
+        fake_slice(dir.path(), 30.0, &[("escaped.scope", cap, cap, 50, 30.0)]);
+        let limits = Config::default().admission.limits();
+        let mut adm = fake_admission(dir.path());
+        assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+        assert_eq!(adm.scopes[0].job, None);
+    }
+
     #[test]
     fn pressure_its_own_limit_does_not_explain_still_holds_starts() {
         let dir = tempfile::tempdir().unwrap();
@@ -684,7 +759,7 @@ mod tests {
         // The thrashing job is named for status; the squeezed one is not.
         assert_eq!(
             adm.scopes.iter().filter(|s| s.at_own_limit).map(|s| s.job).collect::<Vec<_>>(),
-            [23035]
+            [Some(23035)]
         );
     }
 
@@ -715,6 +790,31 @@ mod tests {
         let limits = Config::default().admission.limits();
         let mut adm = fake_admission(dir.path());
         assert!(crate::controller::pressure_trip(&adm.host(), &limits).is_some());
+    }
+
+    /// Red team S1: a GPU-bound job may barely use a CPU (blocking sync,
+    /// async dispatch); a run the probe saw on the card is never idle.
+    #[test]
+    fn a_run_on_the_gpu_is_never_idle() {
+        let usage = Usage {
+            resident_peak: 2 << 30,
+            cpu_usage_usec: 10 * 600_000,
+            wall_ms: 600_000,
+            ..Usage::default()
+        };
+        let ending = |used_gpu| Ending {
+            state: AttemptState::Succeeded,
+            stalled: false,
+            oom: false,
+            used_gpu,
+        };
+        assert!(!learnable(&usage, ending(false), 30_000));
+        assert!(learnable(&usage, ending(true), 30_000));
+        // Still never from a cancel.
+        let cancelled = Ending { state: AttemptState::Cancelled, ..ending(true) };
+        assert!(!learnable(&usage, cancelled, 30_000));
+        let cancelled_oom = Ending { oom: true, ..cancelled };
+        assert!(!learnable(&usage, cancelled_oom, 30_000));
     }
 
     #[test]

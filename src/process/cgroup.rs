@@ -83,9 +83,9 @@ pub fn pressure(dir: &Path, host: bool) -> Pressure {
 /// Where a cgroup stands against its own memory limits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LimitReading {
-    /// memory.current, page cache included: reclaim at the limit drops
-    /// cache first, and that reclaim stalls the cgroup too.
-    pub current: u64,
+    /// memory.current less reclaimable page cache: a job streaming a
+    /// dataset fills its cgroup with cache that costs nothing to drop.
+    pub resident: u64,
     /// The lower of memory.high and memory.max, if either is set.
     pub limit: Option<u64>,
     /// memory.events `high` plus `max`: reclaim forced by those limits.
@@ -97,6 +97,7 @@ pub struct LimitReading {
 pub fn limit_reading(dir: &Path) -> Option<LimitReading> {
     let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
     let current = read("memory.current")?.trim().parse().ok()?;
+    let resident = resident(current, &read("memory.stat").unwrap_or_default());
     let limit = ["memory.high", "memory.max"]
         .into_iter()
         .filter_map(|name| read(name)?.trim().parse::<u64>().ok())
@@ -109,7 +110,7 @@ pub fn limit_reading(dir: &Path) -> Option<LimitReading> {
     });
     let (_, memory_full) = read("memory.pressure").map_or((0, 0), |text| parse_psi(&text));
     Some(LimitReading {
-        current,
+        resident,
         limit,
         limit_events,
         memory_full,

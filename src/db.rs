@@ -884,24 +884,27 @@ pub fn set_attempt_usage(
     Ok(())
 }
 
-/// Forget samples the learning rule refuses (see
-/// `admission::learnable` in the daemon) that an older daemon stored:
-/// cancels, stall kills and mostly idle runs, OOMs excepted. Wrapper
-/// waiters cancelled before controlled admission had taught their commands
-/// ~40 MB, no VRAM and a tenth of a CPU. Idempotent, and run at every
-/// start rather than as a migration, so the schema (and a rollback to the
-/// previous daemon) is unchanged. Returns the rows forgotten.
+/// Forget samples the learning rule refuses (see `admission::learnable`
+/// in the daemon) that an older daemon stored: cancels, and stall kills
+/// and mostly idle runs that did not run out of memory or touch the GPU.
+/// Wrapper waiters cancelled before controlled admission had taught their
+/// commands ~40 MB, no VRAM and a tenth of a CPU. Idempotent, and run at
+/// every start rather than as a migration, so the schema (and a rollback
+/// to the previous daemon) is unchanged. Returns the rows forgotten.
 pub fn forget_unlearnable(conn: &Connection) -> Result<usize> {
     Ok(conn.execute(
-        "UPDATE attempt_resources \
+        "UPDATE attempt_resources AS r \
             SET resident_peak = NULL, vram_peak = NULL, cpu_peak_millis = NULL \
-          WHERE resident_peak IS NOT NULL AND oom IS NULL \
-            AND (attempt_id IN (SELECT id FROM attempts \
-                                 WHERE state = 'cancelled' \
-                                    OR (state = 'failed' AND message LIKE 'stalled:%')) \
-                 OR (usage IS NOT NULL \
-                     AND json_extract(usage, '$.cpuUsageUsec') \
-                         < ?1 * json_extract(usage, '$.wallMs')))",
+          WHERE r.resident_peak IS NOT NULL \
+            AND (EXISTS (SELECT 1 FROM attempts a \
+                          WHERE a.id = r.attempt_id AND a.state = 'cancelled') \
+                 OR (r.oom IS NULL \
+                     AND (EXISTS (SELECT 1 FROM attempts a \
+                                   WHERE a.id = r.attempt_id AND a.state = 'failed' \
+                                     AND a.message LIKE 'stalled:%') \
+                          OR (COALESCE(r.vram_peak, 0) = 0 AND r.usage IS NOT NULL \
+                              AND json_extract(r.usage, '$.cpuUsageUsec') \
+                                  < ?1 * json_extract(r.usage, '$.wallMs')))))",
         [crate::resources::IDLE_MILLIS as i64],
     )?)
 }
@@ -921,7 +924,10 @@ pub fn resource_history(
     };
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT r.resident_peak, r.vram_peak, r.cpu_peak_millis, r.cpu_granted_millis, \
-         r.cpu_saturated, r.wall_ms FROM attempt_resources r JOIN jobs j ON j.id = r.job_id \
+         r.cpu_saturated, r.wall_ms, a.state = 'succeeded' OR r.oom = 'own_cap', \
+         r.oom IN ('external', 'cuda') \
+         FROM attempt_resources r JOIN jobs j ON j.id = r.job_id \
+         JOIN attempts a ON a.id = r.attempt_id \
          WHERE j.{column} = ?1 AND r.resident_peak IS NOT NULL \
          ORDER BY r.finished_at DESC LIMIT ?2"
     ))?;
@@ -933,6 +939,8 @@ pub fn resource_history(
             cpu_granted_millis: row.get::<_, Option<u32>>(3)?.unwrap_or(0),
             saturated: row.get::<_, Option<bool>>(4)?.unwrap_or(false),
             wall_ms: row.get::<_, Option<i64>>(5)?.unwrap_or(0) as u64,
+            confirms: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
+            bound: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

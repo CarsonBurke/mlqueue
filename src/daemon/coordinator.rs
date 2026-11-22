@@ -1349,6 +1349,7 @@ impl Coordinator {
                         state,
                         stalled: measured.stalled,
                         oom: measured.oom.is_some(),
+                        used_gpu: vram_peak.is_some_and(|peak| peak > 0),
                     },
                     ramp_ms,
                 );
@@ -2013,7 +2014,7 @@ impl Coordinator {
                 .scopes
                 .iter()
                 .filter(|scope| scope.at_own_limit && scope.memory_full >= limits.jobs_memory_full)
-                .map(|scope| (scope.job, scope.memory_full))
+                .filter_map(|scope| Some((scope.job?, scope.memory_full)))
                 .collect(),
         });
         if let Some(reason) = trip {
@@ -3348,30 +3349,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = db::open_in_memory().unwrap();
         let params = submission(dir.path());
-        // (state, message, average millicores, OOM, kept)
+        // (state, message, average millicores, VRAM, OOM, kept)
         let rows = [
-            (AttemptState::Cancelled, None, 10, None, false),
-            (AttemptState::Cancelled, None, 900, None, false),
-            (AttemptState::Failed, Some("stalled: no output"), 900, None, false),
-            (AttemptState::Succeeded, None, 10, None, false),
-            (AttemptState::Succeeded, None, 900, None, true),
-            (AttemptState::Failed, None, 10, Some(OomKind::OwnCap), true),
+            (AttemptState::Cancelled, None, 10, 0, None, false),
+            (AttemptState::Cancelled, None, 900, 0, None, false),
+            (AttemptState::Cancelled, None, 900, 0, Some(OomKind::OwnCap), false),
+            (AttemptState::Failed, Some("stalled: no output"), 900, 0, None, false),
+            (AttemptState::Failed, Some("stalled: no output"), 900, 4 << 30, None, false),
+            (AttemptState::Succeeded, None, 10, 0, None, false),
+            (AttemptState::Succeeded, None, 10, 4 << 30, None, true),
+            (AttemptState::Succeeded, None, 900, 0, None, true),
+            (AttemptState::Failed, None, 10, 0, Some(OomKind::OwnCap), true),
+            (AttemptState::Failed, None, 10, 0, Some(OomKind::Cuda), true),
         ];
-        for (state, message, avg, oom, _) in rows {
+        for (state, message, avg, vram, oom, kept) in rows {
             let now = now_ms();
             let job = db::insert_job(&conn, &params, now).unwrap();
             let row = db::job_row(&conn, job).unwrap().unwrap();
             let attempt = db::create_attempt_with_lease(&conn, &row, "token", now).unwrap();
             db::finalize_attempt(&conn, attempt.id, state, None, None, message, now).unwrap();
-            db::set_attempt_usage(&conn, attempt.id, job, &run_at(avg), Some(0), oom, true, false, now)
+            db::set_attempt_usage(&conn, attempt.id, job, &run_at(avg), Some(vram), oom, true, false, now)
                 .unwrap();
+            // The purge and the rule agree on every row.
+            let ending = admission::Ending {
+                state,
+                stalled: message.is_some(),
+                oom: oom.is_some(),
+                used_gpu: vram > 0,
+            };
+            assert_eq!(admission::learnable(&run_at(avg), ending, 30_000), kept, "{state:?} {avg} {oom:?}");
         }
         let history = |conn: &Connection| {
             db::resource_history(conn, db::HistoryKey::Name, "test-job", 10).unwrap().len()
         };
-        assert_eq!(history(&conn), 6);
-        assert_eq!(db::forget_unlearnable(&conn).unwrap(), 4);
-        assert_eq!(history(&conn), rows.iter().filter(|row| row.4).count());
+        assert_eq!(history(&conn), rows.len());
+        let kept = rows.iter().filter(|row| row.5).count();
+        assert_eq!(db::forget_unlearnable(&conn).unwrap(), rows.len() - kept);
+        assert_eq!(history(&conn), kept);
+        // What history says of the kept: succeeded and own-cap runs
+        // confirm, a CUDA OOM is a bound.
+        let samples = db::resource_history(&conn, db::HistoryKey::Name, "test-job", 10).unwrap();
+        assert_eq!(samples.iter().filter(|s| s.confirms).count(), 3);
+        assert_eq!(samples.iter().filter(|s| s.bound).count(), 1);
         assert_eq!(db::forget_unlearnable(&conn).unwrap(), 0);
     }
 

@@ -129,12 +129,14 @@ impl Blocker {
     }
 }
 
-/// One running attempt's memory pressure, and whether its own limit
-/// explains it.
+/// One child cgroup of the jobs slice: its memory pressure, and whether
+/// its own limit explains it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopePressure {
-    pub job: JobId,
-    /// memory.pressure `full` avg10 of its scope, in hundredths.
+    /// The job, for an attempt scope; `None` for any other child (a cgroup
+    /// a descendant escaped into, a nested slice), never at its own limit.
+    pub job: Option<JobId>,
+    /// memory.pressure `full` avg10, in hundredths.
     pub memory_full: u32,
     /// At its own memory.high or memory.max, or was recently: reclaim
     /// there is the job's own doing, and stalls only the job.
@@ -145,18 +147,18 @@ pub struct ScopePressure {
 /// gate. A job thrashing at its own `--memory` cap stalls itself, and the
 /// slice's PSI with it: one under-declared job read as the whole queue
 /// short of memory and held every start while the host had 25 GB free.
-/// So the slice counts only when it is at its own cap, where every job
-/// reclaims; otherwise the worst job its own limit does not explain.
-pub fn jobs_memory_full(slice_full: u32, slice_at_cap: bool, scopes: &[ScopePressure]) -> u32 {
-    if slice_at_cap {
-        return slice_full;
-    }
+/// So while memory is plentiful (`squeezed` false: the host above its
+/// reserve and the slice's resident use under its cap) it is the worst
+/// child its own limit does not explain. Squeezed, every job reclaims
+/// whatever its limit, and the slice's own PSI counts again.
+pub fn jobs_memory_full(slice_full: u32, squeezed: bool, scopes: &[ScopePressure]) -> u32 {
     scopes
         .iter()
-        .filter(|scope| !scope.at_own_limit)
+        .filter(|scope| squeezed || !scope.at_own_limit)
         .map(|scope| scope.memory_full)
         .max()
         .unwrap_or(0)
+        .max(if squeezed { slice_full } else { 0 })
 }
 
 /// Which pressure threshold tripped, for status and logs.
