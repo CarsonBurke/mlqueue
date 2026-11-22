@@ -129,7 +129,26 @@ pub struct Sample {
     pub bound: bool,
     /// The runner measured CPU wait, so `saturated` is the wait rule.
     pub wait_measured: bool,
+    /// The resident peak when its ramp ended, if the daemon saw it.
+    pub ramp_peak: Option<u64>,
 }
+
+impl Sample {
+    /// The run grew well past what it held when its ramp ended: by more
+    /// than the post-ramp charge's margin, and by [`LATE_GROWTH_MIN`].
+    pub fn grew_late(&self) -> bool {
+        self.ramp_peak.is_some_and(|ramp| {
+            self.resident_peak > scaled(ramp, MEASURED_MEMORY_PERMILLE)
+                && self.resident_peak - ramp >= LATE_GROWTH_MIN
+        })
+    }
+}
+
+/// Past its ramp, a running attempt is charged its peak so far times this
+/// (permille), if its history shows no late growth.
+pub const MEASURED_MEMORY_PERMILLE: u32 = 1250;
+/// Growth after the ramp smaller than this is noise, not a late peak.
+pub const LATE_GROWTH_MIN: u64 = 512 * MIB;
 
 impl Sample {
     /// The grant bounded what the run could show. Measured runs say so
@@ -216,6 +235,10 @@ pub struct Forecast {
     /// exempt from the ramp window, never from the pressure gate or the fit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tiny: bool,
+    /// A run of it grew well past its peak at ramp end: past its ramp it is
+    /// still charged its forecast, not its peak so far.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late_peak: bool,
 }
 
 /// At most this much memory, by a hard cap or a confirmed measurement,
@@ -396,6 +419,7 @@ pub fn forecast(
         // Zero: the run did not finish, so its wall says nothing.
         wall_ms: exact.iter().map(|sample| sample.wall_ms).filter(|&wall| wall > 0).max(),
         tiny,
+        late_peak: samples.iter().any(Sample::grew_late),
     }
 }
 
@@ -695,6 +719,21 @@ mod tests {
         assert!(parse_cpus("0").is_err());
     }
 
+    /// A run that grew well past its ramp-end peak marks the command as
+    /// peaking late: its next runs stay charged their forecast past the
+    /// ramp. Small growth, or no ramp-end reading, doesn't.
+    #[test]
+    fn a_run_that_grew_after_its_ramp_marks_a_late_peak() {
+        let with_ramp = |peak_gib: u64, ramp: Option<u64>| Sample { ramp_peak: ramp, ..sample(peak_gib) };
+        let policy = ForecastPolicy::default();
+        let late = |samples: &[Sample]| forecast(&Declared::default(), samples, &[], &policy).late_peak;
+        assert!(late(&[with_ramp(6, Some(2 * GIB))]));
+        assert!(!late(&[with_ramp(2, Some(2 * GIB - 100 * MIB))]), "within noise");
+        assert!(!late(&[with_ramp(3, Some(5 * GIB / 2))]), "within the margin");
+        assert!(!late(&[with_ramp(6, None)]), "unknown is not late");
+        assert!(late(&[with_ramp(2, None), with_ramp(6, Some(GIB))]), "any run");
+    }
+
     #[test]
     fn an_unknown_command_gets_the_defaults() {
         let f = forecast(&Declared::default(), &[], &[], &ForecastPolicy::default());
@@ -868,6 +907,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: false,
+            ramp_peak: None,
         };
         let one = forecast(&Declared::default(), &[run(4000)], &[], &policy);
         assert_eq!(one.cpu_millis, 8000);
@@ -903,6 +943,7 @@ mod tests {
             confirms: false,
             bound: false,
             wait_measured: false,
+            ramp_peak: None,
         };
         let policy = ForecastPolicy::default();
         for history in [vec![early], vec![early, early, early]] {
@@ -953,6 +994,7 @@ mod tests {
             confirms: false,
             bound: true,
             wait_measured: false,
+            ramp_peak: None,
         };
         let policy = ForecastPolicy::default();
         let f = forecast(&declared, &[cut, cut], &[], &policy);
@@ -986,6 +1028,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: false,
+            ramp_peak: None,
         };
         let f = forecast(&Declared::default(), &[pinned], &[], &policy);
         assert!(f.cpu_millis >= policy.default_cpu_millis, "grant {}", f.cpu_millis);
@@ -1022,6 +1065,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: true,
+            ramp_peak: None,
         };
         let f = forecast(&Declared::default(), &[starved], &[], &policy);
         assert_eq!(f.cpu_millis, 4000);
@@ -1047,6 +1091,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: true,
+            ramp_peak: None,
         };
         let mut history: Vec<Sample> = Vec::new();
         let mut grant = policy.default_cpu_millis;
@@ -1082,6 +1127,7 @@ mod tests {
             confirms: true,
             bound: false,
             wait_measured: true,
+            ramp_peak: None,
         };
         let f = forecast(&declared, &[capped, capped], &[], &ForecastPolicy::default());
         assert_eq!(f.vram_bytes, 24 * GIB);

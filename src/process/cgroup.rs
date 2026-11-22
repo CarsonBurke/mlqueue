@@ -99,8 +99,25 @@ pub struct LimitReading {
     pub limit: Option<u64>,
     /// memory.events `high` plus `max`: reclaim forced by those limits.
     pub limit_events: u64,
+    /// memory.max alone, if set.
+    pub max: Option<u64>,
+    /// memory.events `max` alone.
+    pub max_events: u64,
     /// memory.pressure `full` avg10, in hundredths of a percent.
     pub memory_full: u32,
+}
+
+impl LimitReading {
+    /// The reading against memory.max and the memory.high derived from it
+    /// alone: where the job's own declaration stands, whatever lower
+    /// memory.high the daemon set for now.
+    pub fn against_declared(self) -> Self {
+        Self {
+            limit: self.max.map(memory_high),
+            limit_events: self.max_events,
+            ..self
+        }
+    }
 }
 
 pub fn limit_reading(dir: &Path) -> Option<LimitReading> {
@@ -111,17 +128,16 @@ pub fn limit_reading(dir: &Path) -> Option<LimitReading> {
         .into_iter()
         .filter_map(|name| read(name)?.trim().parse::<u64>().ok())
         .min();
-    let limit_events = read("memory.events").map_or(0, |events| {
-        keyed(&events)
-            .filter(|(key, _)| matches!(*key, "high" | "max"))
-            .map(|(_, value)| value)
-            .sum()
-    });
+    let events = read("memory.events").unwrap_or_default();
+    let event = |name: &str| keyed(&events).filter(|(key, _)| *key == name).map(|(_, value)| value).sum::<u64>();
+    let max = read("memory.max").and_then(|text| text.trim().parse::<u64>().ok());
     let (_, memory_full) = read("memory.pressure").map_or((0, 0), |text| parse_psi(&text));
     Some(LimitReading {
         resident,
         limit,
-        limit_events,
+        limit_events: event("high") + event("max"),
+        max,
+        max_events: event("max"),
         memory_full,
     })
 }

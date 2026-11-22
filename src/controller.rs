@@ -41,6 +41,9 @@ pub struct Demand {
     /// Known small: starts outside the ramp window (`Forecast::tiny`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tiny: bool,
+    /// Its history grew late (`Forecast::late_peak`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late_peak: bool,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -64,6 +67,10 @@ pub struct Running {
     /// CPU charged against the budget: its measured recent use once past
     /// its ramp, else its grant (`forecast.cpu_millis`, its cpuset).
     pub cpu_charge: u32,
+    /// Memory charged: its peak so far with margin once past its ramp (if
+    /// its history shows no late growth), else `forecast.memory`; never
+    /// below what it holds.
+    pub memory_charge: u64,
 }
 
 /// One reading of the host.
@@ -383,7 +390,7 @@ impl<'a> ResourceFit<'a> {
         // MemAvailable already shows it holding.
         let growth: i128 = running
             .iter()
-            .map(|a| i128::from(a.forecast.memory.saturating_sub(a.resident)))
+            .map(|a| i128::from(a.memory_charge.saturating_sub(a.resident)))
             .sum();
         let mut memory = i128::from(host.mem_available) - i128::from(limits.memory_reserve);
         if let Some(room) = host.slice_room {
@@ -409,7 +416,7 @@ impl<'a> ResourceFit<'a> {
             .map(|a| Release {
                 attempt_id: a.attempt_id,
                 ends_at: a.ends_at.unwrap_or(i64::MAX),
-                memory: i128::from(a.forecast.memory.max(a.resident)),
+                memory: i128::from(a.memory_charge.max(a.resident)),
                 cpu: i64::from(a.cpu_charge),
                 grants: i64::from(a.forecast.cpu_millis),
                 vram: i128::from(a.forecast.vram.max(a.vram.unwrap_or(0))),
@@ -730,6 +737,7 @@ mod tests {
             memory_floor: 0,
             wall_ms: None,
             tiny: false,
+            late_peak: false,
         }
     }
 
@@ -742,6 +750,7 @@ mod tests {
             ramping: false,
             ends_at: None,
             cpu_charge: forecast.cpu_millis,
+            memory_charge: forecast.memory,
         }
     }
 
@@ -843,6 +852,7 @@ mod tests {
             memory_floor: 0,
             wall_ms: None,
             tiny: false,
+            late_peak: false,
         };
         let demands = BTreeMap::from([(1, gpu)]);
         // 24 GiB free, 3 reserved; a just-started job forecast at 12 that
@@ -944,6 +954,7 @@ mod tests {
             memory_floor: 0,
             wall_ms: None,
             tiny: false,
+            late_peak: false,
         };
         // Drained, 23 GiB would be free and the head takes 20: a 4 GiB job
         // would delay it, so it waits; the CPU job does not touch the card.
@@ -1009,6 +1020,7 @@ mod tests {
             memory_floor: 0,
             wall_ms: None,
             tiny: false,
+            late_peak: false,
         };
         let demands = BTreeMap::from([(1, gpu)]);
         let mut h = host(40);
@@ -1104,6 +1116,20 @@ mod tests {
         // A waiting grandparent is held too: 10 + 13 + 5 of 40 fits, 28 doesn't.
         assert!(fit.fits_beside(2, &[9, 8]));
         assert!(!fit.fits_beside(1, &[8, 9]));
+    }
+
+    /// A running attempt holds its memory charge, not its forecast: three
+    /// 8G declarations using 2G each leave room for a 10G job.
+    #[test]
+    fn running_attempts_hold_their_memory_charge() {
+        let charged = |attempt, charge_gib: u64| Running { memory_charge: charge_gib * GIB, ..running(attempt, demand(8, 1), 2) };
+        let demands = BTreeMap::from([(1, demand(10, 1))]);
+        let ours = [charged(7, 8), charged(8, 8), charged(9, 8)];
+        let mut fit = ResourceFit::new(&host(30), &limits(), &ours, &demands, 8);
+        assert!(!fit.fits(&[], &cand(1, u32::MAX)), "22 free less 18 of growth");
+        let ours = [charged(7, 3), charged(8, 3), charged(9, 3)];
+        let mut fit = ResourceFit::new(&host(30), &limits(), &ours, &demands, 8);
+        assert!(fit.fits(&[], &cand(1, u32::MAX)), "22 free less 3 of growth");
     }
 
     /// Tiny jobs are exempt from the ramp window: they do not spend the
@@ -1428,7 +1454,16 @@ mod redteam {
     }
 
     fn run(attempt_id: AttemptId, forecast: Demand, resident: u64, vram: Option<u64>) -> Running {
-        Running { attempt_id, forecast, resident, vram, ramping: false, ends_at: None, cpu_charge: forecast.cpu_millis }
+        Running {
+            attempt_id,
+            forecast,
+            resident,
+            vram,
+            ramping: false,
+            ends_at: None,
+            cpu_charge: forecast.cpu_millis,
+            memory_charge: forecast.memory,
+        }
     }
 
     fn starts(outcome: &PassOutcome) -> Vec<JobId> {

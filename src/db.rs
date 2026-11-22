@@ -1064,7 +1064,8 @@ pub fn resource_history(
         "SELECT r.resident_peak, r.vram_peak, r.cpu_peak_millis, r.cpu_granted_millis, \
          r.cpu_saturated, r.wall_ms, a.state = 'succeeded', \
          a.state = 'succeeded' OR r.oom = 'own_cap', r.oom IN ('external', 'cuda'), \
-         json_extract(r.usage, '$.cpuWaitUsec') IS NOT NULL \
+         json_extract(r.usage, '$.cpuWaitUsec') IS NOT NULL, \
+         json_extract(r.usage, '$.rampPeak') \
          FROM attempt_resources r JOIN jobs j ON j.id = r.job_id \
          JOIN attempts a ON a.id = r.attempt_id \
          WHERE j.{column} = ?1 AND r.resident_peak IS NOT NULL \
@@ -1082,6 +1083,7 @@ pub fn resource_history(
             confirms: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
             bound: row.get::<_, Option<bool>>(8)?.unwrap_or(false),
             wait_measured: row.get::<_, Option<bool>>(9)?.unwrap_or(false),
+            ramp_peak: row.get::<_, Option<i64>>(10)?.map(|peak| peak as u64),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2091,6 +2093,22 @@ mod tests {
         assert_eq!(stored(alone), (true, 2500), "alone: starved by its grant");
         set_attempt_usage(&conn, brushed, brushed_job, &starved, None, None, true, true, 200_000).unwrap();
         assert_eq!(stored(brushed), (true, 2500), "a quarter shared: starved by its grant");
+    }
+
+    /// The ramp-end peak the daemon adds to a run's usage comes back with
+    /// its history.
+    #[test]
+    fn the_ramp_end_peak_is_kept_with_the_run() {
+        let conn = open_in_memory().unwrap();
+        let job = insert_job(&conn, &submit_params("ramped", 1), 10).unwrap();
+        let row = job_row(&conn, job).unwrap().unwrap();
+        let attempt = create_attempt_with_lease(&conn, &row, "ramped", 10).unwrap();
+        insert_attempt_resources(&conn, attempt.id, job, &resources_forecast(), None, None).unwrap();
+        let usage = Usage { resident_peak: 6 << 30, wall_ms: 600_000, ramp_peak: Some(2 << 30), ..Usage::default() };
+        set_attempt_usage(&conn, attempt.id, job, &usage, None, None, true, true, 700_000).unwrap();
+        let history = resource_history(&conn, HistoryKey::Name, "ramped", 5).unwrap();
+        assert_eq!(history[0].ramp_peak, Some(2 << 30));
+        assert!(history[0].grew_late());
     }
 
     fn resources_forecast() -> Forecast {

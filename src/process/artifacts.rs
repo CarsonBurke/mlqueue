@@ -132,6 +132,11 @@ pub struct Usage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escaped_own: Vec<String>,
     pub sampled_at: i64,
+    /// The resident peak when the attempt's ramp ended, as the daemon saw
+    /// it; `None` if it didn't (a restart, or the run ended in its ramp).
+    /// Set by the daemon, not the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp_peak: Option<u64>,
 }
 
 impl Usage {

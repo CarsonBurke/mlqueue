@@ -429,6 +429,39 @@ judged again every pass:
 A head backfill can wait behind is therefore always one that some drain will
 admit.
 
+#### Memory on measured use
+
+Declarations as the forecast floor made memory the limit: on 2026-11-22
+three jobs charged their 8G declarations used 1.1-1.9G, headroom read 2G,
+and the GPU sat at 15% with eight GPU jobs queued.
+- **The charge.** In its ramp a running attempt is charged its forecast
+  (the declaration while unconfirmed). Past it, max(resident, peak so far
+  × 1.25, learned peak), capped at the forecast. np-rank, at 2G now but
+  11.2G at its peak, stays charged near its 13G cap. The declaration stays
+  the scope's memory.max.
+- **Late peaks.** The daemon notes each attempt's resident peak as its ramp
+  ends and stores it with the run's usage (`rampPeak`). A command with a
+  run that grew past 1.25× that and by at least 512M is charged its
+  forecast all run. Runs without the reading say nothing either way.
+- **The risk** is a cold job peaking late, about a quarter of CASMI's peak
+  after the ramp. The desktop is safe behind the slice's MemoryMax. The
+  danger is a slice OOM, where the kernel kills by badness: usually the
+  biggest long-running neighbour, whose hours are lost.
+- **Elastic memory.high.** Every pass, each scope's memory.high is its
+  charge plus a share of what headroom is left, oldest first, up to what
+  its memory.max implies. A job growing past its charge reclaims in its
+  own scope, the newest first. The next pass sees it grow, raises its
+  charge (which stops admission), and returns room as it frees. A scope
+  at a high the daemon lowered is judged against its declaration: its
+  PSI counts as shortage, and no "raise --memory" warning.
+- **OOM order.** Overcommitted scopes (charged below their forecast) get
+  oom_score_adj between `settled_oom_score_adj` and
+  `ramp_oom_score_adj`, the newest highest, so a slice OOM that still
+  happens takes the newcomer, which requeues cheaply.
+- **Left open.** A job allocating faster than a pass can still reach the
+  slice cap; the OOM order is the backstop. Rolling back to an older
+  daemon leaves lowered highs in place until those attempts end.
+
 ### Gates and the window
 
 Before any fit, a pass starts nothing when any of these holds:

@@ -1348,7 +1348,13 @@ impl Coordinator {
         {
             let tx = self.conn.transaction()?;
             db::finalize_attempt(&tx, attempt.id, state, exit_code, term_signal, message, now)?;
-            if let Some(usage) = &measured.usage {
+            let usage = measured.usage.clone().map(|mut usage| {
+                if usage.ramp_peak.is_none() {
+                    usage.ramp_peak = self.admission.as_mut().and_then(|adm| adm.take_ramp_peak(attempt.id));
+                }
+                usage
+            });
+            if let Some(usage) = &usage {
                 // A peak teaches the next forecast only when it means
                 // something: the run finished, ran out of memory, or got
                 // past the ramp where most jobs reach their peak.
@@ -2027,6 +2033,7 @@ impl Coordinator {
         let host = adm.host();
         let (probe_at, vram_used) = adm.vram_by_attempt();
         let mut running = Vec::with_capacity(leases.len());
+        let mut elastic = Vec::with_capacity(leases.len());
         let mut legacy = Vec::new();
         for (attempt_id, _) in leases {
             let row = db::attempt_row(conn, *attempt_id)?.context("leased attempt exists")?;
@@ -2041,6 +2048,9 @@ impl Coordinator {
             let cpu_rate = usage
                 .as_ref()
                 .and_then(|usage| adm.cpu_rate(*attempt_id, usage, row.command_started_at, now));
+            if let Some(usage) = &usage {
+                adm.note_ramp_peak(*attempt_id, row.command_started_at, usage, config.admission.ramp_ms, now);
+            }
             // An attempt the probe could not have seen yet holds its whole
             // VRAM forecast.
             let vram = row
@@ -2063,9 +2073,30 @@ impl Coordinator {
                 config.admission.ramp_ms,
                 now,
             ));
+            let attempt = running.last().expect("just pushed");
+            if let Some(unit) = resources.scope_unit {
+                elastic.push(admission::ElasticScope {
+                    unit,
+                    started_at: row.command_started_at.unwrap_or(now),
+                    charge: attempt.memory_charge,
+                    forecast: attempt.forecast.memory.max(attempt.resident),
+                });
+            }
         }
         let leased: HashSet<AttemptId> = leases.iter().map(|(attempt, _)| *attempt).collect();
         adm.retain_cpu_samples(&leased);
+        if legacy.is_empty() {
+            // Before any gate: under pressure is when it matters most.
+            let growth: i128 = running
+                .iter()
+                .map(|a| i128::from(a.memory_charge.saturating_sub(a.resident)))
+                .sum();
+            let mut room = i128::from(host.mem_available) - i128::from(limits.memory_reserve);
+            if let Some(slice) = host.slice_room {
+                room = room.min(i128::from(slice));
+            }
+            adm.apply_elastic(&elastic, room - growth, &config.isolation);
+        }
         let ramping: Vec<AttemptId> = running
             .iter()
             .filter(|attempt| attempt.ramping)
@@ -2086,7 +2117,7 @@ impl Coordinator {
 
         let growth: i128 = running
             .iter()
-            .map(|a| i128::from(a.forecast.memory.saturating_sub(a.resident)))
+            .map(|a| i128::from(a.memory_charge.saturating_sub(a.resident)))
             .sum();
         adm.view = Some(protocol::ControllerView {
             mem_available: host.mem_available,
