@@ -12,13 +12,15 @@ use anyhow::Result;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
-use crate::client::JobSubscription;
 use crate::domain::{JobId, JobState};
 use crate::follow_checks::{self, CheckRunner, FollowConfig, HookConfig};
 use crate::paths::Paths;
 use crate::protocol::JobView;
 
 mod output;
+mod reconnect;
+
+pub(crate) use reconnect::DAEMON_GONE_EXIT_CODE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum EventKind {
@@ -65,6 +67,10 @@ pub(crate) struct FollowArgs {
     /// Stop following after this long and exit 124; never cancel the job.
     #[arg(long, default_value = "55m", value_parser = humantime::parse_duration)]
     pub timeout: Duration,
+    /// Keep reconnecting this long when mlqd is unreachable (e.g. while it
+    /// restarts), then exit 200. Jobs keep running without the daemon.
+    #[arg(long, default_value = "5m", value_parser = humantime::parse_duration)]
+    pub reconnect_timeout: Duration,
     /// Emit compact NDJSON events instead of one-line text.
     #[arg(long)]
     pub json: bool,
@@ -121,6 +127,10 @@ pub(crate) fn run(paths: &Paths, args: FollowArgs) -> Result<i32> {
                 .checked_add(args.timeout)
                 .ok_or_else(|| anyhow::anyhow!("follow timeout is too large"))?;
             let (code, event, mut output) = match tokio::time::timeout_at(deadline.into(), watching).await {
+                Ok(Err(error)) if error.is::<reconnect::DaemonGone>() => {
+                    output::diagnostic(&format!("[mlq] {error}\n")).await;
+                    return Ok(DAEMON_GONE_EXIT_CODE);
+                }
                 Ok(result) => result?,
                 Err(_) => {
                     output::diagnostic(&format!("follow timed out after {} minutes\n", args.timeout.as_secs_f64() / 60.0)).await;
@@ -151,7 +161,7 @@ async fn follow(
     args: &FollowArgs,
     config: FollowConfig,
 ) -> Result<(JobView, Output)> {
-    let mut subscription = JobSubscription::connect(paths, args.job, None).await?;
+    let mut subscription = reconnect::Subscription::new(paths, args.job, args.reconnect_timeout);
     let mut checks = CheckRunner::new(config.checks);
     let mut output = Output {
         writer: output::EventWriter::stdout()?,

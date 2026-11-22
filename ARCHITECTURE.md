@@ -499,8 +499,17 @@ without mutating the job. The deadline spans queueing, execution, and retries,
 but not finish-hook delivery after a terminal outcome is known. The async
 client keeps an in-progress frame read pinned across local timer ticks; cancelling
 a partial `read_exact` would otherwise desynchronize framing. EOF before a terminal
-snapshot is an error. Final output uses the compact terminal snapshot; full
-attempt history is available separately through `show --json`.
+snapshot is never taken as completion. Runners outlive the daemon, so `follow`
+treats an unreachable daemon, EOF, or a full subscription budget as transient. It
+reconnects with backoff (50 ms doubling to 2 s), resuming `after` its last
+delivered cursor, so events are neither repeated nor skipped across a restart.
+An outage longer than `--reconnect-timeout` (default 5 minutes) exits `200`
+("daemon gone"). That code lies outside the yield range (3 to 125), `124`,
+`126`/`127`, and 128+signal. The first connection gets the same retries, so a
+follower started mid-restart attaches. Other daemon errors and malformed frames
+still fail immediately.
+Final output uses the compact terminal snapshot; full attempt history is
+available separately through `show --json`.
 
 The follower owns explicitly selected TOML checks and notification hooks, never
 the daemon. Default output is only the final outcome. Checks are enabled only by

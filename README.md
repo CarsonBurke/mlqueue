@@ -36,8 +36,12 @@ another directory and `--env KEY=VALUE` or `--inherit-env VAR` for environment
 variables beyond the small baseline. Environment values are stored in plaintext.
 
 `follow` exits 124 after 55 minutes without stopping the job. Change the wait
-with `--timeout 4h`. Use `show 42 --json` for attempt history or `subscribe` for
-streaming queue snapshots.
+with `--timeout 4h`. Jobs keep running while `mlqd` restarts, and `follow`
+reconnects and resumes without losing or repeating events. If the daemon stays
+unreachable for 5 minutes (`--reconnect-timeout`), including when `follow`
+starts, `follow` exits 200, which
+means "daemon gone", not "job failed". Use `show 42 --json` for attempt
+history or `subscribe` for streaming queue snapshots.
 
 ## Scheduling
 

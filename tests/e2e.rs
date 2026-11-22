@@ -2562,6 +2562,8 @@ fn quiet_follow_timeout_and_disconnect_never_claim_completion_or_cancel_job() {
             config.to_str().unwrap(),
             "--timeout",
             "10s",
+            "--reconnect-timeout",
+            "300ms",
             "--json",
         ],
     );
@@ -2573,8 +2575,79 @@ fn quiet_follow_timeout_and_disconnect_never_claim_completion_or_cancel_job() {
     q.start_daemon();
     q.cli(&["cancel", &job.to_string()]);
     q.wait_state(job, "cancelled", Duration::from_secs(5));
-    assert_eq!(result.status.code(), Some(1));
+    // A daemon gone past the reconnect bound is neither the job's outcome nor
+    // a generic error.
+    assert_eq!(result.status.code(), Some(200), "{result:?}");
     assert!(result.stdout.is_empty(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("stayed unreachable"), "{stderr}");
+}
+
+#[test]
+fn follow_reconnects_across_daemon_restarts_without_losing_or_repeating_events() {
+    let mut q = TestQueue::new();
+    let job = q.submit(
+        &["--max-attempts", "2", "--retry-delay", "100ms"],
+        &["sh", "-c", "while ! test -e proceed; do sleep 0.05; done; if test -e retried; then exit 7; else touch retried; exit 8; fi"],
+    );
+    q.wait_state(job, "running", Duration::from_secs(5));
+    let (config, ready) = follow_barrier(&q, "restart");
+    let mut follower = spawn_follower(
+        &q,
+        &[
+            "follow",
+            &job.to_string(),
+            "--config",
+            config.to_str().unwrap(),
+            "--events",
+            "started,retry,warning",
+            "--json",
+            "--timeout",
+            "60s",
+            "--reconnect-timeout",
+            "30s",
+        ],
+    );
+    wait_for("attached follower", Duration::from_secs(5), || {
+        ready.exists()
+    });
+    let mut alive = || follower.0.as_mut().unwrap().try_wait().unwrap().is_none();
+
+    // A graceful restart while the attempt runs on.
+    q.stop_daemon();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(alive(), "the follower must outlive a stopped daemon");
+    q.start_daemon();
+    assert_eq!(q.job_state(job), "running");
+
+    // A crash, during which attempt 1 exits: its outcome and the retry are
+    // committed only after the restart and must still reach the follower once.
+    q.kill_daemon();
+    std::fs::write(q.dir.path().join("proceed"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(alive(), "the follower must outlive a crashed daemon");
+    q.start_daemon();
+
+    let result = follower_output(follower);
+    assert_eq!(result.status.code(), Some(7), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("reconnecting for up to 30s"), "{stderr}");
+    assert!(stderr.contains("reconnected to mlqd"), "{stderr}");
+    let events: Vec<serde_json::Value> = String::from_utf8(result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("compact NDJSON event"))
+        .collect();
+    let kinds: Vec<_> = events
+        .iter()
+        .map(|event| event["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["retry", "started", "finished"], "{events:?}");
+    assert_eq!(events[0]["attempt"], 1);
+    assert_eq!(events[1]["attempt"], 2);
+    assert!(events[0]["eventId"].as_i64() < events[1]["eventId"].as_i64());
+    assert_eq!(events[2]["state"], "failed");
+    assert_eq!(events[2]["exitCode"], 7);
 }
 
 #[test]
