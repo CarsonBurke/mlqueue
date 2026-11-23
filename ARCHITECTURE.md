@@ -1057,9 +1057,13 @@ directory is writable.
    scopes, when its cgroup is empty too.
 6. A protected job is considered before ordinary admissions each pass.
 7. At most one bypass per job per reservation; post-cutoff jobs cannot pass a
-   frozen frontier; lower priority cannot backfill a higher protected job.
-   Under a resource fit, backfill fits beside the protected job's demand, and
-   only a job that some drain would admit is protected.
+   frozen frontier. Under the count fit, lower priority cannot backfill a
+   higher protected job. Under a resource fit, backfill fits beside the
+   protected job's demand, and only a job that some drain would admit is
+   protected; there a lower-priority job may also backfill, if it fits the
+   protected job's leftover (or a time limit ends it inside the shadow) and
+   the protected job stays admissible by lease count beside it and every
+   running lease.
 8. Commands are argv + cwd + explicit env—no shell strings.
 9. Every mutation is idempotent under its key.
 10. The daemon does not kill foreign work or preempt healthy managed work. A

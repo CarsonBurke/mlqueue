@@ -42,6 +42,9 @@ pub struct Demand {
     /// Forecast wall time, from runs of the same argv.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u64>,
+    /// `wall_ms` is enforced by a time limit, not only estimated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wall_bounded: bool,
     /// Known small: starts outside the ramp window (`Forecast::tiny`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tiny: bool,
@@ -589,8 +592,14 @@ impl ResourceFit<'_> {
     }
 
     /// Whether a backfill candidate ends before the protected job's
-    /// forecast start, so it cannot delay it.
-    fn ends_in_shadow(&self, shadow: &Shadow, demand: &Demand) -> bool {
+    /// forecast start, so it cannot delay it. A lower-priority candidate may
+    /// take every pass's shadow, not one bypass, so only an enforced wall
+    /// (a time limit) counts for it; an estimate that runs over would delay
+    /// the protected job again and again.
+    fn ends_in_shadow(&self, shadow: &Shadow, demand: &Demand, priority: i64) -> bool {
+        if priority < shadow.priority && !demand.wall_bounded {
+            return false;
+        }
         match (shadow.start, demand.wall_ms) {
             (Some(start), Some(wall)) => {
                 self.now.saturating_add(i64::try_from(wall).unwrap_or(i64::MAX)) <= start
@@ -630,7 +639,7 @@ impl Fit for ResourceFit<'_> {
             && let Some(shadow) = self.reserved
             && !(candidate.urgent && candidate.priority >= shadow.priority)
             && shadow.job != candidate.job_id
-            && !self.ends_in_shadow(&shadow, &demand)
+            && !self.ends_in_shadow(&shadow, &demand, candidate.priority)
         {
             blocker = Self::beyond_extra(&shadow, &demand);
         }
@@ -647,7 +656,7 @@ impl Fit for ResourceFit<'_> {
         let demand = self.charged(candidate.job_id, false);
         if let Some(shadow) = self.reserved
             && shadow.job != candidate.job_id
-            && !self.ends_in_shadow(&shadow, &demand)
+            && !self.ends_in_shadow(&shadow, &demand, candidate.priority)
         {
             let shadow = self.reserved.as_mut().expect("checked above");
             shadow.memory -= i128::from(demand.memory);
@@ -764,6 +773,10 @@ impl Fit for ResourceFit<'_> {
     fn exhausted(&self) -> bool {
         self.budget == 0
     }
+
+    fn holds_room(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -801,6 +814,7 @@ mod tests {
             memory_floor: 0,
             vram_floor: 0,
             wall_ms: None,
+            wall_bounded: false,
             tiny: false,
             late_peak: false,
         }
@@ -917,6 +931,7 @@ mod tests {
             memory_floor: 0,
             vram_floor: 0,
             wall_ms: None,
+            wall_bounded: false,
             tiny: false,
             late_peak: false,
         };
@@ -1020,6 +1035,7 @@ mod tests {
             memory_floor: 0,
             vram_floor: 0,
             wall_ms: None,
+            wall_bounded: false,
             tiny: false,
             late_peak: false,
         };
@@ -1063,6 +1079,62 @@ mod tests {
     }
 
     #[test]
+    fn lower_priority_takes_the_shadow_only_on_an_enforced_wall() {
+        // As above, but the 2 h backfill is of lower priority: it may take
+        // the head's room only if a time limit enforces its end, since an
+        // estimate that runs over would delay the head on every pass.
+        let hour = 3_600_000;
+        let mut ours = running(9, demand(20, 4), 20);
+        ours.ends_at = Some(10 * hour);
+        let estimated = Demand { wall_ms: Some(2 * hour as u64), ..demand(13, 1) };
+        let enforced = Demand { wall_bounded: true, ..estimated };
+        let leases = [ActiveLease { job_id: 9, limit: u32::MAX }];
+        for (backfill, expect) in [(estimated, vec![]), (enforced, vec![2])] {
+            let demands = BTreeMap::from([(1, demand(30, 4)), (2, backfill)]);
+            let mut low = cand(2, u32::MAX);
+            low.priority = -1;
+            let eligible = [cand(1, u32::MAX), low];
+            let mut fit = ResourceFit::new(&host(30), &limits(), &[ours.clone()], &demands, 8).at(hour);
+            let outcome = plan_pass_with(&leases, &eligible, None, &mut fit);
+            assert_eq!(starts(&outcome), expect, "{backfill:?}");
+        }
+    }
+
+    #[test]
+    fn lower_priority_never_takes_the_lease_count_a_protected_head_needs() {
+        // The head runs alone (limit 1) and waits on the running lease,
+        // with memory to spare. Lower-priority jobs arriving pass after pass
+        // would each hold a lease when it ends, so none starts; the head
+        // starts once the lease ends.
+        let demands = BTreeMap::from([(1, demand(4, 1)), (2, demand(1, 1)), (3, demand(1, 1))]);
+        let run = [running(100, demand(2, 1), 2)];
+        let mut low = [cand(2, u32::MAX), cand(3, u32::MAX)];
+        for c in &mut low {
+            c.priority = -1;
+        }
+        let eligible = [cand(1, 1), low[0].clone(), low[1].clone()];
+        let mut fit = ResourceFit::new(&host(40), &limits(), &run, &demands, 8);
+        let outcome = plan_pass_with(&[lease(100)], &eligible, None, &mut fit);
+        assert!(starts(&outcome).is_empty());
+        let protected = outcome.create_reservation.unwrap();
+        let snapshot = ReservationSnapshot { job_id: 1, cutoff_seq: None, consumed: protected.initial_consumed };
+        let mut fit = ResourceFit::new(&host(40), &limits(), &[], &demands, 8);
+        let outcome = plan_pass_with(&[], &eligible, Some(&snapshot), &mut fit);
+        assert_eq!(starts(&outcome), vec![1]);
+        // A lower-priority job whose own limit would bar the head waits too.
+        let mut narrow = low[0].clone();
+        narrow.limit = 1;
+        let eligible = [cand(1, u32::MAX), narrow];
+        // Head 20 GiB, protectable once ours (12) drains, with room to spare.
+        let demands = BTreeMap::from([(1, demand(20, 1)), (2, demand(1, 1))]);
+        let run = [running(100, demand(12, 1), 12)];
+        let mut fit = ResourceFit::new(&host(18), &limits(), &run, &demands, 8);
+        let outcome = plan_pass_with(&[lease(100)], &eligible, None, &mut fit);
+        assert_eq!(outcome.create_reservation.as_ref().map(|r| r.job_id), Some(1));
+        assert!(starts(&outcome).is_empty(), "a limit-1 job would bar the head");
+    }
+
+    #[test]
     fn a_protected_job_that_can_no_longer_fit_releases_its_reservation() {
         let demands = BTreeMap::from([(1, demand(200, 4)), (2, demand(1, 1))]);
         let eligible = [cand(1, u32::MAX), cand(2, u32::MAX)];
@@ -1087,6 +1159,7 @@ mod tests {
             memory_floor: 0,
             vram_floor: 0,
             wall_ms: None,
+            wall_bounded: false,
             tiny: false,
             late_peak: false,
         };
@@ -1298,19 +1371,22 @@ mod tests {
     }
 
     #[test]
-    fn a_protected_head_blocks_lower_priority_and_starts_when_room_returns() {
+    fn lower_priority_backfills_only_in_the_room_a_protected_head_leaves() {
         // Head needs 20 GiB, 10 of headroom; ours holds 12, so it fits once
-        // that drains: protected.
-        let demands = BTreeMap::from([(1, demand(20, 1)), (2, demand(2, 1))]);
+        // that drains, with 8 to spare: protected. A 2 GiB lower-priority job
+        // fits in the spare and starts now; a 9 GiB one would delay the head.
+        let demands = BTreeMap::from([(1, demand(20, 1)), (2, demand(2, 1)), (3, demand(9, 1))]);
         let run = [running(100, demand(12, 1), 12)];
-        let mut low = cand(2, u32::MAX);
-        low.priority = -1;
         let mut head = cand(1, u32::MAX);
         head.priority = 0;
-        let eligible = [head.clone(), low.clone()];
+        let mut small = cand(2, u32::MAX);
+        small.priority = -1;
+        let mut large = cand(3, u32::MAX);
+        large.priority = -1;
+        let eligible = [head.clone(), large.clone(), small.clone()];
         let mut fit = ResourceFit::new(&host(18), &limits(), &run, &demands, 8);
         let outcome = plan_pass_with(&[lease(-1)], &eligible, None, &mut fit);
-        assert!(starts(&outcome).is_empty(), "lower priority never backfills");
+        assert_eq!(starts(&outcome), vec![2], "only the job inside the spare backfills");
         let protected = outcome.create_reservation.unwrap();
         assert_eq!(protected.job_id, 1);
         // Room returns: the protected head starts first.
@@ -1319,9 +1395,10 @@ mod tests {
             cutoff_seq: None,
             consumed: protected.initial_consumed,
         };
+        let eligible = [head, large];
         let mut fit = ResourceFit::new(&host(40), &limits(), &run, &demands, 8);
         let outcome = plan_pass_with(&[lease(-1)], &eligible, Some(&snapshot), &mut fit);
-        assert_eq!(starts(&outcome), vec![1, 2]);
+        assert_eq!(starts(&outcome), vec![1, 3]);
         assert!(outcome.satisfy_reservation);
     }
 

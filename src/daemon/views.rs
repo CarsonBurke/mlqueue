@@ -213,6 +213,14 @@ fn eligibility_reason(
         (Some(reason), Some(blocker)) if reason == "protected_drain" => {
             Some(format!("protected_drain: {}", blocker.code()))
         }
+        // Under controlled admission a lower-priority job backfills in the
+        // room the protected job leaves: it waits on the fit, not the rank.
+        (Some(reason), Some(blocker))
+            if live.view.is_some() && reason.starts_with("waiting_for_higher_priority") =>
+        {
+            let beside = reason.replacen("waiting_for_higher_priority", "backfill_beside_higher_priority", 1);
+            Some(format!("{beside} ({})", blocker.code()))
+        }
         // A backfill candidate's own reason: what the fit refused it on. A
         // higher-priority job the fit won't protect says why.
         (Some(reason), Some(blocker))

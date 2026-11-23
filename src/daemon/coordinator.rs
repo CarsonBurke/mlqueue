@@ -2185,6 +2185,7 @@ impl Coordinator {
             let limit = db::job_time_limit(conn, candidate.job_id)?.and_then(|(limit, _)| limit);
             if let Some(bound) = admission::bounded_wall(limit, config.cancel_grace_ms) {
                 demand.wall_ms = Some(demand.wall_ms.map_or(bound, |wall| wall.min(bound)));
+                demand.wall_bounded = true;
             }
             demands.insert(candidate.job_id, demand);
         }
