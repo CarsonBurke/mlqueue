@@ -91,6 +91,11 @@ pub struct Host {
     /// A probe is configured. When it is but `vram_free` is `None`, the
     /// reading is stale and jobs that need VRAM wait.
     pub vram_probed: bool,
+    /// VRAM the latest probe attributes to attempts that no longer hold a
+    /// lease: they ended after the probe, or their CUDA memory is still
+    /// being released. Not free yet, but not foreign use either: a drained
+    /// card gets it back.
+    pub vram_ending: u64,
     /// Worst PSI over the protected desktop cgroups.
     pub desktop: Pressure,
     /// PSI of the jobs slice, except `memory_full`: see
@@ -345,6 +350,9 @@ pub struct ResourceFit<'a> {
     releases: Vec<Release>,
     /// The protected job and its EASY shadow.
     reserved: Option<Shadow>,
+    /// A protected job whose "exceeds the host" verdict is not yet
+    /// confirmed: it stays protected rather than drop the reservation.
+    unconfirmed: Option<JobId>,
     /// Why each candidate that did not fit waited, in check order.
     pub waits: BTreeMap<JobId, Blocker>,
 }
@@ -442,12 +450,13 @@ impl<'a> ResourceFit<'a> {
         Self {
             demands,
             drained_memory: memory + held,
-            drained_vram: vram.map(|free| free + vram_growth + held_vram),
+            drained_vram: vram.map(|free| free + vram_growth + held_vram + i128::from(host.vram_ending)),
             drained_cpu: i64::from(limits.cpu_budget_millis),
             drained_grants: i64::from(limits.cpu_grant_cap_millis),
             now: 0,
             releases,
             reserved: None,
+            unconfirmed: None,
             memory: memory - growth,
             cpu,
             grants,
@@ -467,6 +476,25 @@ impl<'a> ResourceFit<'a> {
     pub fn at(mut self, now: i64) -> Self {
         self.now = now;
         self
+    }
+
+    /// Keep protecting `job` though it exceeds the drained host: the
+    /// verdict has not held long enough, or across a fresh VRAM probe, to
+    /// drop a reservation that was valid a pass earlier.
+    pub fn unconfirmed(mut self, job: Option<JobId>) -> Self {
+        self.unconfirmed = job;
+        self
+    }
+
+    /// Whether `job` exceeds what the host gives with every attempt of
+    /// ours ended. A stale probe is no verdict: such a job waits.
+    pub fn exceeds_host(&self, job: JobId) -> bool {
+        let demand = self.charged(job, true);
+        let memory = i128::from(demand.memory) <= self.drained_memory;
+        let vram = demand.vram == 0
+            || !self.vram_probed
+            || self.drained_vram.is_none_or(|free| i128::from(demand.vram) <= free);
+        !(memory && vram)
     }
 
     /// Whether `job` could ever start while the attempts in `held` (its
@@ -643,13 +671,7 @@ impl Fit for ResourceFit<'_> {
 
     fn protects(&mut self, candidate: &Candidate) -> bool {
         // Judged as if the queue were idle: that is the best waiting can do.
-        let demand = self.charged(candidate.job_id, true);
-        let memory = i128::from(demand.memory) <= self.drained_memory;
-        let vram = demand.vram == 0
-            || !self.vram_probed
-            // A stale probe: wait for a reading rather than pass it over.
-            || self.drained_vram.is_none_or(|free| i128::from(demand.vram) <= free);
-        if !(memory && vram) {
+        if self.exceeds_host(candidate.job_id) && self.unconfirmed != Some(candidate.job_id) {
             self.waits.insert(candidate.job_id, Blocker::ExceedsHost);
             return false;
         }
@@ -1683,6 +1705,51 @@ mod redteam {
         let ours = run(50, trainer, 4 * GIB, Some(22 * GIB));
         let fit = ResourceFit::new(&gpu_host(5 * GIB), &limits(), &[ours], &demands, 4);
         assert_eq!(fit.vram_never_fits(1), None);
+    }
+
+    /// 23102 (17G of VRAM) exited 139 ms before a pass whose probe still
+    /// showed its memory on the card: counted as the desktop's, it left
+    /// 23088 (22.5G) "cannot fit even once the queue drains", the
+    /// reservation dropped, and backfill (23112) took the card.
+    #[test]
+    fn vram_an_ended_attempt_still_holds_is_not_foreign_use() {
+        let head = Demand { memory: 8 * GIB, vram: 22 * GIB + GIB / 2, cpu_millis: 4000, ..Demand::default() };
+        let gpu_tests = Demand { memory: 4 * GIB, vram: 4 * GIB, cpu_millis: 2000, ..Demand::default() };
+        let demands = BTreeMap::from([(1, head), (2, gpu_tests)]);
+        let reservation = ReservationSnapshot { job_id: 1, cutoff_seq: None, consumed: Default::default() };
+        // 5.5G of desktop use and 17G of the ended attempt's: 9.5G free.
+        let lagging = gpu_host(9 * GIB + GIB / 2);
+        let mut fit = ResourceFit::new(&lagging, &limits(), &[], &demands, 4);
+        let outcome = plan_pass_with(&[], &[cand(1), cand(2)], Some(&reservation), &mut fit);
+        assert!(outcome.invalidate_reservation.is_some(), "the bug: {outcome:?}");
+
+        let ending = Host { vram_ending: 17 * GIB, ..lagging };
+        let mut fit = ResourceFit::new(&ending, &limits(), &[], &demands, 4);
+        let outcome = plan_pass_with(&[], &[cand(1), cand(2)], Some(&reservation), &mut fit);
+        assert!(outcome.invalidate_reservation.is_none(), "{outcome:?}");
+        assert!(starts(&outcome).is_empty(), "the card stays the head's: {outcome:?}");
+        assert_eq!(fit.waits[&1], Blocker::WaitingForVram);
+    }
+
+    /// Whatever else lags an exit, an unconfirmed "exceeds the host"
+    /// verdict keeps the reservation and its shadow, and holds backfill.
+    #[test]
+    fn an_unconfirmed_exceeds_verdict_keeps_the_reservation() {
+        let head = Demand { memory: 8 * GIB, vram: 22 * GIB + GIB / 2, cpu_millis: 4000, ..Demand::default() };
+        let gpu_tests = Demand { memory: 4 * GIB, vram: 4 * GIB, cpu_millis: 2000, ..Demand::default() };
+        let demands = BTreeMap::from([(1, head), (2, gpu_tests)]);
+        let reservation = ReservationSnapshot { job_id: 1, cutoff_seq: None, consumed: Default::default() };
+        let host = gpu_host(9 * GIB + GIB / 2);
+        let fit = ResourceFit::new(&host, &limits(), &[], &demands, 4);
+        assert!(fit.exceeds_host(1));
+        let mut fit = fit.unconfirmed(Some(1));
+        let outcome = plan_pass_with(&[], &[cand(1), cand(2)], Some(&reservation), &mut fit);
+        assert!(outcome.invalidate_reservation.is_none(), "{outcome:?}");
+        assert!(starts(&outcome).is_empty(), "{outcome:?}");
+        // Another job's verdict is not held.
+        let mut fit = ResourceFit::new(&host, &limits(), &[], &demands, 4).unconfirmed(Some(2));
+        let outcome = plan_pass_with(&[], &[cand(1), cand(2)], Some(&reservation), &mut fit);
+        assert!(outcome.invalidate_reservation.is_some(), "{outcome:?}");
     }
 
     /// Second pass, B-b: a job that peaked at 40 GiB, forecast 50 with the

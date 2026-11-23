@@ -413,6 +413,16 @@ Whatever still exceeds the drained card (a confirmed peak, a declaration)
 can never start until foreign use shrinks, and `mlq status` says so:
 "warning: job N can never run with current desktop VRAM use".
 
+A reading lags an exit: the probe runs every two seconds and CUDA frees on
+teardown. VRAM the latest probe attributes to an attempt that no longer
+holds a lease is not foreign use: the drained card gets it back. And a
+protected job's "cannot fit even once the queue drains" drops its
+reservation only once it has held 5 s and, with a fresh probe, been seen on
+one at least that much newer than its first sighting; until then the job
+stays protected and its shadow holds backfill. On 2026-11-22 23102 (17G)
+exited 139 ms before a pass whose probe still showed its memory, 23088's
+reservation dropped, and backfill (23112) took the card.
+
 **EASY backfill.** The head that does not fit is protected. Its shadow start
 is when, releasing running attempts in order of their end, enough is free
 for it; what is left over then, once it is admitted, is the extra. An end is

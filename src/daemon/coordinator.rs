@@ -2030,7 +2030,7 @@ impl Coordinator {
             .as_mut()
             .context("controlled admission requires scopes")?;
         let limits = config.admission.limits();
-        let host = adm.host();
+        let mut host = adm.host();
         let (probe_at, vram_used) = adm.vram_by_attempt();
         let mut running = Vec::with_capacity(leases.len());
         let mut elastic = Vec::with_capacity(leases.len());
@@ -2084,6 +2084,11 @@ impl Coordinator {
             }
         }
         let leased: HashSet<AttemptId> = leases.iter().map(|(attempt, _)| *attempt).collect();
+        host.vram_ending = vram_used
+            .iter()
+            .filter(|(attempt, _)| !leased.contains(attempt))
+            .map(|(_, bytes)| bytes)
+            .sum();
         adm.retain_cpu_samples(&leased);
         if legacy.is_empty() {
             // Before any gate: under pressure is when it matters most.
@@ -2189,6 +2194,14 @@ impl Coordinator {
             .collect();
         let attempt_of: HashMap<JobId, AttemptId> = leases.iter().map(|(attempt, lease)| (lease.job_id, *attempt)).collect();
         let probe = ResourceFit::new(&host, &limits, &running, &demands, 0);
+        let reserved = snapshot.map(|reservation| reservation.job_id);
+        let unconfirmed = admission::unconfirmed_exceeds(
+            &mut adm.exceeds_since,
+            reserved,
+            reserved.is_some_and(|job| probe.exceeds_host(job)),
+            host.vram_free.map(|_| probe_at),
+            now,
+        );
         if let Some(view) = &mut adm.view {
             view.vram_never_fits =
                 eligible.iter().filter_map(|candidate| probe.vram_never_fits(candidate.job_id)).collect();
@@ -2253,7 +2266,9 @@ impl Coordinator {
             return Ok((!outcome.starts.is_empty()).then_some(outcome));
         }
         adm.gate = None;
-        let mut fit = ResourceFit::new(&host, &limits, &running, &demands, budget).at(now);
+        let mut fit = ResourceFit::new(&host, &limits, &running, &demands, budget)
+            .at(now)
+            .unconfirmed(unconfirmed);
         let outcome = scheduler::plan_pass_with(active, eligible, snapshot, &mut fit);
         let started: HashSet<JobId> = outcome.starts.iter().map(|s| s.job_id).collect();
         adm.waits = fit
