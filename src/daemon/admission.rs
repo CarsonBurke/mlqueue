@@ -25,6 +25,11 @@ use crate::resources::{self, Forecast};
 /// Samples of history consulted per forecast.
 const HISTORY: u32 = 5;
 const VRAM_PROBE_EVERY: Duration = Duration::from_secs(2);
+/// How long a protected job's "exceeds the host" verdict must hold, and
+/// how much newer than its first sighting a VRAM probe must be, before it
+/// drops the reservation. 23102 exited 139 ms before 23088's reservation
+/// was dropped on a probe that still showed its 17G: backfill took the card.
+pub const EXCEEDS_CONFIRM_MS: i64 = 5_000;
 const VRAM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A probe reading older than this is not used for admission.
 const VRAM_STALE: Duration = Duration::from_secs(15);
@@ -69,6 +74,9 @@ pub struct Admission {
     /// The latest reading's attribution, and when it was taken.
     vram_used: HashMap<AttemptId, u64>,
     vram_probe_at: i64,
+    /// The protected job last judged to exceed the drained host, and when
+    /// (ms) that verdict was first reached.
+    pub exceeds_since: Option<(JobId, i64)>,
     /// An OOM kill the job's own cap did not cause happened since the last
     /// pass: a back-off event for the window.
     pub oom_backoff: bool,
@@ -140,6 +148,7 @@ impl Admission {
             vram_covered: HashSet::new(),
             vram_used: HashMap::new(),
             vram_probe_at: 0,
+            exceeds_since: None,
             cpu_samples: HashMap::new(),
             oom_backoff: false,
             limit_seen: HashMap::new(),
@@ -368,6 +377,8 @@ impl Admission {
             vram_total: vram.as_ref().map(|reading| reading.total),
             slice_room,
             vram_probed: self.vram.is_some(),
+            // Set by the pass, which knows the leases.
+            vram_ending: 0,
             desktop,
             jobs,
         }
@@ -832,6 +843,35 @@ pub fn memory_charge(forecast: &Demand, usage: Option<&Usage>, in_ramp: bool) ->
         margined.max(forecast.memory_floor).min(forecast.memory)
     };
     charge.max(usage.resident)
+}
+
+/// The protected job to keep protecting though it exceeds the drained
+/// host, or `None` once the verdict is confirmed: held for
+/// [`EXCEEDS_CONFIRM_MS`] and, with a fresh VRAM probe, seen on one that
+/// much newer than its first sighting. Readings lag an exit (the probe runs
+/// every two seconds; CUDA frees on teardown), and a dropped reservation
+/// hands what it held to backfill.
+pub fn unconfirmed_exceeds(
+    since: &mut Option<(JobId, i64)>,
+    reserved: Option<JobId>,
+    exceeds: bool,
+    probe_at: Option<i64>,
+    now: i64,
+) -> Option<JobId> {
+    let Some(job) = reserved.filter(|_| exceeds) else {
+        *since = None;
+        return None;
+    };
+    let first = match *since {
+        Some((seen, at)) if seen == job => at,
+        _ => {
+            *since = Some((job, now));
+            now
+        }
+    };
+    let confirmed = now >= first + EXCEEDS_CONFIRM_MS
+        && probe_at.is_none_or(|at| at >= first + EXCEEDS_CONFIRM_MS);
+    (!confirmed).then_some(job)
 }
 
 pub fn demand(forecast: Forecast) -> Demand {
@@ -1360,6 +1400,30 @@ mod tests {
         assert!(adm.short_held(false, at(63)));
         assert!(adm.short_held(false, at(122)));
         assert!(!adm.short_held(false, at(123)));
+    }
+
+    #[test]
+    fn an_exceeds_verdict_drops_a_reservation_only_once_confirmed() {
+        let mut since = None;
+        let pass = |since: &mut _, exceeds, probe, now| unconfirmed_exceeds(since, Some(7), exceeds, probe, now);
+        // First sighting at 1000 on a probe from 900: held.
+        assert_eq!(pass(&mut since, true, Some(900), 1000), Some(7));
+        // Long enough, but no probe that much newer yet: held.
+        assert_eq!(pass(&mut since, true, Some(5900), 6500), Some(7));
+        // A probe 5 s past the first sighting still says so: dropped.
+        assert_eq!(pass(&mut since, true, Some(6000), 6500), None);
+        // Fitting again resets it.
+        assert_eq!(pass(&mut since, false, Some(7000), 7000), None);
+        assert_eq!(pass(&mut since, true, Some(7900), 8000), Some(7));
+        // Without a fresh probe (memory, or no GPU), time alone confirms.
+        let mut since = None;
+        assert_eq!(pass(&mut since, true, None, 0), Some(7));
+        assert_eq!(pass(&mut since, true, None, EXCEEDS_CONFIRM_MS), None);
+        // A different protected job starts its own clock.
+        assert_eq!(unconfirmed_exceeds(&mut since, Some(8), true, None, EXCEEDS_CONFIRM_MS), Some(8));
+        // No reservation, nothing held.
+        assert_eq!(unconfirmed_exceeds(&mut since, None, true, None, 0), None);
+        assert_eq!(since, None);
     }
 
     #[test]
