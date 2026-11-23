@@ -95,13 +95,22 @@ pub fn can_admit(active_limits: &[u32], candidate_limit: u32) -> bool {
         && active_limits.iter().all(|&l| resulting <= u64::from(l))
 }
 
+/// Whether a job of `limit` can join `active` and still leave the protected
+/// job, of `protected_limit`, admissible beside all of them.
+fn leaves_count_room(active: &[u32], limit: u32, protected_limit: u32) -> bool {
+    let mut with = active.to_vec();
+    with.push(limit);
+    can_admit(&with, protected_limit)
+}
+
 /// One greedy scheduling pass over a consistent snapshot.
 ///
 /// `eligible` must be sorted by descending priority, then ascending `seq`.
 /// A reservation created in this pass starts with an open backfill window
 /// (its blockers are the shadow set, which is active by construction); the
 /// coordinator freezes the cutoff on the pass where those blockers stop
-/// advancing. Lower-priority jobs never backfill past a protected job.
+/// advancing. Lower-priority jobs backfill past a protected job only under a
+/// fit that holds the protected job's room ([`Fit::holds_room`]).
 pub fn plan_pass(
     active: &[ActiveLease],
     eligible: &[Candidate],
@@ -134,6 +143,16 @@ pub trait Fit {
     }
     /// `candidate` is protected: hold what it needs back from backfill.
     fn reserve(&mut self, _candidate: &Candidate) {}
+    /// Whether, after [`Fit::reserve`], `fits` admits only jobs that end
+    /// before the protected job's forecast start or fit in what it leaves
+    /// over. Such a backfill can't delay the protected job on resources, so a
+    /// lower priority may take it too, if the lease counts still leave the
+    /// protected job admissible. The count formula reserves
+    /// nothing, so there the bypass and equal-priority rules are what bound
+    /// the delay.
+    fn holds_room(&self) -> bool {
+        false
+    }
 }
 
 /// The count formula alone: `maxParallelRuns` semantics v4.
@@ -254,16 +273,24 @@ pub fn plan_pass_with(
                     continue;
                 }
                 fit.reserve(protected);
+                let guarded = fit.holds_room();
 
                 // Step 3: restrict candidates to the backfill frontier —
                 // any equal-priority eligible job while the window is open,
                 // only pre-cutoff jobs once frozen — whose single bypass is
-                // unconsumed.
+                // unconsumed. Under a fit that holds the protected job's
+                // room, a lower-priority job may also take what is left, so
+                // long as the protected job could still start beside it and
+                // everything running now: the fit holds resources, not
+                // lease counts, and nothing bounds how many such jobs come.
                 let backfill = eligible.iter().find(|c| {
                     c.job_id != r.job_id
                         && !passed_over.contains(&c.job_id)
                         && !started.contains(&c.job_id)
                         && ((c.urgent && c.priority >= protected.priority)
+                            || (guarded
+                                && c.priority < protected.priority
+                                && leaves_count_room(&shadow_limits, c.limit, protected.limit))
                             || (r.cutoff_seq.is_none_or(|cutoff| c.ready_seq <= cutoff)
                                 && c.priority == protected.priority
                                 && !r.consumed.contains(&c.job_id)))

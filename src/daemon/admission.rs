@@ -882,6 +882,7 @@ pub fn demand(forecast: Forecast) -> Demand {
         memory_floor: forecast.memory_floor,
         vram_floor: forecast.vram_floor,
         wall_ms: forecast.wall_ms,
+        wall_bounded: false,
         tiny: forecast.tiny,
         late_peak: forecast.late_peak,
     }
