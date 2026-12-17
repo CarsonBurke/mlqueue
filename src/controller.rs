@@ -1383,6 +1383,8 @@ mod tests {
         small.priority = -1;
         let mut large = cand(3, u32::MAX);
         large.priority = -1;
+        // The large job is ahead in the queue, so it is weighed first.
+        (large.ready_seq, small.ready_seq) = (2, 3);
         let eligible = [head.clone(), large.clone(), small.clone()];
         let mut fit = ResourceFit::new(&host(18), &limits(), &run, &demands, 8);
         let outcome = plan_pass_with(&[lease(-1)], &eligible, None, &mut fit);
