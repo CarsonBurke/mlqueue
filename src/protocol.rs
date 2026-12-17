@@ -322,8 +322,10 @@ pub struct SubmitParams {
     pub hold: bool,
 }
 
+/// Unknown fields are refused: a newer client's filter must never be
+/// silently dropped, which would widen the match it feeds to control ops.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
@@ -333,7 +335,8 @@ pub struct ListParams {
     pub cwd_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<JobId>,
-    /// Match jobs active/finished within the last `since_ms` milliseconds.
+    /// Active jobs always match; finished ones only if they finished within
+    /// the last `since_ms` milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<i64>,
     #[serde(default)]
@@ -524,14 +527,6 @@ pub struct ControllerView {
     pub cpu_grant_cap_millis: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_free: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vram_total: Option<u64>,
-    /// GPU compute utilization percentage (0..=100), averaged across cards.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu_util_pct: Option<u32>,
-    /// Total GPU power draw in watts, rounded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu_power_w: Option<u32>,
     pub window: u32,
     pub ramping: u32,
     /// Why the last pass started nothing, if a gate closed.
@@ -541,31 +536,32 @@ pub struct ControllerView {
     /// pressure in hundredths: under-declared, so they stall themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_memory_cap: Vec<(JobId, u32)>,
-    /// Each running job's memory charge and resident memory: the gap is
-    /// room held for its growth, which the headroom already subtracts.
+    /// What the fit charges each running job.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub memory_charges: Vec<MemoryCharge>,
-    /// Live per-job telemetry from the last controlled pass.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub live_jobs: Vec<LiveJobMetrics>,
+    pub charges: Vec<JobCharge>,
     /// Queued jobs whose VRAM need exceeds what the card gives once every
     /// job of ours ends: they wait on the desktop, not on the queue.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vram_never_fits: Vec<crate::controller::VramShort>,
+    /// When the pass ran (ms). Passes stop while paused or blocked, so a
+    /// reader judges how current the accounting is.
+    #[serde(default)]
+    pub at: i64,
 }
 
+/// What the controlled fit charges one running job. Memory above
+/// `resident` is room held for its growth, which the headroom already
+/// subtracts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LiveJobMetrics {
+pub struct JobCharge {
     pub job: JobId,
+    pub memory: u64,
     pub resident: u64,
-    pub memory_charge: u64,
+    /// Measured use with margin once past its ramp, else its grant.
     pub cpu_millis: u32,
-    pub cpu_granted_millis: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vram_used: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub vram_charge: u64,
+    pub vram: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ramping: bool,
 }
@@ -574,12 +570,46 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+/// Host and per-job readings, in any admission mode once scopes measure
+/// jobs. Refreshed by every pass and on demand by `status`, including while
+/// paused; `at` says when.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryView {
+    pub at: i64,
+    pub mem_available: u64,
+    pub mem_total: u64,
+    /// Summed over cards, from a fresh probe reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total: Option<u64>,
+    /// GPU compute utilization (0..=100), averaged across cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<u32>,
+    /// Total GPU power draw in watts, rounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_power_w: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<LiveJobMetrics>,
+}
+
+/// One running job's measured use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MemoryCharge {
+pub struct LiveJobMetrics {
     pub job: JobId,
-    pub charge: u64,
+    /// Resident memory, page cache excluded.
     pub resident: u64,
+    /// CPU used between its two latest usage readings; `None` until two
+    /// readings a second apart exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_used_millis: Option<u32>,
+    /// Its cpuset grant.
+    pub cpu_granted_millis: u32,
+    /// VRAM a fresh probe attributed to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used: Option<u64>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -718,6 +748,8 @@ pub struct StatusView {
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller: Option<ControllerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1193,5 +1225,15 @@ mod tests {
         };
         let json = serde_json::to_string(&view).unwrap();
         assert!(json.contains("\"maxParallelRuns\":3"), "{json}");
+    }
+
+    /// A newer client's filter must fail here, not widen the match.
+    #[test]
+    fn list_params_refuse_unknown_filters() {
+        let parsed: Result<ListParams, _> =
+            serde_json::from_str(r#"{"states":["failed"],"exitCode":137}"#);
+        assert!(parsed.is_err());
+        let parsed: ListParams = serde_json::from_str(r#"{"states":["failed"],"limit":5}"#).unwrap();
+        assert_eq!(parsed.limit, 5);
     }
 }

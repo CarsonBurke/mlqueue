@@ -606,6 +606,25 @@ warns on:
 - escapes;
 - VRAM above its declaration.
 
+`status` carries a `telemetry` view in either admission mode whenever scopes
+measure jobs: MemAvailable and MemTotal, the card's free and total VRAM, its
+utilization and power, and per running job its resident memory, its current
+CPU rate against its grant, and the VRAM attributed to it. It only reads
+(`/proc/meminfo`, the probe's shared reading, each `usage.json`), so it never
+moves admission state. Passes refresh it at most once a second, before any
+early return, so it stays current while paused or blocked; a `status` older
+than two seconds refreshes it, since a quiet queue may not pass for five. The
+CPU rate spans the job's two latest readings at least two seconds apart,
+unlike the windowed maximum admission charges. Under controlled admission the
+`controller` view adds the accounting (headroom, charges per job, gates) and
+the time of the pass that produced it; both carry `at`, and the CLI says how
+old a reading over fifteen seconds is.
+
+The probe asks for utilization and power with the free and total memory. A
+probe that refuses that query (a custom script, some drivers) is asked the
+plain one, and spared the richer query for ten minutes, so a refusal costs
+one extra call per ten minutes rather than every reading.
+
 ### Mode switches and updates
 
 The reservation's frontier semantics do not depend on the mode; only the fit
@@ -688,6 +707,39 @@ being request/response and becomes a one-way stream of `status` replies.
   sender.
 - Purely additive: no new reply type, no view change, so `PROTOCOL_VERSION`
   stays 8. An older daemon rejects `subscribe` as a malformed request.
+
+### Listing jobs
+
+`{"op":{"type":"list", ...}}` returns `{"jobs":[...],"total":N}`: active jobs,
+newest first, then finished ones, most recently finished first. Filters are
+states (names, `active`, or `finished`), substrings of the name and of the
+working directory or repository context, the parent job, and `sinceMs`,
+which bounds only finished jobs: active ones are current however long ago
+they started. `total` counts every match; `limit` (default 20, at most 500)
+bounds the page. `ListParams` refuses unknown fields, so a filter a newer
+client adds fails on this daemon instead of silently widening a match that
+may feed `cancel`.
+
+Each half walks `jobs_finished` in its own order and stops at the limit,
+then reads full rows only for the page; with state filters and no cutoff the
+count walks the covering `jobs_state` index. Name and context filters scan
+rows (tens of milliseconds over 40k jobs), which only an explicit `--match`
+or `--repo` asks for. Job views of one reply share one read of the
+reservation and pause flag. A page that would exceed the frame limit is
+halved until it fits, and a single oversized job loses its `args`; `total`
+still shows the omission.
+
+`submit` takes `hold`, inserting the job held in the same transaction, so no
+pass can start it first. Omitted when false, it leaves existing request
+hashes unchanged.
+
+Job views add `startedAt`, `exitCode` and `termSignal` for the attempt that
+is the job's current run or decided its outcome; a retry's earlier failure
+never shows on the queued job. A cancel pending when an attempt yielded ends
+the job with that run: its start shows, but not the yield code.
+
+These are additive, so the protocol version stays 8. Older daemons reject the
+`list` op and the `hold` field; they never ignore them.
 
 ### Job event subscriptions and local following
 

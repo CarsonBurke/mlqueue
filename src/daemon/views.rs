@@ -207,11 +207,10 @@ pub fn usage_warnings(usage: &Usage, forecast: Option<&Forecast>, declared: &Dec
 fn eligibility_reason(
     conn: &Connection,
     job: &JobRow,
-    reservation: Option<&ReservationRow>,
-    now: i64,
+    scope: &ViewScope,
     live: Option<&Admission>,
 ) -> Result<Option<String>> {
-    let reason = base_eligibility_reason(conn, job, reservation, now)?;
+    let reason = base_eligibility_reason(conn, job, scope)?;
     let Some(live) = live.filter(|_| job.state == JobState::Queued) else {
         return Ok(reason);
     };
@@ -249,12 +248,38 @@ fn eligibility_reason(
     })
 }
 
+/// What every job view of one request shares: read once, not per job.
+pub struct ViewScope {
+    now: i64,
+    paused: bool,
+    /// The active reservation, its frontier, and the protected job's row.
+    reservation: Option<(ReservationRow, db::BackfillFrontier, Option<JobRow>)>,
+}
+
+impl ViewScope {
+    pub fn load(conn: &Connection) -> Result<Self> {
+        let reservation = match db::active_reservation(conn)? {
+            Some(res) => {
+                let frontier = db::backfill_frontier(conn, &res)?;
+                let protected = db::job_row(conn, res.job_id)?;
+                Some((res, frontier, protected))
+            }
+            None => None,
+        };
+        Ok(Self {
+            now: now_ms(),
+            paused: db::is_paused(conn)?,
+            reservation,
+        })
+    }
+}
+
 fn base_eligibility_reason(
     conn: &Connection,
     job: &JobRow,
-    reservation: Option<&ReservationRow>,
-    now: i64,
+    scope: &ViewScope,
 ) -> Result<Option<String>> {
+    let now = scope.now;
     let reason = match job.state {
         JobState::Held => Some("held".to_string()),
         JobState::Starting => Some("launching".to_string()),
@@ -266,11 +291,10 @@ fn base_eligibility_reason(
                 && !parents.is_empty()
             {
                 Some(format!("waiting_for_dependencies: jobs {parents:?}"))
-            } else if db::is_paused(conn)? {
+            } else if scope.paused {
                 Some("paused".to_string())
-            } else if let Some(res) = reservation {
-                let frontier = db::backfill_frontier(conn, res)?;
-                let protected = db::job_row(conn, res.job_id)?;
+            } else if let Some((res, frontier, protected)) = &scope.reservation {
+                let frontier = *frontier;
                 if matches!(frontier, db::BackfillFrontier::Unsupported(_)) {
                     Some("admission_blocked".to_string())
                 } else if res.job_id == job.id {
@@ -325,7 +349,18 @@ pub fn job_view(
     include_attempts: bool,
     live: Option<&Admission>,
 ) -> Result<JobView> {
-    let reservation = db::active_reservation(conn)?;
+    job_view_in(conn, paths, &ViewScope::load(conn)?, job, include_attempts, live)
+}
+
+/// [`job_view`] for one of many jobs a request views under one scope.
+pub fn job_view_in(
+    conn: &Connection,
+    paths: &Paths,
+    scope: &ViewScope,
+    job: &JobRow,
+    include_attempts: bool,
+    live: Option<&Admission>,
+) -> Result<JobView> {
     let attempts = if include_attempts {
         db::attempts_for_job(conn, job.id)?
             .iter()
@@ -344,33 +379,14 @@ pub fn job_view(
             started_at: last.started_at,
             exit_code: last.exit_code,
             term_signal: last.term_signal,
+            finished_at: last.finished_at,
         })
     } else if job.attempt_count > 0 {
         db::latest_attempt_summary(conn, job.id)?
     } else {
         None
     };
-    // Only expose start time and exit status when the latest attempt actually
-    // belongs to the job's current live run or final terminal outcome — never
-    // leak a prior failed/yielded attempt onto a queued, held, or pre-retry
-    // cancelled job.
-    let (started_at, exit_code, term_signal) = match latest_summary {
-        Some(s) if job.state.is_terminal() && s.state == job.state.as_str() => {
-            (s.started_at, s.exit_code, s.term_signal)
-        }
-        Some(s)
-            if matches!(
-                job.state,
-                JobState::Starting | JobState::Running | JobState::NeedsAttention
-            ) && !s
-                .state
-                .parse::<crate::domain::AttemptState>()
-                .is_ok_and(crate::domain::AttemptState::is_terminal) =>
-        {
-            (s.started_at, None, None)
-        }
-        _ => (None, None, None),
-    };
+    let (started_at, exit_code, term_signal) = latest_run(job.state, job.finished_at, latest_summary);
     let forecast = live
         .filter(|_| matches!(job.state, JobState::Queued | JobState::Held))
         .and_then(|live| live.cached(job.id));
@@ -420,7 +436,7 @@ pub fn job_view(
         state: job.state.as_str().to_string(),
         parent: job.env.get(db::PARENT_ENV).and_then(|id| id.parse().ok()),
         children: if include_attempts { db::children_of(conn, job.id)? } else { Vec::new() },
-        eligibility: eligibility_reason(conn, job, reservation.as_ref(), now_ms(), live)?,
+        eligibility: eligibility_reason(conn, job, scope, live)?,
         state_reason: job.state_reason.clone(),
         max_parallel_runs: job.max_parallel_runs,
         priority: job.priority,
@@ -449,6 +465,44 @@ pub fn job_view(
     })
 }
 
+/// The start and exit status `job_view` shows: only those of the attempt
+/// that is the job's current run or decided its outcome, never a prior
+/// failed or yielded attempt's on a queued, held, or pre-retry cancelled
+/// job.
+fn latest_run(
+    state: JobState,
+    finished_at: Option<i64>,
+    latest: Option<db::AttemptSummary>,
+) -> (Option<i64>, Option<i32>, Option<i32>) {
+    match latest {
+        Some(s) if state.is_terminal() && s.state == state.as_str() => {
+            (s.started_at, s.exit_code, s.term_signal)
+        }
+        // A cancel pending when the attempt yielded ends the job in the
+        // same transaction: that run is the job's last, though its exit
+        // (the yield code) is not the job's outcome. A yield followed by a
+        // cancel while queued ends it later, with no run of its own.
+        Some(s)
+            if state == JobState::Cancelled
+                && s.state == "yielded"
+                && s.finished_at.is_some()
+                && s.finished_at == finished_at =>
+        {
+            (s.started_at, None, None)
+        }
+        Some(s)
+            if matches!(state, JobState::Starting | JobState::Running | JobState::NeedsAttention)
+                && !s
+                    .state
+                    .parse::<crate::domain::AttemptState>()
+                    .is_ok_and(crate::domain::AttemptState::is_terminal) =>
+        {
+            (s.started_at, None, None)
+        }
+        _ => (None, None, None),
+    }
+}
+
 pub fn status_view(
     conn: &Connection,
     paths: &Paths,
@@ -459,10 +513,10 @@ pub fn status_view(
     // As admission counts them: under controlled admission a job without
     // `--max-parallel-runs` limits no one.
     let leases = db::active_leases_with(conn, controlled)?;
-    let reservation = db::active_reservation(conn)?;
+    let scope = ViewScope::load(conn)?;
     let mut jobs = db::status_jobs(conn, 25)?
         .iter()
-        .map(|job| job_view(conn, paths, job, false, live))
+        .map(|job| job_view_in(conn, paths, &scope, job, false, live))
         .collect::<Result<Vec<_>>>()?;
     // Keep operational work ahead of recent terminal history. The machine
     // stream includes finished jobs for context, but a consumer inspecting the
@@ -477,9 +531,9 @@ pub fn status_view(
             .filter(|&limit| limit != u32::MAX)
             .min(),
         controlled,
-        reservation: match reservation {
-            Some(res) => {
-                let (window_open, cutoff) = match db::backfill_frontier(conn, &res)? {
+        reservation: match &scope.reservation {
+            Some((res, frontier, _)) => {
+                let (window_open, cutoff) = match *frontier {
                     db::BackfillFrontier::OpenWindow => (true, None),
                     db::BackfillFrontier::Frozen(cutoff)
                     | db::BackfillFrontier::FreezePending(cutoff) => (false, Some(cutoff)),
@@ -497,8 +551,9 @@ pub fn status_view(
             None => None,
         },
         admission_blocked,
-        paused: db::is_paused(conn)?,
+        paused: scope.paused,
         controller: live.and_then(|live| live.view.clone()),
+        telemetry: live.and_then(|live| live.telemetry.clone()),
     })
 }
 
@@ -524,4 +579,37 @@ pub fn follow_tts_snapshot(conn: &Connection) -> Result<FollowTtsSnapshotView> {
         additional_running_jobs,
         latest_event_id: db::latest_event_id(conn)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attempt(state: &str, finished_at: Option<i64>) -> Option<db::AttemptSummary> {
+        Some(db::AttemptSummary {
+            state: state.into(),
+            started_at: Some(100),
+            exit_code: Some(3),
+            term_signal: None,
+            finished_at,
+        })
+    }
+
+    #[test]
+    fn a_job_shows_only_the_run_that_is_current_or_decided_it() {
+        let ended = (Some(100), Some(3), None);
+        let started = (Some(100), None, None);
+        let none = (None, None, None);
+        assert_eq!(latest_run(JobState::Failed, Some(900), attempt("failed", Some(900))), ended);
+        assert_eq!(latest_run(JobState::Running, None, attempt("running", None)), started);
+        // A retry is queued: the failed attempt is history.
+        assert_eq!(latest_run(JobState::Queued, None, attempt("failed", Some(900))), none);
+        // Cancelled while queued for a retry.
+        assert_eq!(latest_run(JobState::Cancelled, Some(950), attempt("failed", Some(900))), none);
+        // A pending cancel ended the job as the attempt yielded: its last run,
+        // but the yield code is not the job's exit.
+        assert_eq!(latest_run(JobState::Cancelled, Some(900), attempt("yielded", Some(900))), started);
+        // Yielded, requeued, then cancelled while queued.
+        assert_eq!(latest_run(JobState::Cancelled, Some(950), attempt("yielded", Some(900))), none);
+    }
 }

@@ -3666,7 +3666,7 @@ fn logs_tail_head_both_path_and_see_surfaces_stderr_without_stdout_flood() {
 
 #[test]
 fn follow_multiple_jobs_all_and_any() {
-    let q = TestQueue::new();
+    let mut q = TestQueue::new();
     let fast = q.submit(
         &["--name", "multi-fast", "--max-parallel-runs", "2"],
         &["sh", "-c", "sleep 0.1"],
@@ -3701,22 +3701,47 @@ fn follow_multiple_jobs_all_and_any() {
     );
     q.cli(&["cancel", &slow.to_string()]);
 
-    // Large batch (> 8 jobs) multiplexes onto a single subscription without
-    // exhausting mlqd's subscription slots.
+    // A batch follows over one queue subscription, reports lifecycle events
+    // from the durable log, and rides out a daemon restart.
+    // Paused so that every start happens after the follower has attached.
+    q.cli(&["pause"]);
     let mut batch = Vec::new();
     for i in 0..10 {
         batch.push(q.submit(
             &["--name", &format!("sweep-{i}"), "--max-parallel-runs", "10"],
-            &["true"],
+            &["sleep", "1.5"],
         ));
     }
     let range = format!("{}-{}", batch.first().unwrap(), batch.last().unwrap());
-    let multi = q.try_cli(&["follow", &range]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mlq"));
+    q.apply_env(&mut command);
+    command
+        .args(["follow", "--json", "--events", "started", &range])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let follower = command.spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    q.cli(&["unpause"]);
+    q.wait_state(batch[0], "running", Duration::from_secs(10));
+    q.kill_daemon();
+    q.start_daemon();
+    let multi = follower.wait_with_output().unwrap();
     assert!(
         multi.status.success(),
-        "multiplexed follow failed: {}",
+        "batch follow failed: {}",
         String::from_utf8_lossy(&multi.stderr)
     );
-    let out = String::from_utf8_lossy(&multi.stdout);
-    assert!(out.contains("[10/10]"), "{out}");
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&multi.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let finished: Vec<_> = lines.iter().filter(|l| l["event"] == "finished").collect();
+    assert_eq!(finished.len(), 10, "{lines:?}");
+    assert_eq!(finished.last().unwrap()["completed"], 10);
+    for job in &batch {
+        assert!(
+            lines.iter().any(|l| l["event"] == "started" && l["job"] == *job),
+            "no started event for {job}: {lines:?}"
+        );
+    }
 }

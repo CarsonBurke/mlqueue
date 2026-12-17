@@ -2,7 +2,7 @@
 //! transactional queries the coordinator composes. Every state transition and
 //! its event are committed together by the caller.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -685,13 +685,14 @@ pub struct AttemptSummary {
     pub started_at: Option<i64>,
     pub exit_code: Option<i32>,
     pub term_signal: Option<i32>,
+    pub finished_at: Option<i64>,
 }
 
 /// Latest attempt's state, start timestamp, and terminal exit status, for
 /// compact status/list views without loading full attempt histories.
 pub fn latest_attempt_summary(conn: &Connection, job_id: JobId) -> Result<Option<AttemptSummary>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT state, COALESCE(command_started_at, running_at), exit_code, term_signal
+        "SELECT state, COALESCE(command_started_at, running_at), exit_code, term_signal, finished_at
          FROM attempts WHERE job_id = ?1 ORDER BY number DESC LIMIT 1",
     )?;
     Ok(stmt
@@ -701,6 +702,7 @@ pub fn latest_attempt_summary(conn: &Connection, job_id: JobId) -> Result<Option
                 started_at: row.get(1)?,
                 exit_code: row.get(2)?,
                 term_signal: row.get(3)?,
+                finished_at: row.get(4)?,
             })
         })
         .optional()?)
@@ -720,7 +722,102 @@ fn escape_like(text: &str) -> String {
     out
 }
 
-/// Query jobs across active and historical rows with optional filters.
+/// The most rows one `list` returns.
+pub const LIST_LIMIT_MAX: u32 = 500;
+/// Rows `list` returns when the caller gives no limit.
+pub const LIST_LIMIT_DEFAULT: u32 = 20;
+
+/// The `list` filters other than state and age, as `AND` clauses with
+/// anonymous placeholders, and their values in order.
+fn list_filter_sql(params: &crate::protocol::ListParams) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    let mut sql = String::new();
+    let mut values = Vec::new();
+    if let Some(name) = params.name_contains.as_deref().filter(|s| !s.is_empty()) {
+        sql.push_str(" AND LOWER(name) LIKE ? ESCAPE '\\'");
+        values.push(Value::Text(escape_like(name)));
+    }
+    if let Some(cwd) = params.cwd_contains.as_deref().filter(|s| !s.is_empty()) {
+        sql.push_str(
+            " AND (LOWER(cwd) LIKE ? ESCAPE '\\' \
+               OR LOWER(COALESCE(json_extract(context, '$.repository'), '')) LIKE ? ESCAPE '\\' \
+               OR LOWER(COALESCE(json_extract(context, '$.worktree'), '')) LIKE ? ESCAPE '\\' \
+               OR LOWER(COALESCE(json_extract(context, '$.subdirectory'), '')) LIKE ? ESCAPE '\\')",
+        );
+        values.extend(std::iter::repeat_n(Value::Text(escape_like(cwd)), 4));
+    }
+    if let Some(parent) = params.parent {
+        sql.push_str(" AND CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?");
+        values.push(Value::Integer(parent));
+    }
+    (sql, values)
+}
+
+/// One half of `list`: active jobs (`finished_at IS NULL`, newest first) or
+/// finished ones (most recently finished first). Both walk `jobs_finished`,
+/// which orders each half as listed, so a `LIMIT` stops early instead of
+/// sorting job history; `states`, if any, are checked per row. Returns the
+/// ids and, separately, how many rows match in all.
+fn list_half(
+    conn: &Connection,
+    finished: bool,
+    states: &[JobState],
+    since: Option<i64>,
+    filters: &(String, Vec<rusqlite::types::Value>),
+    limit: u32,
+) -> Result<(Vec<JobId>, u64)> {
+    use rusqlite::types::Value;
+    let since = since.filter(|_| finished);
+    let (count_sql, page_sql) = list_half_sql(finished, states.len(), since.is_some(), &filters.0);
+    let mut values: Vec<Value> = since.map(Value::Integer).into_iter().collect();
+    values.extend(states.iter().map(|state| Value::Text(state.as_str().to_string())));
+    values.extend(filters.1.iter().cloned());
+    let total: i64 = conn
+        .prepare_cached(&count_sql)?
+        .query_row(rusqlite::params_from_iter(&values), |row| row.get(0))?;
+    values.push(Value::Integer(i64::from(limit)));
+    let mut stmt = conn.prepare_cached(&page_sql)?;
+    let ids = stmt
+        .query_map(rusqlite::params_from_iter(&values), |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<JobId>>>()?;
+    Ok((ids, total.max(0) as u64))
+}
+
+/// [`list_half`]'s count and page queries, with placeholders for the
+/// cutoff (if `since`), then `states` states, then the filters'.
+fn list_half_sql(finished: bool, states: usize, since: bool, filters: &str) -> (String, String) {
+    let state_in = if states > 0 {
+        format!(" AND state IN ({})", vec!["?"; states].join(", "))
+    } else {
+        String::new()
+    };
+    let mut sql = String::from(if finished {
+        "FROM jobs INDEXED BY jobs_finished WHERE finished_at IS NOT NULL"
+    } else {
+        "FROM jobs INDEXED BY jobs_finished WHERE finished_at IS NULL"
+    });
+    if since {
+        sql.push_str(" AND finished_at >= ?");
+    }
+    sql.push_str(&state_in);
+    sql.push_str(filters);
+    let order = if finished { "finished_at DESC, id DESC" } else { "id DESC" };
+    let page = format!("SELECT id {sql} ORDER BY {order} LIMIT ?");
+    // States of one half imply `finished_at`, so without a cutoff the count
+    // walks the covering `jobs_state` index instead of every row: 1 ms
+    // against 50 over 40k jobs of history.
+    let count = if states > 0 && !since {
+        format!("SELECT COUNT(*) FROM jobs INDEXED BY jobs_state WHERE 1{state_in}{filters}")
+    } else {
+        format!("SELECT COUNT(*) {sql}")
+    };
+    (count, page)
+}
+
+/// Query jobs across active and historical rows with optional filters:
+/// active jobs first, newest first, then finished ones, most recently
+/// finished first. An empty `states` matches every state; `since_ms`
+/// limits only finished jobs, as active ones are current by definition.
 /// Returns `(rows, total_matching)`.
 pub fn list_jobs(
     conn: &Connection,
@@ -728,78 +825,41 @@ pub fn list_jobs(
     states: &[JobState],
     now: i64,
 ) -> Result<(Vec<JobRow>, u64)> {
-    use rusqlite::types::Value;
-
-    let mut clauses: Vec<String> = Vec::new();
-    let mut values: Vec<Value> = Vec::new();
-
-    if !states.is_empty() {
-        let mut placeholders = Vec::with_capacity(states.len());
-        for state in states {
-            values.push(Value::Text(state.as_str().to_string()));
-            placeholders.push(format!("?{}", values.len()));
-        }
-        clauses.push(format!("state IN ({})", placeholders.join(", ")));
-    }
-    if let Some(name) = params.name_contains.as_deref().filter(|s| !s.is_empty()) {
-        values.push(Value::Text(escape_like(name)));
-        clauses.push(format!("LOWER(name) LIKE ?{} ESCAPE '\\'", values.len()));
-    }
-    if let Some(cwd) = params.cwd_contains.as_deref().filter(|s| !s.is_empty()) {
-        values.push(Value::Text(escape_like(cwd)));
-        let idx = values.len();
-        clauses.push(format!(
-            "(LOWER(cwd) LIKE ?{idx} ESCAPE '\\' \
-              OR LOWER(COALESCE(json_extract(context, '$.repository'), '')) LIKE ?{idx} ESCAPE '\\' \
-              OR LOWER(COALESCE(json_extract(context, '$.worktree'), '')) LIKE ?{idx} ESCAPE '\\' \
-              OR LOWER(COALESCE(json_extract(context, '$.subdirectory'), '')) LIKE ?{idx} ESCAPE '\\')"
-        ));
-    }
-    if let Some(parent) = params.parent {
-        values.push(Value::Integer(parent));
-        clauses.push(format!(
-            "CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?{}",
-            values.len()
-        ));
-    }
-    if let Some(since_ms) = params.since_ms {
-        let cutoff = now.saturating_sub(since_ms.max(0));
-        values.push(Value::Integer(cutoff));
-        clauses.push(format!(
-            "COALESCE(finished_at, updated_at, created_at) >= ?{}",
-            values.len()
-        ));
-    }
-
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", clauses.join(" AND "))
-    };
-
-    let count_sql = format!("SELECT COUNT(*) FROM jobs{where_sql}");
-    let total: i64 = conn.query_row(&count_sql, rusqlite::params_from_iter(&values), |row| {
-        row.get(0)
-    })?;
-
     let limit = match params.limit {
-        0 => 20,
-        n => n.min(500),
+        0 => LIST_LIMIT_DEFAULT,
+        n => n.min(LIST_LIMIT_MAX),
     };
-    let mut query_values = values;
-    query_values.push(Value::Integer(i64::from(limit)));
-    let limit_idx = query_values.len();
-    let list_sql = format!(
-        "SELECT {JOB_COLUMNS} FROM jobs{where_sql}
-         ORDER BY CASE WHEN finished_at IS NULL THEN 0 ELSE 1 END,
-                  COALESCE(finished_at, created_at) DESC,
-                  id DESC
-         LIMIT ?{limit_idx}"
-    );
-    let mut stmt = conn.prepare(&list_sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(&query_values), job_from_row)?;
-    let jobs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((jobs, total.max(0) as u64))
+    let filters = list_filter_sql(params);
+    let since = params.since_ms.map(|since| now.saturating_sub(since.max(0)));
+    let (active_states, finished_states): (Vec<JobState>, Vec<JobState>) =
+        states.iter().partition(|state| !state.is_terminal());
+    let mut ids = Vec::new();
+    let mut total = 0;
+    for (finished, wanted) in [(false, active_states), (true, finished_states)] {
+        // Asked for states of the other half only: skip this one.
+        if !states.is_empty() && wanted.is_empty() {
+            continue;
+        }
+        let room = limit.saturating_sub(ids.len() as u32);
+        let (half, count) = list_half(conn, finished, &wanted, since, &filters, room)?;
+        ids.extend(half);
+        total += count;
+    }
+    Ok((jobs_by_ids(conn, &ids)?, total))
+}
+
+/// Rows for `ids`, in that order; ids with no row are skipped.
+fn jobs_by_ids(conn: &Connection, ids: &[JobId]) -> Result<Vec<JobRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let mut stmt = conn.prepare(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id IN ({placeholders})"))?;
+    let mut rows: HashMap<JobId, JobRow> = stmt
+        .query_map(rusqlite::params_from_iter(ids), job_from_row)?
+        .map(|row| row.map(|row| (row.id, row)))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids.iter().filter_map(|id| rows.remove(id)).collect())
 }
 
 pub fn update_job_state(
@@ -2321,6 +2381,61 @@ mod tests {
         let status = query_plan(&conn, &status_jobs_sql());
         assert!(!status.contains("SCAN jobs"), "{status}");
         assert!(status.contains("jobs_finished"), "{status}");
+    }
+
+    /// Each `list` half walks `jobs_finished` in its own order, so a page
+    /// stops after `LIMIT` rows instead of sorting job history.
+    #[test]
+    fn list_pages_walk_the_finished_index_without_sorting() {
+        let conn = open_in_memory().unwrap();
+        let filters = list_filter_sql(&crate::protocol::ListParams {
+            name_contains: Some("x".into()),
+            ..Default::default()
+        });
+        for finished in [false, true] {
+            for (states, since) in [(0, false), (2, true)] {
+                let (count, page) = list_half_sql(finished, states, since, &filters.0);
+                for sql in [count, page] {
+                    let plan = query_plan(&conn, &sql);
+                    assert!(!plan.contains("SCAN jobs"), "{sql}\n{plan}");
+                    assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+                }
+                let (count, _) = list_half_sql(finished, 2, false, "");
+                let plan = query_plan(&conn, &count);
+                assert!(plan.contains("COVERING INDEX jobs_state"), "{count}\n{plan}");
+            }
+        }
+    }
+
+    #[test]
+    fn list_puts_active_jobs_first_and_bounds_only_finished_ones_by_age() {
+        let conn = open_in_memory().unwrap();
+        let job = |name: &str, at| insert_job(&conn, &submit_params(name, 1), at).unwrap();
+        let old_running = job("train-old", 1_000);
+        let queued = job("train-queued", 2_000);
+        let finished_long_ago = job("train-a", 3_000);
+        let finished_recently = job("eval-b", 4_000);
+        update_job_state(&conn, old_running, JobState::Running, None, 1_000).unwrap();
+        update_job_state(&conn, finished_recently, JobState::Failed, None, 90_000).unwrap();
+        update_job_state(&conn, finished_long_ago, JobState::Succeeded, None, 10_000).unwrap();
+        let list = |params: crate::protocol::ListParams, states: &[JobState]| {
+            let (rows, total) = list_jobs(&conn, &params, states, 100_000).unwrap();
+            (rows.iter().map(|row| row.id).collect::<Vec<_>>(), total)
+        };
+        let all = crate::protocol::ListParams::default();
+        assert_eq!(
+            list(all.clone(), &[]),
+            (vec![queued, old_running, finished_recently, finished_long_ago], 4)
+        );
+        // Active jobs are current however long ago they started.
+        let recent = crate::protocol::ListParams { since_ms: Some(30_000), ..all.clone() };
+        assert_eq!(list(recent, &[]), (vec![queued, old_running, finished_recently], 3));
+        // States of one half skip the other; the total counts every match.
+        assert_eq!(list(all.clone(), &[JobState::Failed]), (vec![finished_recently], 1));
+        let one = crate::protocol::ListParams { limit: 1, ..all.clone() };
+        assert_eq!(list(one, &[JobState::Succeeded, JobState::Queued]), (vec![queued], 2));
+        let named = crate::protocol::ListParams { name_contains: Some("TRAIN".into()), ..all };
+        assert_eq!(list(named, &[]), (vec![queued, old_running, finished_long_ago], 3));
     }
 
     #[test]

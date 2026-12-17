@@ -15,9 +15,10 @@ ID=$(mlq submit -q --name step1 -- COMMAND...)  # -q prints only the job ID
 ```
 
 Submission returns a job ID. Report it so the work can be found later.
-`follow` waits for the outcome and exits with its status; pass multiple job IDs,
-comma lists, or ranges (`mlq follow 10-13` or `mlq follow 10,12 --any`) to watch
-a batch. Its default 55-minute timeout exits 124 without stopping the job;
+`follow` waits for the outcome and exits with its status. Given several jobs
+(`mlq follow 10 12`, `10,12`, or `10-13`), it prints each outcome as it lands and
+exits 0 only if all succeeded, else with the first failure's code; `--any` exits
+with the first job to finish, whatever its outcome. Its default 55-minute timeout exits 124 without stopping the job;
 reattach rather than resubmit. It rides out daemon restarts. Exit 200 means
 mlqd stayed unreachable for 5 minutes, not that the job failed: the job may
 still be running, so reattach once mlqd is back.
@@ -62,8 +63,9 @@ Useful submission options:
 
 Inspection and history (all compact and bounded for low token overhead):
 
-- `mlq status`: compact host/GPU summary (RAM, CPU, VRAM, GPU util/power),
-  active runs with inline RAM/CPU/VRAM, queued jobs with counts, collapsed held
+- `mlq status`: the queue, with a host/GPU summary (RAM, CPU, VRAM, GPU
+  util/power) and each running job's RAM/CPU/VRAM where mlqd measures them
+  (`[isolation] scopes = true`), queued jobs with counts, collapsed held
   summary (`--held` or `--all` to expand), and last 5 finished runs (`--recent 0`
   to hide, `-f` for finished-only, `--match TEXT`, `--repo TEXT`).
 - `mlq list` (`ls`): search and filter history beyond `status` (`--failed`,
@@ -79,6 +81,9 @@ Inspection and history (all compact and bounded for low token overhead):
 Control commands accept single IDs, multiple IDs, comma lists, or ranges
 (`mlq release 10-15`, `mlq cancel 10,12 14`, `mlq set-priority 10-15 2`,
 `mlq set-resources 10,11 --vram 0`, `mlq set-resources JOB --memory none`).
+Job IDs are shared by everyone using the machine, so a range can include other
+people's jobs. Use the IDs you submitted, or build the list with
+`mlq list --match NAME --ids`.
 `pause` stops new starts across the queue; running work continues.
 
 For checkpoint-capable commands, `--yield-signal SIGUSR1` opts into yielding.

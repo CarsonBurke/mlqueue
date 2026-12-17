@@ -566,7 +566,7 @@ pub fn main() -> Result<()> {
             jobs,
             full_command,
             json,
-        } => show_jobs(&paths, &expand_job_specs(&jobs), full_command, json),
+        } => show_jobs(&paths, &expand_job_specs(&jobs)?, full_command, json),
         Command::See {
             job,
             tail,
@@ -594,7 +594,7 @@ pub fn main() -> Result<()> {
         }
         Command::Cancel { jobs, force, json } => mutate_jobs(
             &paths,
-            &expand_job_specs(&jobs),
+            &expand_job_specs(&jobs)?,
             |job| Op::Cancel { job, force },
             key,
             json,
@@ -622,11 +622,11 @@ pub fn main() -> Result<()> {
             )
         }
         Command::Hold { jobs, json } => {
-            mutate_jobs(&paths, &expand_job_specs(&jobs), |job| Op::Hold { job }, key, json)
+            mutate_jobs(&paths, &expand_job_specs(&jobs)?, |job| Op::Hold { job }, key, json)
         }
         Command::Release { jobs, json } => mutate_jobs(
             &paths,
-            &expand_job_specs(&jobs),
+            &expand_job_specs(&jobs)?,
             |job| Op::Release { job },
             key,
             json,
@@ -635,7 +635,7 @@ pub fn main() -> Result<()> {
         Command::Unpause { json } => mutate_pause(&paths, Op::Unpause, key, json),
         Command::Retry { jobs, json } => mutate_jobs(
             &paths,
-            &expand_job_specs(&jobs),
+            &expand_job_specs(&jobs)?,
             |job| Op::Retry { job },
             key,
             json,
@@ -677,7 +677,7 @@ pub fn main() -> Result<()> {
             };
             mutate_jobs(
                 &paths,
-                &expand_job_specs(&jobs),
+                &expand_job_specs(&jobs)?,
                 |job| Op::SetResources { job, resources },
                 key,
                 json,
@@ -803,6 +803,13 @@ pub fn main() -> Result<()> {
     }
 }
 
+fn daemon_unreachable(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ClientError>(),
+        Some(ClientError::Unavailable { .. })
+    )
+}
+
 fn send(paths: &Paths, op: Op, key: Option<String>) -> Result<Reply> {
     match client::request(paths, op, key) {
         Ok(reply) => Ok(reply),
@@ -864,7 +871,7 @@ fn mutate_jobs(
     }
     let mut updated = Vec::new();
     let mut failures = 0usize;
-    for &id in jobs {
+    for (index, &id) in jobs.iter().enumerate() {
         let op = build_op(id);
         let item_key = format!("{key}:{id}");
         match send(paths, op.clone(), Some(item_key)) {
@@ -878,6 +885,17 @@ fn mutate_jobs(
             Ok(_) => {
                 eprintln!("error: job {id}: {}", client::unexpected("job"));
                 failures += 1;
+            }
+            // Every later request would wait out the same retries.
+            Err(err) if daemon_unreachable(&err) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&updated)?);
+                }
+                bail!(
+                    "{err:#}\nstopped at job {id}: {} of {} jobs not updated",
+                    jobs.len() - index,
+                    jobs.len()
+                );
             }
             Err(err) => {
                 eprintln!("error: job {id}: {err:#}");
@@ -1217,7 +1235,8 @@ fn status(paths: &Paths, args: StatusArgs) -> Result<()> {
     };
     let mut contexts = ContextCache::default();
     loop {
-        if args.finished {
+        // `--json` keeps the `StatusView` shape scripts already parse.
+        if args.finished && !args.json {
             let list_params = ListParams {
                 states: vec!["finished".into()],
                 name_contains: args.name_match.clone(),
@@ -1231,30 +1250,20 @@ fn status(paths: &Paths, args: StatusArgs) -> Result<()> {
                         .unwrap_or(STATUS_FINISHED_DEFAULT_LIMIT)
                         .clamp(1, 500) as u32
                 },
-                compact: !args.json,
+                compact: true,
             };
             match client::request(paths, Op::List(list_params), None) {
                 Ok(Reply::Jobs { mut jobs, total }) => {
                     contexts.enrich_jobs(&mut jobs);
-                    if args.json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "jobs": jobs,
-                                "total": total,
-                            }))?
-                        );
-                    } else {
-                        if args.watch {
-                            print!("\x1b[2J\x1b[H");
-                        }
-                        let refs: Vec<&JobView> = jobs.iter().collect();
-                        print!(
-                            "{}",
-                            cli_view::render_finished_only(&refs, Some(total), &opts, now_ms())
-                        );
-                        std::io::stdout().flush()?;
+                    if args.watch {
+                        print!("\x1b[2J\x1b[H");
                     }
+                    let refs: Vec<&JobView> = jobs.iter().collect();
+                    print!(
+                        "{}",
+                        cli_view::render_finished_only(&refs, Some(total), &opts, now_ms())
+                    );
+                    std::io::stdout().flush()?;
                     if !args.watch {
                         return Ok(());
                     }
@@ -1357,6 +1366,13 @@ fn list_jobs(paths: &Paths, args: ListArgs) -> Result<()> {
         for job in &jobs {
             println!("{}", job.id);
         }
+        // IDs feed control commands: a silently partial list is a hazard.
+        if total > jobs.len() as u64 {
+            eprintln!(
+                "[mlq] {} of {total} matching jobs listed; raise -n to include the rest",
+                jobs.len()
+            );
+        }
     } else if args.json {
         println!(
             "{}",
@@ -1393,6 +1409,7 @@ fn show_jobs(paths: &Paths, job_ids: &[JobId], full_command: bool, json: bool) -
     let now = now_ms();
     for &id in job_ids {
         match send(paths, Op::Show { job: id }, None) {
+            Err(err) if daemon_unreachable(&err) => return Err(err),
             Ok(Reply::Job { mut job }) => {
                 contexts.enrich(&mut job);
                 if json {
@@ -1788,6 +1805,7 @@ fn see(
             None,
             SEE_MAX_BYTES,
             Some(&format!("mlq logs {}", job.id)),
+            true,
             &out,
         )?;
     }
@@ -1798,6 +1816,7 @@ fn see(
         None,
         SEE_MAX_BYTES,
         Some(&format!("mlq logs {} --stderr", job.id)),
+        true,
         &out,
     )?;
 
@@ -1813,6 +1832,9 @@ fn see(
     Ok(())
 }
 
+/// One log stream under a header. `terminal` renders what a terminal shows
+/// (see [`cli_view::terminal_view`]) for summaries; raw bytes otherwise.
+#[allow(clippy::too_many_arguments)]
 fn print_log_section(
     path: &std::path::Path,
     stream: &str,
@@ -1820,62 +1842,54 @@ fn print_log_section(
     head: Option<usize>,
     max_bytes: usize,
     full_hint: Option<&str>,
+    terminal: bool,
     stdout: &std::io::Stdout,
 ) -> Result<bool> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let meta = std::fs::metadata(path)?;
-    if meta.len() == 0 {
+    if std::fs::metadata(path).map_or(true, |meta| meta.len() == 0) {
         return Ok(false);
     }
     let mut lock = stdout.lock();
-    if let Some(lines) = tail {
-        let slice = cli_view::tail_file_lines(path, lines, max_bytes)?;
-        if slice.bytes.is_empty() {
-            return Ok(false);
-        }
-        writeln!(lock)?;
-        writeln!(lock, "{}", slice.header(stream, full_hint))?;
-        lock.write_all(&slice.bytes)?;
-        if !slice.bytes.ends_with(b"\n") {
+    let slice = match (tail, head) {
+        (Some(lines), _) => cli_view::tail_file_lines(path, lines, max_bytes)?,
+        (None, Some(lines)) => cli_view::head_file_lines(path, lines, max_bytes)?,
+        (None, None) => {
             writeln!(lock)?;
+            writeln!(lock, "--- {stream} ---")?;
+            let mut file = std::fs::File::open(path)?;
+            let mut offset = 0u64;
+            copy_log_snapshot(&mut file, &mut offset, &mut lock)?;
+            return Ok(true);
         }
-        lock.flush()?;
-        return Ok(true);
-    }
-    if let Some(lines) = head {
-        let slice = cli_view::head_file_lines(path, lines, max_bytes)?;
-        if slice.bytes.is_empty() {
-            return Ok(false);
-        }
-        let noun = if slice.shown_lines == 1 { "line" } else { "lines" };
-        writeln!(lock)?;
-        if slice.byte_capped {
-            writeln!(
-                lock,
-                "--- {stream} (first {} of {}) ---",
-                crate::resources::format_bytes(slice.bytes.len() as u64),
-                crate::resources::format_bytes(slice.total_bytes)
-            )?;
-        } else if slice.truncated {
-            writeln!(lock, "--- {stream} (first {} {noun}) ---", slice.shown_lines)?;
-        } else {
-            writeln!(lock, "--- {stream} ({} {noun}) ---", slice.shown_lines)?;
-        }
-        lock.write_all(&slice.bytes)?;
-        if !slice.bytes.ends_with(b"\n") {
-            writeln!(lock)?;
-        }
-        lock.flush()?;
-        return Ok(true);
+    };
+    if slice.bytes.is_empty() {
+        return Ok(false);
     }
     writeln!(lock)?;
-    writeln!(lock, "--- {stream} ---")?;
-    let mut file = std::fs::File::open(path)?;
-    let mut offset = 0u64;
-    copy_log_snapshot(&mut file, &mut offset, &mut lock)?;
+    writeln!(lock, "{}", slice.header(stream, full_hint))?;
+    let bytes = if terminal {
+        cli_view::terminal_view(&slice.bytes, cli_view::SEE_LINE_MAX_BYTES)
+    } else {
+        slice.bytes
+    };
+    lock.write_all(&bytes)?;
+    if !bytes.ends_with(b"\n") {
+        writeln!(lock)?;
+    }
+    lock.flush()?;
     Ok(true)
+}
+
+/// Raw `logs -n`/`--head` output stays clean for pipes; say on stderr when
+/// the byte bound, not the line count, ended it.
+fn note_byte_cap(slice: &cli_view::FileSlice) {
+    if slice.byte_capped {
+        let end = if slice.from_start { "first" } else { "last" };
+        eprintln!(
+            "[mlq] showed only the {end} {} of {}; use --path for the whole file",
+            cli_view::fmt_size(slice.bytes.len() as u64),
+            cli_view::fmt_size(slice.total_bytes)
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1924,6 +1938,7 @@ fn logs(
             head,
             LOGS_BOUNDED_MAX_BYTES,
             Some(&format!("mlq logs {job}{attempt_flag}")),
+            false,
             &stdout,
         )?;
         printed |= print_log_section(
@@ -1933,6 +1948,7 @@ fn logs(
             head,
             LOGS_BOUNDED_MAX_BYTES,
             Some(&format!("mlq logs {job}{attempt_flag} --stderr")),
+            false,
             &stdout,
         )?;
         if !printed && tail != Some(0) && head != Some(0) {
@@ -1949,6 +1965,7 @@ fn logs(
             let mut lock = stdout.lock();
             lock.write_all(&slice.bytes)?;
             lock.flush()?;
+            note_byte_cap(&slice);
         }
         return Ok(());
     }
@@ -1962,6 +1979,7 @@ fn logs(
             let mut lock = stdout.lock();
             lock.write_all(&slice.bytes)?;
             lock.flush()?;
+            note_byte_cap(&slice);
             offset = slice.end_offset;
         }
         if !follow {
@@ -2439,6 +2457,7 @@ mod tests {
             subdirectory: "tests/gpu".into(),
         });
         let view = StatusView {
+            telemetry: None,
             controller: None,
             jobs: vec![job.clone()],
             active_leases: 1,
@@ -2630,6 +2649,7 @@ mod tests {
             delivered: false,
         });
         let view = StatusView {
+            telemetry: None,
             controller: None,
             jobs: vec![job],
             active_leases: 1,
@@ -2801,6 +2821,7 @@ mod tests {
     #[test]
     fn status_announces_operator_pause() {
         let view = StatusView {
+            telemetry: None,
             controller: None,
             jobs: vec![],
             active_leases: 0,
@@ -2817,6 +2838,7 @@ mod tests {
     #[test]
     fn controlled_status_with_only_auto_leases_has_no_effective_limit() {
         let view = StatusView {
+            telemetry: None,
             controller: None,
             jobs: vec![],
             active_leases: 4,
@@ -2836,6 +2858,21 @@ mod tests {
     #[test]
     fn status_shows_inline_ram_growth_cpu_and_gpu_metrics() {
         let gib = 1u64 << 30;
+        let metrics = |job, resident, cpu_used_millis, vram_used| crate::protocol::LiveJobMetrics {
+            job,
+            resident,
+            cpu_used_millis,
+            cpu_granted_millis: 4_000,
+            vram_used,
+        };
+        let charge = |job, memory, resident, vram, ramping| crate::protocol::JobCharge {
+            job,
+            memory,
+            resident,
+            cpu_millis: 4_000,
+            vram,
+            ramping,
+        };
         let view = StatusView {
             controller: Some(crate::protocol::ControllerView {
                 mem_available: 24 * gib,
@@ -2846,32 +2883,25 @@ mod tests {
                 cpu_granted_millis: 8_000,
                 cpu_grant_cap_millis: 48_000,
                 vram_free: Some(29 * gib),
+                charges: vec![
+                    charge(23101, 8 * gib, 2 * gib, 3 * gib, false),
+                    charge(23102, gib, gib, 0, true),
+                ],
+                at: 59_000,
+                ..Default::default()
+            }),
+            telemetry: Some(crate::protocol::TelemetryView {
+                at: 59_000,
+                mem_available: 24 * gib,
+                mem_total: 64 * gib,
+                vram_free: Some(29 * gib),
                 vram_total: Some(32 * gib),
                 gpu_util_pct: Some(64),
                 gpu_power_w: Some(210),
-                live_jobs: vec![
-                    crate::protocol::LiveJobMetrics {
-                        job: 23101,
-                        resident: 2 * gib,
-                        memory_charge: 8 * gib,
-                        cpu_millis: 1_500,
-                        cpu_granted_millis: 4_000,
-                        vram_used: Some(3 * gib),
-                        vram_charge: 3 * gib,
-                        ramping: false,
-                    },
-                    crate::protocol::LiveJobMetrics {
-                        job: 23102,
-                        resident: gib,
-                        memory_charge: gib,
-                        cpu_millis: 4_000,
-                        cpu_granted_millis: 4_000,
-                        vram_used: Some(0),
-                        vram_charge: 0,
-                        ramping: true,
-                    },
+                jobs: vec![
+                    metrics(23101, 2 * gib, Some(1_500), Some(3 * gib)),
+                    metrics(23102, gib, None, Some(0)),
                 ],
-                ..Default::default()
             }),
             jobs: vec![
                 status_job(23101, "running", None),
@@ -2885,12 +2915,54 @@ mod tests {
             paused: false,
         };
         let shown = cli_view::render_status(&view, &StatusOptions::default(), 60_000);
-        assert!(shown.contains("VRAM 29.0G/32.0G free | util 64% | 210W"), "{shown}");
+        assert!(shown.contains("VRAM 29.0G/32.0G free | util 64% | 210W\n"), "{shown}");
         assert!(shown.contains("2.0G/8.0G"), "{shown}");
-        assert!(shown.contains("1.50/4"), "{shown}");
+        assert!(shown.contains("1.50/4"), "used of granted: {shown}");
+        assert!(shown.contains("-/4"), "no rate yet: {shown}");
         assert!(shown.contains("3.0G"), "{shown}");
         assert!(shown.contains("ramping"), "{shown}");
-        assert!(!shown.contains("held for growth:"), "{shown}");
+        assert!(!shown.contains("as of"), "fresh readings: {shown}");
+    }
+
+    /// Count mode has no controller, but scopes still measure: the host,
+    /// the card and each job's use are shown, and old readings say so.
+    #[test]
+    fn count_mode_status_shows_telemetry_and_marks_it_stale() {
+        let gib = 1u64 << 30;
+        let mut view = StatusView {
+            controller: None,
+            telemetry: Some(crate::protocol::TelemetryView {
+                at: 30_000,
+                mem_available: 24 * gib,
+                mem_total: 64 * gib,
+                vram_free: Some(20 * gib),
+                vram_total: Some(32 * gib),
+                jobs: vec![crate::protocol::LiveJobMetrics {
+                    job: 23101,
+                    resident: 2 * gib,
+                    cpu_used_millis: Some(2_000),
+                    cpu_granted_millis: 0,
+                    vram_used: Some(5 * gib),
+                }],
+                ..Default::default()
+            }),
+            jobs: vec![status_job(23101, "running", None)],
+            active_leases: 1,
+            effective_limit: Some(1),
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 31_000);
+        assert!(shown.contains("host:  RAM 24.0G avail of 64.0G\n"), "{shown}");
+        assert!(shown.contains("gpu:   VRAM 20.0G/32.0G free\n"), "{shown}");
+        assert!(shown.contains("5.0G"), "{shown}");
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 90_000);
+        assert!(shown.contains("avail of 64.0G (as of 1m ago)"), "{shown}");
+        view.telemetry = None;
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 31_000);
+        assert!(!shown.contains("host:"), "{shown}");
     }
 
     #[test]
@@ -2898,6 +2970,7 @@ mod tests {
         let gib = 1u64 << 30;
         let short = |job, need, confirmed| crate::controller::VramShort { job, need, drained: 21 * gib, confirmed };
         let view = StatusView {
+            telemetry: None,
             controller: Some(crate::protocol::ControllerView {
                 vram_never_fits: vec![short(23088, 22 * gib, true), short(23090, 24 * gib, false)],
                 ..Default::default()
@@ -2924,6 +2997,7 @@ mod tests {
     #[test]
     fn status_names_a_job_thrashing_at_its_own_cap() {
         let view = StatusView {
+            telemetry: None,
             controller: Some(crate::protocol::ControllerView {
                 at_memory_cap: vec![(23035, 9100)],
                 ..Default::default()
@@ -2982,6 +3056,7 @@ mod tests {
         let mut job = status_job(42, "running", None);
         job.cancel_requested = Some(true);
         let view = StatusView {
+            telemetry: None,
             controller: None,
             jobs: vec![job],
             active_leases: 1,
@@ -3009,6 +3084,7 @@ mod tests {
             status_job(200 + index, "succeeded", Some(finished_at))
         }));
         let view = StatusView {
+            telemetry: None,
             controller: None,
             jobs,
             active_leases: 1,
@@ -3073,6 +3149,7 @@ mod tests {
     fn status_finished_only_empty_when_no_history() {
         let empty = StatusView {
             controller: None,
+            telemetry: None,
             jobs: vec![],
             active_leases: 0,
             effective_limit: None,
@@ -3092,6 +3169,7 @@ mod tests {
 
         let live_only = StatusView {
             controller: None,
+            telemetry: None,
             jobs: vec![status_job(1, "running", None)],
             active_leases: 1,
             effective_limit: Some(1),
@@ -3107,6 +3185,7 @@ mod tests {
 
         let history = StatusView {
             controller: None,
+            telemetry: None,
             jobs: vec![status_job(9, "succeeded", Some(100))],
             active_leases: 0,
             effective_limit: None,

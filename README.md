@@ -23,7 +23,7 @@ terminal. For an existing installation, see [Upgrade](#upgrade).
 
 ```bash
 mlq submit --name train -- python train.py
-mlq status                       # compact queue, host/GPU headroom, and recent runs
+mlq status                       # queue, recent runs, and measured host/GPU use
 mlq list --failed -n 10          # query history (--match, --repo, --since, --ids)
 mlq see 42                       # job details + bounded stdout and stderr tails
 mlq logs 42 -n 50 --follow       # tail and stream stdout (--stderr, --both, --path)
@@ -42,7 +42,9 @@ with `--timeout 4h`. Jobs keep running while `mlqd` restarts, and `follow`
 reconnects and resumes without losing or repeating events. If the daemon stays
 unreachable for 5 minutes (`--reconnect-timeout`), including when `follow`
 starts, `follow` exits 200, which
-means "daemon gone", not "job failed". Use `show 42 --json` for attempt
+means "daemon gone", not "job failed". Following several jobs exits 0 only
+if every one succeeded, otherwise with the first failure's code; with `--any`,
+with the first finisher's. Use `show 42 --json` for attempt
 history or `subscribe` for streaming queue snapshots.
 
 ## Scheduling

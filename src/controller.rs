@@ -91,10 +91,6 @@ pub struct Host {
     pub slice_room: Option<u64>,
     /// Free VRAM per the latest probe, if a probe is configured and fresh.
     pub vram_free: Option<u64>,
-    /// GPU compute utilization percentage (0..=100), averaged across cards.
-    pub gpu_util_pct: Option<u32>,
-    /// Total GPU power draw in watts, rounded.
-    pub gpu_power_w: Option<u32>,
     /// A probe is configured. When it is but `vram_free` is `None`, the
     /// reading is stale and jobs that need VRAM wait.
     pub vram_probed: bool,

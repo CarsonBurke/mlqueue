@@ -22,7 +22,10 @@ pub const STATUS_RECENT_DEFAULT_LIMIT: usize = 5;
 pub const SHOW_COMMAND_LIMIT: usize = 240;
 pub const SEE_STDOUT_TAIL_DEFAULT: usize = 40;
 pub const SEE_STDERR_TAIL_DEFAULT: usize = 30;
-pub const SEE_MAX_BYTES: usize = 64 * 1024;
+/// Per stream: `see` is a glance, and agents pay for every byte of it.
+pub const SEE_MAX_BYTES: usize = 16 * 1024;
+/// Longest line `see` prints; the rest is elided with its size.
+pub const SEE_LINE_MAX_BYTES: usize = 1_000;
 pub const LOGS_BOUNDED_MAX_BYTES: usize = 256 * 1024;
 
 const MAX_RANGE_EXPANSION: usize = 1_000;
@@ -88,14 +91,17 @@ impl FromStr for JobSpec {
     }
 }
 
-pub fn expand_job_specs(specs: &[JobSpec]) -> Vec<JobId> {
-    let mut all = Vec::new();
-    for spec in specs {
-        all.extend_from_slice(&spec.0);
+/// All IDs across specs, de-duplicated in order. Refuses more than the
+/// per-spec bound in total rather than silently dropping the excess.
+pub fn expand_job_specs(specs: &[JobSpec]) -> anyhow::Result<Vec<JobId>> {
+    let ids = dedup_preserve_order(specs.iter().flat_map(|spec| spec.0.iter().copied()).collect());
+    if ids.len() > MAX_RANGE_EXPANSION {
+        anyhow::bail!(
+            "{} job IDs given; at most {MAX_RANGE_EXPANSION} per command",
+            ids.len()
+        );
     }
-    let mut deduped = dedup_preserve_order(all);
-    deduped.truncate(MAX_RANGE_EXPANSION);
-    deduped
+    Ok(ids)
 }
 
 fn dedup_preserve_order(ids: Vec<JobId>) -> Vec<JobId> {
@@ -167,19 +173,24 @@ pub fn fmt_ago(ts_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// A table cell: at most `max` characters, with control characters (escape
+/// sequences, newlines) blanked so a job name cannot restyle or split rows.
 pub fn truncate(text: &str, max: usize) -> String {
+    let clean = |c: char| if c.is_control() { ' ' } else { c };
     if text.chars().count() <= max {
-        text.to_string()
+        text.chars().map(clean).collect()
     } else {
-        let cut: String = text.chars().take(max.saturating_sub(1)).collect();
-        format!("{cut}…")
+        let mut cut: String = text.chars().take(max.saturating_sub(1)).map(clean).collect();
+        cut.push('…');
+        cut
     }
 }
 
 pub fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|arg| {
-            if arg.is_empty() || arg.contains(|c: char| c.is_whitespace() || "'\"$`\\".contains(c))
+            if arg.is_empty()
+                || arg.contains(|c: char| c.is_whitespace() || c.is_control() || "'\"$`\\".contains(c))
             {
                 format!("{arg:?}")
             } else {
@@ -462,10 +473,12 @@ pub fn job_matches_filters(
     if let Some(needle) = repo_match.filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();
         let cwd_ok = job.cwd.to_ascii_lowercase().contains(&lower);
-        let ctx_ok = job
-            .context
-            .as_ref()
-            .is_some_and(|c| c.label().to_ascii_lowercase().contains(&lower));
+        // The same raw fields the daemon's `list` filter matches.
+        let ctx_ok = job.context.as_ref().is_some_and(|c| {
+            [&c.repository, &c.worktree, &c.subdirectory]
+                .iter()
+                .any(|field| field.to_ascii_lowercase().contains(&lower))
+        });
         if !cwd_ok && !ctx_ok {
             return false;
         }
@@ -641,6 +654,7 @@ pub fn render_status(view: &StatusView, opts: &StatusOptions, now_ms: i64) -> St
     writeln!(out).unwrap();
 
     // Lines 2-3: host + GPU summary (bounded width, never clips).
+    let telemetry = view.telemetry.as_ref();
     if let Some(c) = &view.controller {
         let cpus = if c.cpu_grant_cap_millis == 0 {
             format!(
@@ -664,30 +678,42 @@ pub fn render_status(view: &StatusView, opts: &StatusOptions, now_ms: i64) -> St
         };
         writeln!(
             out,
-            "host:  RAM {} head ({} avail, {} rsv) | CPU {cpus}{win}",
+            "host:  RAM {} head ({} avail, {} rsv) | CPU {cpus}{win}{}",
             format_bytes(c.memory_headroom.max(0) as u64),
             format_bytes(c.mem_available),
             format_bytes(c.memory_reserve),
+            stale_note(c.at, now_ms),
         )
         .unwrap();
-
-        if let Some(free) = c.vram_free {
-            let vram = match c.vram_total {
-                Some(total) if total > 0 => {
-                    format!("{}/{} free", format_bytes(free), format_bytes(total))
-                }
-                _ => format!("{} free", format_bytes(free)),
-            };
-            let mut gpu_parts = vec![format!("VRAM {vram}")];
-            if let Some(util) = c.gpu_util_pct {
-                gpu_parts.push(format!("util {util}%"));
+    } else if let Some(t) = telemetry {
+        writeln!(
+            out,
+            "host:  RAM {} avail of {}{}",
+            format_bytes(t.mem_available),
+            format_bytes(t.mem_total),
+            stale_note(t.at, now_ms),
+        )
+        .unwrap();
+    }
+    if let Some(t) = telemetry
+        && let Some(free) = t.vram_free
+    {
+        let vram = match t.vram_total {
+            Some(total) if total > 0 => {
+                format!("{}/{} free", format_bytes(free), format_bytes(total))
             }
-            if let Some(watts) = c.gpu_power_w {
-                gpu_parts.push(format!("{watts}W"));
-            }
-            writeln!(out, "gpu:   {}", gpu_parts.join(" | ")).unwrap();
+            _ => format!("{} free", format_bytes(free)),
+        };
+        let mut gpu_parts = vec![format!("VRAM {vram}")];
+        if let Some(util) = t.gpu_util_pct {
+            gpu_parts.push(format!("util {util}%"));
         }
-
+        if let Some(watts) = t.gpu_power_w {
+            gpu_parts.push(format!("{watts}W"));
+        }
+        writeln!(out, "gpu:   {}{}", gpu_parts.join(" | "), stale_note(t.at, now_ms)).unwrap();
+    }
+    if let Some(c) = &view.controller {
         if let Some(gate) = &c.gate {
             writeln!(out, "gate:  holding starts: {gate}").unwrap();
         }
@@ -729,41 +755,11 @@ pub fn render_status(view: &StatusView, opts: &StatusOptions, now_ms: i64) -> St
         writeln!(out, "protected: job {} ({frontier}{detail})", res.protected_job).unwrap();
     }
 
-    // Build live-metrics lookup keyed by job ID (live_jobs preferred, memory_charges fallback).
-    let live_map: HashMap<JobId, LiveJobMetrics> = view
-        .controller
-        .as_ref()
-        .map(|c| {
-            let mut map: HashMap<JobId, LiveJobMetrics> = c
-                .memory_charges
-                .iter()
-                .map(|m| {
-                    (
-                        m.job,
-                        LiveJobMetrics {
-                            job: m.job,
-                            resident: m.resident,
-                            memory_charge: m.charge,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect();
-            for m in &c.live_jobs {
-                map.insert(m.job, *m);
-            }
-            map
-        })
-        .unwrap_or_default();
-
-    let has_vram = view
-        .controller
-        .as_ref()
-        .is_some_and(|c| c.vram_free.is_some());
-    let has_live_cpu = view
-        .controller
-        .as_ref()
-        .is_some_and(|c| !c.live_jobs.is_empty());
+    let live_map = job_metrics(view);
+    let has_vram = telemetry.is_some_and(|t| t.vram_free.is_some());
+    let has_live_cpu = live_map
+        .values()
+        .any(|m| m.cpu_used.is_some() || m.cpu_granted > 0);
 
     // RUNNING / LIVE section
     if !live.is_empty() {
@@ -771,8 +767,8 @@ pub fn render_status(view: &StatusView, opts: &StatusOptions, now_ms: i64) -> St
         let all_running = live.iter().all(|j| j.state == "running");
         let label = if all_running { "RUNNING" } else { "LIVE" };
         writeln!(out, "{label} ({})", live.len()).unwrap();
-        let show_resources = view.controller.is_some() && !live_map.is_empty();
-        let show_vram_col = show_resources && has_live_cpu && has_vram;
+        let show_resources = !live_map.is_empty();
+        let show_vram_col = show_resources && has_vram;
         let notes: Vec<String> = live
             .iter()
             .map(|job| running_note(job, live_map.get(&job.id), opts.verbose))
@@ -822,18 +818,12 @@ pub fn render_status(view: &StatusView, opts: &StatusOptions, now_ms: i64) -> St
                     };
                     row.push(ram);
                     if has_live_cpu {
-                        let cpu = if m.cpu_granted_millis > 0
-                            && m.cpu_millis != m.cpu_granted_millis
-                        {
-                            format!(
-                                "{}/{}",
-                                format_cpus(m.cpu_millis),
-                                format_cpus(m.cpu_granted_millis)
-                            )
-                        } else if m.cpu_millis > 0 {
-                            format_cpus(m.cpu_millis)
+                        // Used now of its grant.
+                        let used = m.cpu_used.map_or_else(|| "-".into(), format_cpus);
+                        let cpu = if m.cpu_granted > 0 {
+                            format!("{used}/{}", format_cpus(m.cpu_granted))
                         } else {
-                            "-".into()
+                            used
                         };
                         row.push(cpu);
                     }
@@ -1103,7 +1093,63 @@ fn write_finished_table(
     write_table(out, &headers, &rows);
 }
 
-fn running_note(job: &JobView, metrics: Option<&LiveJobMetrics>, verbose: bool) -> String {
+/// One running job's readings and, under controlled admission, its charges.
+#[derive(Debug, Clone, Copy, Default)]
+struct JobMetrics {
+    resident: u64,
+    memory_charge: u64,
+    cpu_used: Option<u32>,
+    cpu_granted: u32,
+    vram_used: Option<u64>,
+    vram_charge: u64,
+    ramping: bool,
+}
+
+/// Telemetry per running job, with the controller's charges laid over it.
+fn job_metrics(view: &StatusView) -> HashMap<JobId, JobMetrics> {
+    let mut map: HashMap<JobId, JobMetrics> = view
+        .telemetry
+        .iter()
+        .flat_map(|t| &t.jobs)
+        .map(|m: &LiveJobMetrics| {
+            (
+                m.job,
+                JobMetrics {
+                    resident: m.resident,
+                    cpu_used: m.cpu_used_millis,
+                    cpu_granted: m.cpu_granted_millis,
+                    vram_used: m.vram_used,
+                    ..JobMetrics::default()
+                },
+            )
+        })
+        .collect();
+    for charge in view.controller.iter().flat_map(|c| &c.charges) {
+        let entry = map.entry(charge.job).or_insert_with(|| JobMetrics {
+            resident: charge.resident,
+            ..JobMetrics::default()
+        });
+        entry.memory_charge = charge.memory;
+        entry.vram_charge = charge.vram;
+        entry.ramping = charge.ramping;
+    }
+    map
+}
+
+/// Readings older than this say how old they are: passes stop while the
+/// queue is paused or admission is blocked.
+const STALE_READING_MS: i64 = 15_000;
+
+fn stale_note(at: i64, now_ms: i64) -> String {
+    // 0: a daemon that doesn't stamp its readings.
+    if at > 0 && now_ms.saturating_sub(at) > STALE_READING_MS {
+        format!(" (as of {})", fmt_ago(at, now_ms))
+    } else {
+        String::new()
+    }
+}
+
+fn running_note(job: &JobView, metrics: Option<&JobMetrics>, verbose: bool) -> String {
     let mut parts = Vec::new();
     if job.state != "running" {
         parts.push(job.state.clone());
@@ -1278,7 +1324,7 @@ pub fn render_job_detail(job: &JobView, full_command: bool, now_ms: i64) -> Stri
     writeln!(
         out,
         "job {} [{}] — {}{state_detail}{runtime_tag}",
-        job.id, job.name, job.state
+        job.id, truncate(&job.name, 200), job.state
     )
     .unwrap();
 
@@ -1588,6 +1634,8 @@ pub struct FileSlice {
     pub total_bytes: u64,
     /// File offset at the end of the snapshot (used to resume `--follow`).
     pub end_offset: u64,
+    /// Read from the start of the file (`head_file_lines`), not the end.
+    pub from_start: bool,
 }
 
 impl FileSlice {
@@ -1600,20 +1648,21 @@ impl FileSlice {
                 noun(self.shown_lines)
             );
         }
+        let end = if self.from_start { "first" } else { "last" };
         let scope = if self.byte_capped {
             format!(
-                "last {} of {}",
-                format_bytes(self.bytes.len() as u64),
-                format_bytes(self.total_bytes)
+                "{end} {} of {}",
+                fmt_size(self.bytes.len() as u64),
+                fmt_size(self.total_bytes)
             )
         } else {
             match self.total_lines {
-                Some(total) => format!("last {} of {total} lines", self.shown_lines),
+                Some(total) => format!("{end} {} of {total} lines", self.shown_lines),
                 None => format!(
-                    "last {} {} of {}",
+                    "{end} {} {} of {}",
                     self.shown_lines,
                     noun(self.shown_lines),
-                    format_bytes(self.total_bytes)
+                    fmt_size(self.total_bytes)
                 ),
             }
         };
@@ -1642,6 +1691,7 @@ pub fn tail_file_lines(path: &Path, max_lines: usize, max_bytes: usize) -> io::R
             total_lines: (total_bytes == 0).then_some(0),
             total_bytes,
             end_offset: total_bytes,
+            from_start: false,
         });
     }
 
@@ -1706,6 +1756,7 @@ pub fn tail_file_lines(path: &Path, max_lines: usize, max_bytes: usize) -> io::R
         total_lines,
         total_bytes,
         end_offset: total_bytes,
+        from_start: false,
     })
 }
 
@@ -1723,6 +1774,7 @@ pub fn head_file_lines(path: &Path, max_lines: usize, max_bytes: usize) -> io::R
             total_lines: (total_bytes == 0).then_some(0),
             total_bytes,
             end_offset: 0,
+            from_start: true,
         });
     }
     let mut reader = BufReader::new(file.take(max_bytes as u64));
@@ -1749,7 +1801,74 @@ pub fn head_file_lines(path: &Path, max_lines: usize, max_bytes: usize) -> io::R
         total_lines: (!truncated).then_some(shown_lines),
         total_bytes,
         end_offset,
+        from_start: true,
     })
+}
+
+/// What a terminal would show: within each line only the text after the last
+/// carriage return survives, so a progress bar's thousands of `\r` frames
+/// become its final frame. Lines past `max_line` bytes are cut at a UTF-8
+/// boundary and their elided size noted.
+pub fn terminal_view(bytes: &[u8], max_line: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len().min(64 * 1024));
+    let mut lines = bytes.split(|&b| b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        let last = lines.peek().is_none();
+        if last && line.is_empty() {
+            break;
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let visible = match line.iter().rposition(|&b| b == b'\r') {
+            Some(cr) => &line[cr + 1..],
+            None => line,
+        };
+        if visible.len() > max_line {
+            let mut cut = max_line;
+            while cut > 0 && visible[cut] & 0xC0 == 0x80 {
+                cut -= 1;
+            }
+            out.extend_from_slice(&visible[..cut]);
+            let _ = write!(
+                VecWriter(&mut out),
+                "… [+{}]",
+                fmt_size((visible.len() - cut) as u64)
+            );
+        } else {
+            out.extend_from_slice(visible);
+        }
+        if !last {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// Log-sized byte counts: `512 B`, `16 KiB`, `3.2 MiB`, `1.5 GiB`.
+pub fn fmt_size(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 && value.fract() >= 0.05 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
+struct VecWriter<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for VecWriter<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
 }
 
 fn count_lines(bytes: &[u8]) -> usize {
@@ -1790,6 +1909,18 @@ fn count_file_lines(file: &mut File) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_view_keeps_the_last_progress_frame_and_bounds_lines() {
+        let progress = b"start\n 10%\r 50%\r100%\ndone\r\n";
+        assert_eq!(terminal_view(progress, 100), b"start\n100%\ndone\n");
+        assert_eq!(terminal_view(b"no newline\rtail", 100), b"tail");
+        let long = "é".repeat(10);
+        let cut = terminal_view(long.as_bytes(), 5);
+        let text = String::from_utf8(cut).unwrap();
+        assert!(text.starts_with("éé…"), "{text}");
+        assert!(text.contains("[+16 B]"), "{text}");
+    }
 
     #[test]
     fn job_spec_parses_single_lists_and_ranges() {
