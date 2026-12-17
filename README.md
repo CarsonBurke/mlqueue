@@ -155,7 +155,7 @@ daemon already migrated the database, and `status` reports the outcome. The
 binaries the last update replaced stay in
 `~/.local/state/mlqueue/updates/previous/`.
 
-Staging needs a release that has `mlq daemon update` (after v0.3.0), the
+Staging needs a release that has `mlq daemon update` (v0.4.0 or later), the
 service from `mlq daemon install`, and an installed v0.3.0 or later, whose
 `mlq subscribe` the watcher uses.
 Otherwise, wait for the queue to empty and run:
@@ -167,9 +167,8 @@ systemctl --user start mlqd
 ```
 
 Without systemd, stop and restart the foreground daemon around installation.
-v0.3.0 uses protocol 8 and schema 10. Resource admission keeps protocol 8 and
-migrates to schema 11, so the previous daemon cannot open the database
-afterwards. Back up the state directory before
+v0.4.0 keeps protocol 8 and migrates the database from schema 10 to 11, so
+v0.3.0's daemon cannot open it afterwards. Back up the state directory before
 upgrading if you need to roll back. `mlq daemon update` replaces the Python
 `contrib/mlq-update` script and takes over its systemd units; delete
 `~/.local/bin/mlq-update` if you installed it.
