@@ -173,6 +173,12 @@ pub fn fmt_ago(ts_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// Free text from jobs on one line, with control characters blanked so it
+/// cannot restyle the terminal or forge lines.
+pub fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 /// A table cell: at most `max` characters, with control characters (escape
 /// sequences, newlines) blanked so a job name cannot restyle or split rows.
 pub fn truncate(text: &str, max: usize) -> String {
@@ -1313,7 +1319,7 @@ pub fn render_job_detail(job: &JobView, full_command: bool, now_ms: i64) -> Stri
 
     // Header line: id, name, state, reason, elapsed/duration.
     let state_detail = match &job.state_reason {
-        Some(reason) => format!(" ({reason})"),
+        Some(reason) => format!(" ({})", clean(reason)),
         None => String::new(),
     };
     let runtime_tag = match (job.started_at, job.finished_at) {
@@ -1329,7 +1335,7 @@ pub fn render_job_detail(job: &JobView, full_command: bool, now_ms: i64) -> Stri
     .unwrap();
 
     if let Some(eligibility) = &job.eligibility {
-        writeln!(out, "  eligibility:  {eligibility}").unwrap();
+        writeln!(out, "  eligibility:  {}", clean(eligibility)).unwrap();
     }
     if job.cancel_requested == Some(true) {
         writeln!(out, "  cancel:       requested").unwrap();
@@ -1432,8 +1438,8 @@ pub fn render_job_detail(job: &JobView, full_command: bool, now_ms: i64) -> Stri
 
     // Deduplicated cwd / repository / worktree line.
     match &job.context {
-        Some(ctx) => writeln!(out, "  cwd:          {} ({})", job.cwd, ctx.label()).unwrap(),
-        None => writeln!(out, "  cwd:          {}", job.cwd).unwrap(),
+        Some(ctx) => writeln!(out, "  cwd:          {} ({})", clean(&job.cwd), clean(&ctx.label())).unwrap(),
+        None => writeln!(out, "  cwd:          {}", clean(&job.cwd)).unwrap(),
     }
 
     // Command line (bounded unless --full-command).
@@ -1514,13 +1520,13 @@ pub fn render_job_detail(job: &JobView, full_command: bool, now_ms: i64) -> Stri
             outcome,
             dur,
             match &attempt.message {
-                Some(message) if !redundant_msg => format!(" — {message}"),
+                Some(message) if !redundant_msg => format!(" — {}", clean(message)),
                 _ => String::new(),
             }
         )
         .unwrap();
         if let Some(reason) = &attempt.yield_reason {
-            writeln!(out, "    yield:      {reason}").unwrap();
+            writeln!(out, "    yield:      {}", clean(reason)).unwrap();
         }
         if let Some(resources) = &attempt.resources {
             for line in describe_usage(resources, is_live) {
@@ -1738,6 +1744,11 @@ pub fn tail_file_lines(path: &Path, max_lines: usize, max_bytes: usize) -> io::R
     file.seek(SeekFrom::Start(start_offset))?;
     file.read_exact(&mut bytes)?;
 
+    if byte_capped {
+        // The cap may land inside a UTF-8 sequence; start at a character.
+        let partial = bytes.iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
+        bytes.drain(..partial);
+    }
     let shown_lines = count_lines(&bytes);
     let total_lines = if !truncated {
         Some(shown_lines)
@@ -1822,19 +1833,23 @@ pub fn terminal_view(bytes: &[u8], max_line: usize) -> Vec<u8> {
             Some(cr) => &line[cr + 1..],
             None => line,
         };
+        // Escape sequences would restyle or retitle the reader's terminal.
+        let push = |out: &mut Vec<u8>, bytes: &[u8]| {
+            out.extend(bytes.iter().map(|&b| if (b < 0x20 && b != b'\t') || b == 0x7f { b' ' } else { b }));
+        };
         if visible.len() > max_line {
             let mut cut = max_line;
             while cut > 0 && visible[cut] & 0xC0 == 0x80 {
                 cut -= 1;
             }
-            out.extend_from_slice(&visible[..cut]);
+            push(&mut out, &visible[..cut]);
             let _ = write!(
                 VecWriter(&mut out),
                 "… [+{}]",
                 fmt_size((visible.len() - cut) as u64)
             );
         } else {
-            out.extend_from_slice(visible);
+            push(&mut out, visible);
         }
         if !last {
             out.push(b'\n');
@@ -1915,6 +1930,7 @@ mod tests {
         let progress = b"start\n 10%\r 50%\r100%\ndone\r\n";
         assert_eq!(terminal_view(progress, 100), b"start\n100%\ndone\n");
         assert_eq!(terminal_view(b"no newline\rtail", 100), b"tail");
+        assert_eq!(terminal_view(b"\x1b]0;title\x07ok\tx\n", 100), b" ]0;title ok\tx\n");
         let long = "é".repeat(10);
         let cut = terminal_view(long.as_bytes(), 5);
         let text = String::from_utf8(cut).unwrap();

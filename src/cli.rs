@@ -423,7 +423,7 @@ struct ListArgs {
     /// Show children submitted from inside JOB.
     #[arg(long)]
     parent: Option<JobId>,
-    /// Only jobs updated/finished within DURATION (e.g. "2h", "30m", "1d").
+    /// Only finished jobs that finished within DURATION (e.g. "2h", "30m", "1d"); active jobs always match.
     #[arg(long, value_parser = humantime::parse_duration)]
     since: Option<Duration>,
     /// Maximum jobs to return (1..=500, default 20).

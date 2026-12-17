@@ -777,6 +777,18 @@ still fail immediately.
 Final output uses the compact terminal snapshot; full attempt history is
 available separately through `show --json`.
 
+Following several jobs is the one place `follow` polls. A stream per job lets a
+few agents watching batches exhaust the machine-wide subscription budget, and
+a queue subscription would make the coordinator rebuild the full snapshot for
+every change, for every follower, until it outgrows the frame limit. Instead it
+takes the event head, looks up every job, then reads `events` after that cursor
+every 250 ms to 1 s (backing off while quiet). That is an indexed seek that
+costs the same at any queue size and holds no subscription slot. The durable
+cursor means no lifecycle event is missed across coalescing or restarts.
+Outcomes come from `show` for jobs whose events arrived, in arrival order, so
+`--any` and the first-failure exit code follow completion order. `--config`
+(checks and hooks) is single-job only.
+
 The follower owns explicitly selected TOML checks and notification hooks, never
 the daemon. Default output is only the final outcome. Checks are enabled only by
 selecting warning events, run only while running, and commit deduplication state

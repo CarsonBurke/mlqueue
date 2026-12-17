@@ -1617,9 +1617,6 @@ impl Coordinator {
     // Scheduling
     // -----------------------------------------------------------------------
 
-    /// Attribute the latest VRAM reading to running attempts. Runs before
-    /// any early return of a pass, so history is learned while paused or
-    /// blocked too.
     /// Refresh the admission's telemetry if it is older than `max_age_ms`.
     fn refresh_telemetry(&mut self, max_age_ms: i64) -> Result<()> {
         let now = now_ms();
@@ -1638,6 +1635,9 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Attribute the latest VRAM reading to running attempts. Runs before
+    /// any early return of a pass, so history is learned while paused or
+    /// blocked too.
     fn observe_vram(&mut self) -> Result<()> {
         if self.admission.is_none() || self.config.admission.vram_probe.is_none() {
             return Ok(());

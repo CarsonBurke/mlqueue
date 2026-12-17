@@ -138,7 +138,7 @@ pub(super) struct Outage {
     /// `None` when the bound overflows `Instant`: effectively unbounded.
     deadline: Option<Instant>,
     failures: u32,
-    announced: bool,
+    pub(super) announced: bool,
 }
 
 impl Outage {

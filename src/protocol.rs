@@ -536,8 +536,8 @@ pub struct ControllerView {
     /// pressure in hundredths: under-declared, so they stall themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_memory_cap: Vec<(JobId, u32)>,
-    /// What the fit charges each running job.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// What the fit charges each running job. Keeps its released wire name.
+    #[serde(rename = "memoryCharges", default, skip_serializing_if = "Vec::is_empty")]
     pub charges: Vec<JobCharge>,
     /// Queued jobs whose VRAM need exceeds what the card gives once every
     /// job of ours ends: they wait on the desktop, not on the queue.
@@ -556,9 +556,13 @@ pub struct ControllerView {
 #[serde(rename_all = "camelCase")]
 pub struct JobCharge {
     pub job: JobId,
+    /// Released as `charge` when this held memory only.
+    #[serde(rename = "charge")]
     pub memory: u64,
     pub resident: u64,
-    /// Measured use with margin once past its ramp, else its grant.
+    /// Measured use with margin once past its ramp, else its grant. Absent
+    /// from older daemons.
+    #[serde(default)]
     pub cpu_millis: u32,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub vram: u64,
@@ -893,6 +897,21 @@ pub fn write_frame_sync<W: Write>(writer: &mut W, bytes: &[u8], max: u32) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_charges_keep_their_released_wire_names() {
+        let charge = JobCharge { job: 7, memory: 3, resident: 2, cpu_millis: 500, vram: 0, ramping: false };
+        let wire = serde_json::to_value(charge).unwrap();
+        assert_eq!(wire["charge"], 3);
+        // A pre-0.4 daemon's entry still reads.
+        let old: JobCharge = serde_json::from_str(r#"{"job":7,"charge":3,"resident":2}"#).unwrap();
+        assert_eq!((old.memory, old.cpu_millis), (3, 0));
+        let view: serde_json::Value = serde_json::from_str(
+            &serde_json::to_string(&ControllerView { charges: vec![charge], ..ControllerView::default() }).unwrap(),
+        )
+        .unwrap();
+        assert!(view.get("memoryCharges").is_some(), "{view}");
+    }
 
     #[test]
     fn request_hash_is_stable_and_payload_sensitive() {
