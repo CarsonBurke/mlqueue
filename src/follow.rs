@@ -8,15 +8,17 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
+use crate::cli_view::{JobSpec, expand_job_specs};
 use crate::domain::{JobId, JobState};
 use crate::follow_checks::{self, CheckRunner, FollowConfig, HookConfig};
 use crate::paths::Paths;
 use crate::protocol::JobView;
 
+mod many;
 mod output;
 mod reconnect;
 
@@ -48,7 +50,14 @@ impl EventKind {
 
 #[derive(Args)]
 pub(crate) struct FollowArgs {
-    pub job: JobId,
+    /// One or more job IDs, comma lists, or ranges (e.g. 42, 42,43, 42-45).
+    /// With several, exits 0 only if all succeed, else with the first
+    /// failure's code.
+    #[arg(required = true)]
+    pub jobs: Vec<JobSpec>,
+    /// With multiple jobs, exit with the first job to finish, whatever its outcome.
+    #[arg(long)]
+    pub any: bool,
     /// Opt into intermediate events (comma-separated). Final outcome is always included.
     #[arg(long, value_enum, value_delimiter = ',')]
     events: Option<Vec<EventKind>>,
@@ -77,6 +86,21 @@ pub(crate) struct FollowArgs {
 }
 
 impl FollowArgs {
+    pub(crate) fn for_single(job: JobId, json: bool) -> Self {
+        Self {
+            jobs: vec![JobSpec(vec![job])],
+            any: false,
+            events: None,
+            config: None,
+            only_finish: false,
+            no_hooks: false,
+            no_checks: false,
+            timeout: Duration::from_secs(55 * 60),
+            reconnect_timeout: Duration::from_secs(5 * 60),
+            json,
+        }
+    }
+
     fn configure(&self) -> Result<FollowConfig> {
         let mut config = match &self.config {
             Some(path) => follow_checks::load(path)?,
@@ -103,6 +127,13 @@ impl FollowArgs {
 }
 
 pub(crate) fn run(paths: &Paths, args: FollowArgs) -> Result<i32> {
+    let job_ids = expand_job_specs(&args.jobs)?;
+    if job_ids.is_empty() {
+        bail!("at least one job ID is required");
+    }
+    if job_ids.len() > 1 && args.config.is_some() {
+        bail!("--config is only supported when following a single job");
+    }
     let config = args.configure()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -116,31 +147,55 @@ pub(crate) fn run(paths: &Paths, args: FollowArgs) -> Result<i32> {
         // subprocess groups, so a closed output pipe must run cleanup too.
         let mut pipe = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::pipe())?;
         let following = async {
-            let watching = async {
-                let (job, mut output) = follow(paths, &args, config).await?;
-                let (code, event) = finish(&mut output, job).await?;
-                Ok::<_, anyhow::Error>((code, event, output))
-            };
             // The deadline includes printing the outcome; explicitly selected
             // finish hooks may complete after it has been delivered.
             let deadline = Instant::now()
                 .checked_add(args.timeout)
                 .ok_or_else(|| anyhow::anyhow!("follow timeout is too large"))?;
-            let (code, event, mut output) = match tokio::time::timeout_at(deadline.into(), watching).await {
-                Ok(Err(error)) if error.is::<reconnect::DaemonGone>() => {
-                    output::diagnostic(&format!("[mlq] {error}\n")).await;
-                    return Ok(DAEMON_GONE_EXIT_CODE);
+            if job_ids.len() == 1 {
+                let job_id = job_ids[0];
+                let watching = async {
+                    let (job, mut output) = follow(paths, job_id, &args, config).await?;
+                    let (code, event) = finish(&mut output, job).await?;
+                    Ok::<_, anyhow::Error>((code, event, output))
+                };
+                let (code, event, mut output) = match tokio::time::timeout_at(deadline.into(), watching).await {
+                    Ok(Err(error)) if error.is::<reconnect::DaemonGone>() => {
+                        output::diagnostic(&format!("[mlq] {error}\n")).await;
+                        return Ok(DAEMON_GONE_EXIT_CODE);
+                    }
+                    Ok(result) => result?,
+                    Err(_) => {
+                        output::diagnostic(&format!("follow timed out after {}\n", humantime::format_duration(args.timeout))).await;
+                        return Ok::<i32, anyhow::Error>(124);
+                    }
+                };
+                if let Some(hooks) = &mut output.hooks {
+                    hooks.finish(&event).await;
                 }
-                Ok(result) => result?,
-                Err(_) => {
-                    output::diagnostic(&format!("follow timed out after {} minutes\n", args.timeout.as_secs_f64() / 60.0)).await;
-                    return Ok::<i32, anyhow::Error>(124);
+                Ok(code)
+            } else {
+                let events = config.events.unwrap_or_default();
+                let watching = many::follow(many::Many {
+                    paths,
+                    jobs: &job_ids,
+                    events: &events,
+                    any: args.any,
+                    json: args.json,
+                    reconnect_timeout: args.reconnect_timeout,
+                });
+                match tokio::time::timeout_at(deadline.into(), watching).await {
+                    Ok(Err(error)) if error.is::<reconnect::DaemonGone>() => {
+                        output::diagnostic(&format!("[mlq] {error}\n")).await;
+                        Ok(DAEMON_GONE_EXIT_CODE)
+                    }
+                    Ok(result) => result,
+                    Err(_) => {
+                        output::diagnostic(&format!("follow timed out after {}\n", humantime::format_duration(args.timeout))).await;
+                        Ok(124)
+                    }
                 }
-            };
-            if let Some(hooks) = &mut output.hooks {
-                hooks.finish(&event).await;
             }
-            Ok(code)
         };
         tokio::select! {
             biased;
@@ -158,10 +213,11 @@ pub(crate) fn run(paths: &Paths, args: FollowArgs) -> Result<i32> {
 
 async fn follow(
     paths: &Paths,
+    job_id: JobId,
     args: &FollowArgs,
     config: FollowConfig,
 ) -> Result<(JobView, Output)> {
-    let mut subscription = reconnect::Subscription::new(paths, args.job, args.reconnect_timeout);
+    let mut subscription = reconnect::Subscription::new(paths, job_id, args.reconnect_timeout);
     let mut checks = CheckRunner::new(config.checks);
     let mut output = Output {
         writer: output::EventWriter::stdout()?,
@@ -197,7 +253,7 @@ async fn follow(
                 .emit(
                     kind,
                     &json!({
-                        "event": kind.name(), "job": args.job, "attempt": event.attempt_number,
+                        "event": kind.name(), "job": job_id, "attempt": event.attempt_number,
                         "eventId": event.id,
                     }),
                 )
@@ -211,7 +267,7 @@ async fn follow(
                 .emit(
                     EventKind::Attention,
                     &json!({
-                        "event": "attention", "job": args.job, "attempt": attempt.map(|a| a.number),
+                        "event": "attention", "job": job_id, "attempt": attempt.map(|a| a.number),
                         "message": "operator recovery required",
                     }),
                 )
@@ -250,7 +306,7 @@ async fn follow(
                             finding
                         }).collect::<Vec<_>>();
                         output.emit(EventKind::Warning, &json!({
-                            "event": "warning", "job": args.job,
+                            "event": "warning", "job": job_id,
                             "attempt": update.job.attempts.last().map(|a| a.number),
                             "findings": findings,
                             "suppressed": suppressed,

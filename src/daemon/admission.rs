@@ -19,7 +19,7 @@ use crate::domain::{AttemptId, AttemptState, JobId, now_ms};
 use crate::paths::Paths;
 use crate::process::artifacts::{self, USAGE_FILE, Usage};
 use crate::process::cgroup::{self, Pressure, ScopeSpec};
-use crate::protocol::ControllerView;
+use crate::protocol::{ControllerView, LiveJobMetrics, TelemetryView};
 use crate::resources::{self, Forecast};
 
 /// Samples of history consulted per forecast.
@@ -45,6 +45,8 @@ pub struct VramReading {
     pub at_ms: i64,
     pub free: u64,
     pub total: u64,
+    pub gpu_util_pct: Option<u32>,
+    pub gpu_power_w: Option<u32>,
     /// Per process: (pid, bytes).
     pub processes: Vec<(i32, u64)>,
 }
@@ -105,7 +107,25 @@ pub struct Admission {
     /// running parent. A parent waiting on any other queued child is left
     /// to the stall detector: that child waits on the parent's end.
     pub fits_beside_parent: HashSet<JobId>,
+    /// Host and per-job readings for `status`, in any mode.
+    pub telemetry: Option<TelemetryView>,
+    /// Per leased attempt, for [`LiveJobMetrics::cpu_used_millis`].
+    cpu_now: HashMap<AttemptId, CpuNow>,
 }
+
+/// An attempt's last CPU reading, and its rate over the span before it.
+#[derive(Debug, Clone, Copy)]
+struct CpuNow {
+    at: i64,
+    usec: u64,
+    rate: Option<u32>,
+}
+
+/// Readings at least this far apart give the current CPU rate: the runner
+/// writes usage every second, so two writes smooth a single reading's jitter.
+const CPU_NOW_STEP_MS: i64 = 2_000;
+/// A usage file older than this is from a runner that stopped writing.
+const CPU_NOW_STALE_MS: i64 = 10_000;
 
 impl Admission {
     pub fn new(config: &Config) -> Self {
@@ -155,6 +175,8 @@ impl Admission {
             scopes: Vec::new(),
             memory_reserve: config.admission.limits().memory_reserve,
             fits_beside_parent: HashSet::new(),
+            telemetry: None,
+            cpu_now: HashMap::new(),
             elastic: Elastic::default(),
             ramp_peaks: HashMap::new(),
             jobs_memory_full: config.admission.limits().jobs_memory_full,
@@ -476,6 +498,69 @@ impl Admission {
             }
         }
         self.vram_used = used;
+    }
+
+    /// Refresh [`Self::telemetry`]. It only reads: /proc/meminfo, the probe's
+    /// shared reading, and each lease's usage file, so it never moves
+    /// admission state (pressure hysteresis, CPU-rate windows) and may run
+    /// in any mode, paused or not. `leases` lists each leased attempt with
+    /// its job and command start.
+    pub fn refresh_telemetry(&mut self, paths: &Paths, leases: &[(AttemptId, JobId, Option<i64>)], now: i64) {
+        let (mem_total, mem_available) = cgroup::meminfo().unwrap_or((0, 0));
+        let vram = self.vram_reading();
+        let (probe_at, vram_used) = self.vram_by_attempt();
+        let jobs = leases
+            .iter()
+            .map(|&(attempt, job, started)| {
+                let usage = usage(paths, attempt);
+                let cpu_used_millis = usage.as_ref().and_then(|usage| self.cpu_now(attempt, usage, now));
+                LiveJobMetrics {
+                    job,
+                    resident: usage.as_ref().map_or(0, |usage| usage.resident),
+                    cpu_used_millis,
+                    cpu_granted_millis: usage.as_ref().map_or(0, |usage| usage.cpu_granted_millis),
+                    // As the fit sees it: only a reading taken after the
+                    // command started says anything about its use.
+                    vram_used: started
+                        .filter(|started| vram.is_some() && *started < probe_at)
+                        .map(|_| vram_used.get(&attempt).copied().unwrap_or(0)),
+                }
+            })
+            .collect();
+        let leased: HashSet<AttemptId> = leases.iter().map(|&(attempt, ..)| attempt).collect();
+        self.cpu_now.retain(|attempt, _| leased.contains(attempt));
+        self.telemetry = Some(TelemetryView {
+            at: now,
+            mem_available,
+            mem_total,
+            vram_free: vram.as_ref().map(|reading| reading.free),
+            vram_total: vram.as_ref().map(|reading| reading.total),
+            gpu_util_pct: vram.as_ref().and_then(|reading| reading.gpu_util_pct),
+            gpu_power_w: vram.as_ref().and_then(|reading| reading.gpu_power_w),
+            jobs,
+        });
+    }
+
+    /// The attempt's CPU rate over its latest readings at least
+    /// [`CPU_NOW_STEP_MS`] apart, in millicores. Separate from
+    /// [`Self::cpu_rate`], whose windowed maximum is what admission charges.
+    fn cpu_now(&mut self, attempt: AttemptId, usage: &Usage, now: i64) -> Option<u32> {
+        if now.saturating_sub(usage.sampled_at) > CPU_NOW_STALE_MS {
+            self.cpu_now.remove(&attempt);
+            return None;
+        }
+        let reading = CpuNow { at: usage.sampled_at, usec: usage.cpu_usage_usec, rate: None };
+        let last = self.cpu_now.entry(attempt).or_insert(reading);
+        let span = usage.sampled_at - last.at;
+        if span < 0 || usage.cpu_usage_usec < last.usec {
+            // A restarted runner or a reused attempt dir: start over.
+            *last = reading;
+        } else if span >= CPU_NOW_STEP_MS {
+            // usec of CPU per ms of wall is millicores.
+            let rate = (usage.cpu_usage_usec - last.usec) / span as u64;
+            *last = CpuNow { rate: Some(u32::try_from(rate).unwrap_or(u32::MAX)), ..reading };
+        }
+        last.rate
     }
 
     pub fn vram_by_attempt(&self) -> (i64, HashMap<AttemptId, u64>) {
@@ -914,9 +999,14 @@ pub fn configure_slice(config: &Config) {
 }
 
 fn vram_probe_loop(probe: &str, shared: &Mutex<VramReading>) {
+    let mut rich = RichQuery::default();
     loop {
-        match probe_once(probe) {
-            Ok(reading) => {
+        let try_rich = rich.due(Instant::now());
+        match probe_once(probe, try_rich) {
+            Ok((reading, was_rich)) => {
+                if try_rich {
+                    rich.answered(was_rich, Instant::now());
+                }
                 if let Ok(mut slot) = shared.lock() {
                     *slot = reading;
                 }
@@ -924,6 +1014,28 @@ fn vram_probe_loop(probe: &str, shared: &Mutex<VramReading>) {
             Err(err) => tracing::debug!("VRAM probe: {err}"),
         }
         std::thread::sleep(VRAM_PROBE_EVERY);
+    }
+}
+
+/// How long a probe that refused the utilization/power query is spared it.
+/// Custom probe scripts and some drivers never answer it, and each refusal
+/// costs a whole probe call (up to its timeout) before the plain query.
+const RICH_QUERY_RETRY: Duration = Duration::from_secs(600);
+
+/// Whether the probe answers the utilization/power query, as last seen.
+#[derive(Debug, Default)]
+struct RichQuery {
+    /// Refused, and not to be asked again before this.
+    retry_at: Option<Instant>,
+}
+
+impl RichQuery {
+    fn due(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn answered(&mut self, rich: bool, now: Instant) {
+        self.retry_at = (!rich).then(|| now + RICH_QUERY_RETRY);
     }
 }
 
@@ -937,40 +1049,62 @@ fn run_with_timeout(probe: &str, args: &[&str]) -> std::io::Result<String> {
     Ok(done.stdout)
 }
 
-fn probe_once(probe: &str) -> std::io::Result<VramReading> {
-    let gpu = run_with_timeout(
-        probe,
-        &["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
-    )?;
-    let apps = run_with_timeout(
-        probe,
-        &["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-    )?;
-    parse_probe(&gpu, &apps)
-        .map(|(free, total, processes)| VramReading {
-            at: Some(Instant::now()),
-            at_ms: now_ms(),
-            free,
-            total,
-            processes,
-        })
+const GPU_QUERY: &str = "--query-gpu=memory.free,memory.total";
+const RICH_GPU_QUERY: &str = "--query-gpu=memory.free,memory.total,utilization.gpu,power.draw";
+const CSV: &str = "--format=csv,noheader,nounits";
+
+/// One reading, and whether it came from the utilization/power query.
+/// `rich` asks for it first, falling back to the plain query; the process
+/// list is taken right after whichever answered, so free memory and its
+/// attribution are as close together as two calls allow.
+fn probe_once(probe: &str, rich: bool) -> std::io::Result<(VramReading, bool)> {
+    let rich_gpu = rich
+        .then(|| run_with_timeout(probe, &[RICH_GPU_QUERY, CSV]).ok())
+        .flatten()
+        .filter(|gpu| parse_probe_reading(gpu, "").is_some());
+    let (gpu, was_rich) = match rich_gpu {
+        Some(gpu) => (gpu, true),
+        None => (run_with_timeout(probe, &[GPU_QUERY, CSV])?, false),
+    };
+    let apps = run_with_timeout(probe, &["--query-compute-apps=pid,used_memory", CSV])?;
+    parse_probe_reading(&gpu, &apps)
+        .map(|reading| (reading, was_rich))
         .ok_or_else(|| std::io::Error::other("unparseable nvidia-smi output"))
 }
 
 /// Free and total VRAM, and per-process use as `(pid, bytes)`.
+#[cfg(test)]
 pub type Probe = (u64, u64, Vec<(i32, u64)>);
 
 /// `free, total` MiB per GPU (summed over GPUs: placement across cards is
-/// not modelled) and `pid, MiB` lines, to bytes.
-pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
+/// not modelled), optional `utilization.gpu` (%) and `power.draw` (W),
+/// and `pid, MiB` lines, to bytes.
+pub fn parse_probe_reading(gpu: &str, apps: &str) -> Option<VramReading> {
     let mut free = 0u64;
     let mut total = 0u64;
-    let mut cards = 0;
+    let mut cards = 0u32;
+    let mut util_sum = 0u64;
+    let mut util_cards = 0u32;
+    let mut power_sum = 0.0f64;
+    let mut power_cards = 0u32;
     for line in gpu.lines().filter(|line| !line.trim().is_empty()) {
-        let (f, t) = line.split_once(',')?;
-        free += f.trim().parse::<u64>().ok()?;
-        total += t.trim().parse::<u64>().ok()?;
+        let mut cols = line.split(',');
+        let f = cols.next()?.trim().parse::<u64>().ok()?;
+        let t = cols.next()?.trim().parse::<u64>().ok()?;
+        free = free.saturating_add(f);
+        total = total.saturating_add(t);
         cards += 1;
+        if let Some(u) = cols.next().and_then(|s| s.trim().parse::<u64>().ok()) {
+            util_sum = util_sum.saturating_add(u);
+            util_cards += 1;
+        }
+        if let Some(p) = cols.next().and_then(|s| s.trim().parse::<f64>().ok())
+            && p.is_finite()
+            && p >= 0.0
+        {
+            power_sum += p;
+            power_cards += 1;
+        }
     }
     if cards == 0 {
         return None;
@@ -979,10 +1113,29 @@ pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
         .lines()
         .filter_map(|line| {
             let (pid, used) = line.split_once(',')?;
-            Some((pid.trim().parse().ok()?, used.trim().parse::<u64>().ok()? * resources::MIB))
+            Some((
+                pid.trim().parse().ok()?,
+                used.trim().parse::<u64>().ok()?.saturating_mul(resources::MIB),
+            ))
         })
         .collect();
-    Some((free * resources::MIB, total * resources::MIB, processes))
+    Some(VramReading {
+        at: Some(Instant::now()),
+        at_ms: now_ms(),
+        free: free.saturating_mul(resources::MIB),
+        total: total.saturating_mul(resources::MIB),
+        gpu_util_pct: (util_cards > 0).then(|| (util_sum / u64::from(util_cards)) as u32),
+        gpu_power_w: (power_cards > 0).then(|| power_sum.round() as u32),
+        processes,
+    })
+}
+
+/// `free, total` MiB per GPU (summed over GPUs: placement across cards is
+/// not modelled) and `pid, MiB` lines, to bytes.
+#[cfg(test)]
+pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
+    let reading = parse_probe_reading(gpu, apps)?;
+    Some((reading.free, reading.total, reading.processes))
 }
 
 #[cfg(test)]
@@ -1499,5 +1652,47 @@ mod tests {
         assert!(parse_probe("", "").is_none());
         let (_, _, none) = parse_probe("100, 200\n", "").unwrap();
         assert!(none.is_empty());
+
+        let rich = parse_probe_reading("28000, 32607, 64, 210.4\n", "").unwrap();
+        assert_eq!(rich.free, 28000 * resources::MIB);
+        assert_eq!(rich.total, 32607 * resources::MIB);
+        assert_eq!(rich.gpu_util_pct, Some(64));
+        assert_eq!(rich.gpu_power_w, Some(210));
+
+        let na = parse_probe_reading("12000, 16000, [N/A], [N/A]\n", "").unwrap();
+        assert_eq!(na.gpu_util_pct, None);
+        assert_eq!(na.gpu_power_w, None);
+    }
+
+    #[test]
+    fn cpu_now_is_the_rate_over_readings_two_seconds_apart() {
+        let mut adm = Admission::new(&Config::default());
+        let at = |ms: i64, cpu_ms: u64| Usage {
+            sampled_at: ms,
+            cpu_usage_usec: cpu_ms * 1_000,
+            ..Usage::default()
+        };
+        assert_eq!(adm.cpu_now(7, &at(0, 0), 0), None, "one reading is no rate");
+        assert_eq!(adm.cpu_now(7, &at(1_000, 1_500), 1_000), None, "too close");
+        assert_eq!(adm.cpu_now(7, &at(2_000, 3_000), 2_000), Some(1_500));
+        // Kept until the next span closes.
+        assert_eq!(adm.cpu_now(7, &at(3_000, 3_100), 3_000), Some(1_500));
+        assert_eq!(adm.cpu_now(7, &at(4_000, 3_500), 4_000), Some(250));
+        // A runner that stopped writing has no current rate.
+        assert_eq!(adm.cpu_now(7, &at(4_000, 3_500), 20_000), None);
+        // A counter that went backwards (a new runner) starts over.
+        assert_eq!(adm.cpu_now(7, &at(30_000, 10), 30_000), None);
+    }
+
+    #[test]
+    fn a_probe_that_refuses_the_rich_query_is_spared_it_for_a_while() {
+        let now = Instant::now();
+        let mut rich = RichQuery::default();
+        assert!(rich.due(now));
+        rich.answered(false, now);
+        assert!(!rich.due(now + Duration::from_secs(60)));
+        assert!(rich.due(now + RICH_QUERY_RETRY));
+        rich.answered(true, now + RICH_QUERY_RETRY);
+        assert!(rich.due(now + RICH_QUERY_RETRY));
     }
 }

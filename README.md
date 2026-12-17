@@ -23,14 +23,16 @@ terminal. For an existing installation, see [Upgrade](#upgrade).
 
 ```bash
 mlq submit --name train -- python train.py
-mlq status                       # queue and reasons jobs are waiting
-mlq see 42                       # job details and recent stdout
-mlq logs 42 --follow              # stream stdout; --stderr for stderr
-mlq follow 42                    # wait and exit with the job's outcome
-mlq cancel 42
+mlq status                       # queue, recent runs, and measured host/GPU use
+mlq list --failed -n 10          # query history (--match, --repo, --since, --ids)
+mlq see 42                       # job details + bounded stdout and stderr tails
+mlq logs 42 -n 50 --follow       # tail and stream stdout (--stderr, --both, --path)
+mlq follow 42 43                 # wait on one or more jobs (--any for first done)
+mlq cancel 42-45                 # single ID, comma list, or range across control ops
 ```
 
-Submission prints the job ID. Commands run in the submission directory, with
+Submission prints the job ID (`-q` for ID only, `--hold` to submit held, `--follow`
+to submit and wait). Commands run in the submission directory, with
 arguments after `--` passed directly, without a shell. Use `--cwd` to choose
 another directory and `--env KEY=VALUE` or `--inherit-env VAR` for environment
 variables beyond the small baseline. Environment values are stored in plaintext.
@@ -40,7 +42,9 @@ with `--timeout 4h`. Jobs keep running while `mlqd` restarts, and `follow`
 reconnects and resumes without losing or repeating events. If the daemon stays
 unreachable for 5 minutes (`--reconnect-timeout`), including when `follow`
 starts, `follow` exits 200, which
-means "daemon gone", not "job failed". Use `show 42 --json` for attempt
+means "daemon gone", not "job failed". Following several jobs exits 0 only
+if every one succeeded, otherwise with the first failure's code; with `--any`,
+with the first finisher's. Use `show 42 --json` for attempt
 history or `subscribe` for streaming queue snapshots.
 
 ## Scheduling

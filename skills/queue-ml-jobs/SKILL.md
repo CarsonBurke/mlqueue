@@ -9,15 +9,19 @@ Use `mlq` for expensive local workloads so they share the machine's queue.
 
 ```bash
 mlq submit --name NAME --cwd /path/to/repo -- COMMAND...
-mlq follow JOB
+mlq follow JOB [JOB...]          # wait for one or more jobs (--any for first done)
+mlq submit --follow --name NAME -- COMMAND...   # submit and wait in one call
+ID=$(mlq submit -q --name step1 -- COMMAND...)  # -q prints only the job ID
 ```
 
 Submission returns a job ID. Report it so the work can be found later.
-`follow` waits for the outcome and exits with its status. Its default 55-minute
-timeout exits 124 without stopping the job; reattach rather than resubmit.
-It rides out daemon restarts. Exit 200 means mlqd stayed unreachable for 5
-minutes, not that the job failed: the job may still be running, so reattach
-once mlqd is back.
+`follow` waits for the outcome and exits with its status. Given several jobs
+(`mlq follow 10 12`, `10,12`, or `10-13`), it prints each outcome as it lands and
+exits 0 only if all succeeded, else with the first failure's code; `--any` exits
+with the first job to finish, whatever its outcome. Its default 55-minute timeout exits 124 without stopping the job;
+reattach rather than resubmit. It rides out daemon restarts. Exit 200 means
+mlqd stayed unreachable for 5 minutes, not that the job failed: the job may
+still be running, so reattach once mlqd is back.
 
 Submit the command itself. Don't wrap it in your own resource ledger,
 lock or GPU wrapper: a wrapper that waits inside a job holds the job's slot
@@ -55,13 +59,31 @@ Useful submission options:
 - `--max-attempts N --retry-delay 30s`: retry failed attempts.
 - `--time-limit 2h`: bound each attempt from command spawn, excluding queue wait.
 - `--priority P`: change ordering; higher values run first, default 0.
+- `--hold`: submit directly in held state. `-q` prints only the numeric ID.
 
-Use `status` for the queue, `see JOB` for details and recent output, and
-`logs JOB --follow` to stream stdout (`--stderr` for stderr). `show JOB --json`
-returns attempt history; `subscribe` streams queue snapshots.
+Inspection and history (all compact and bounded for low token overhead):
 
-Use `cancel`, `retry`, `hold`, `release`, and the `set-*` commands as needed
-(`set-resources JOB --memory none` clears a declaration).
+- `mlq status`: the queue, with a host/GPU summary (RAM, CPU, VRAM, GPU
+  util/power) and each running job's RAM/CPU/VRAM where mlqd measures them
+  (`[isolation] scopes = true`), queued jobs with counts, collapsed held
+  summary (`--held` or `--all` to expand), and last 5 finished runs (`--recent 0`
+  to hide, `-f` for finished-only, `--match TEXT`, `--repo TEXT`).
+- `mlq list` (`ls`): search and filter history beyond `status` (`--failed`,
+  `--active`, `--finished`, `--held`, `--queued`, `--match TEXT`, `--repo TEXT`,
+  `--since 2h`, `-n 20`, `--ids` for shell composition).
+- `mlq see [JOB]`: job details plus bounded stdout (40 lines) and stderr (30
+  lines) tails (`-n N`, `--all`, `--stderr`, `--full-command`).
+- `mlq logs JOB`: log access with `-n/--tail N`, `--head N`, `--both`, `--path`,
+  `--stderr`, and `-f/--follow` (combinable with `-n`).
+- `mlq show JOB...`: detailed metadata, timing, and resource peaks (`--full-command`, `--json`).
+- `mlq subscribe`: stream queue snapshots as NDJSON.
+
+Control commands accept single IDs, multiple IDs, comma lists, or ranges
+(`mlq release 10-15`, `mlq cancel 10,12 14`, `mlq set-priority 10-15 2`,
+`mlq set-resources 10,11 --vram 0`, `mlq set-resources JOB --memory none`).
+Job IDs are shared by everyone using the machine, so a range can include other
+people's jobs. Use the IDs you submitted, or build the list with
+`mlq list --match NAME --ids`.
 `pause` stops new starts across the queue; running work continues.
 
 For checkpoint-capable commands, `--yield-signal SIGUSR1` opts into yielding.

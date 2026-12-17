@@ -3262,7 +3262,7 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
     assert!(usage["cpuWaitUsec"].is_u64(), "CPU wait was measured: {usage}");
     assert_eq!(detail["attempts"][0]["resources"]["cpus"], cpus);
     let status = q.cli(&["status"]);
-    assert!(status.contains("controller: memory headroom"), "{status}");
+    assert!(status.contains("host:  RAM "), "{status}");
 }
 
 /// A tiny job, known small and GPU-free, starts while the ramp window is
@@ -3375,7 +3375,7 @@ fn a_job_submitted_from_inside_a_job_is_its_child() {
     assert!(q.job(loose).get("parent").is_none());
     assert_eq!(q.job(parent)["children"], serde_json::json!([child]));
     let human = q.cli(&["show", &child.to_string()]);
-    assert!(human.contains(&format!("parent:           job {parent}")), "{human}");
+    assert!(human.contains(&format!("parent:       job {parent}")), "{human}");
     // Submitted from outside a running job, the variable names nothing.
     let orphan = q.submit(&["--env", &format!("MLQ_PARENT_JOB={parent}")], &["true"]);
     assert!(q.job(orphan).get("parent").is_none(), "the parent is no longer running");
@@ -3513,4 +3513,235 @@ fn a_stalled_attempt_is_killed_with_its_stack_and_an_active_one_is_not() {
     q.wait_state(reader, "succeeded", Duration::from_secs(60));
     q.wait_state(opted_out, "succeeded", Duration::from_secs(60));
     q.wait_state(waiter, "succeeded", Duration::from_secs(60));
+}
+
+#[test]
+fn list_queries_history_filters_and_ids() {
+    let q = TestQueue::new();
+    let ok1 = q.submit(&["--name", "alpha-train"], &["true"]);
+    let bad = q.submit(&["--name", "alpha-eval"], &["sh", "-c", "exit 3"]);
+    let ok2 = q.submit(&["--name", "beta-eval"], &["true"]);
+    q.wait_state(ok1, "succeeded", Duration::from_secs(10));
+    q.wait_state(bad, "failed", Duration::from_secs(10));
+    q.wait_state(ok2, "succeeded", Duration::from_secs(10));
+
+    let failed = q.cli(&["list", "--failed"]);
+    assert!(failed.contains("alpha-eval"), "{failed}");
+    assert!(!failed.contains("alpha-train"), "{failed}");
+    assert!(failed.contains("failed(3)"), "{failed}");
+
+    let alpha_ids = q.cli(&["list", "--match", "alpha", "--ids"]);
+    let parsed: Vec<i64> = alpha_ids
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect();
+    assert!(parsed.contains(&ok1) && parsed.contains(&bad), "{parsed:?}");
+    assert!(!parsed.contains(&ok2), "{parsed:?}");
+
+    let json = q.cli_json(&["list", "--finished", "--limit", "2", "--json"]);
+    assert_eq!(json["total"], 3);
+    assert_eq!(json["jobs"].as_array().unwrap().len(), 2);
+
+    // Status default includes recent outcomes and duration.
+    let status = q.cli(&["status"]);
+    assert!(status.contains("RECENT"), "{status}");
+    assert!(status.contains("alpha-eval"), "{status}");
+    assert!(status.contains("failed(3)"), "{status}");
+}
+
+#[test]
+fn submit_hold_quiet_and_follow() {
+    let q = TestQueue::new();
+
+    // --hold submits atomically into held state so the job does not start.
+    let held_out = q.cli(&["submit", "--hold", "-q", "--name", "held-submit", "--", "true"]);
+    let held_id: i64 = held_out.trim().parse().expect("quiet submit prints numeric ID");
+    assert_eq!(q.job(held_id)["state"], "held");
+
+    // --follow runs to completion and returns the job's exit code.
+    let ok = q.try_cli(&["submit", "--follow", "--name", "sub-follow-ok", "--", "true"]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("finished succeeded"),
+        "{}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+
+    let fail = q.try_cli(&[
+        "submit",
+        "--follow",
+        "--name",
+        "sub-follow-fail",
+        "--",
+        "sh",
+        "-c",
+        "exit 5",
+    ]);
+    assert_eq!(fail.status.code(), Some(5));
+
+    // Held job is still held until released.
+    assert_eq!(q.job(held_id)["state"], "held");
+    q.cli(&["release", &held_id.to_string()]);
+    q.wait_state(held_id, "succeeded", Duration::from_secs(10));
+}
+
+#[test]
+fn batch_job_specs_mutate_and_show_multiple_jobs() {
+    let q = TestQueue::new();
+    q.cli(&["pause"]);
+    let a = q.submit(&["--name", "batch-a"], &["true"]);
+    let b = q.submit(&["--name", "batch-b"], &["true"]);
+    let c = q.submit(&["--name", "batch-c"], &["true"]);
+
+    // Hold a range and verify all three are held.
+    q.cli(&["hold", &format!("{a}-{c}")]);
+    for id in [a, b, c] {
+        assert_eq!(q.job(id)["state"], "held");
+    }
+
+    // Set priority on comma list.
+    q.cli(&["set-priority", &format!("{a},{b}"), "4"]);
+    assert_eq!(q.job(a)["priority"], 4);
+    assert_eq!(q.job(b)["priority"], 4);
+    assert_eq!(q.job(c)["priority"], 0);
+
+    // Show multiple jobs in text and JSON array.
+    let shown = q.cli(&["show", &format!("{a}-{b}")]);
+    assert!(shown.contains("batch-a") && shown.contains("batch-b"), "{shown}");
+    let shown_json = q.cli_json(&["show", &format!("{a},{b}"), "--json"]);
+    assert_eq!(shown_json.as_array().unwrap().len(), 2);
+
+    // Partial failure in batch: valid + missing job ID exits non-zero while still
+    // mutating the valid jobs.
+    let partial = q.try_cli(&["release", &a.to_string(), "999999", &b.to_string()]);
+    assert!(!partial.status.success());
+    assert_eq!(q.job(a)["state"], "queued");
+    assert_eq!(q.job(b)["state"], "queued");
+    assert_eq!(q.job(c)["state"], "held");
+
+    // Cancel all three in one invocation.
+    q.cli(&["cancel", &a.to_string(), &b.to_string(), &c.to_string()]);
+    for id in [a, b, c] {
+        assert_eq!(q.job(id)["state"], "cancelled");
+    }
+}
+
+#[test]
+fn logs_tail_head_both_path_and_see_surfaces_stderr_without_stdout_flood() {
+    let q = TestQueue::new();
+    let job = q.submit(
+        &["--name", "noisy-fail"],
+        &[
+            "sh",
+            "-c",
+            "i=1; while [ $i -le 120 ]; do echo \"out-line-$i\"; i=$((i+1)); done; \
+             echo 'Traceback: boom' >&2; exit 2",
+        ],
+    );
+    q.wait_state(job, "failed", Duration::from_secs(10));
+    let id = job.to_string();
+
+    let tail = q.cli(&["logs", &id, "-n", "3"]);
+    assert_eq!(tail, "out-line-118\nout-line-119\nout-line-120\n");
+
+    let head = q.cli(&["logs", &id, "--head", "2"]);
+    assert_eq!(head, "out-line-1\nout-line-2\n");
+
+    let both = q.cli(&["logs", &id, "--both", "-n", "2"]);
+    assert!(both.contains("out-line-119") && both.contains("out-line-120"), "{both}");
+    assert!(!both.contains("out-line-1\n"), "{both}");
+    assert!(both.contains("Traceback: boom"), "{both}");
+
+    let log_path = q.cli(&["logs", &id, "--path"]);
+    assert!(log_path.trim().ends_with("stdout.log"), "{log_path}");
+
+    // `mlq see` bounds stdout to 40 lines AND surfaces stderr!
+    let seen = q.cli(&["see", &id]);
+    assert!(seen.contains("last 40 of 120 lines"), "{seen}");
+    assert!(seen.contains("out-line-120"), "{seen}");
+    assert!(!seen.contains("out-line-1\n"), "{seen}");
+    assert!(seen.contains("--- stderr (1 line) ---"), "{seen}");
+    assert!(seen.contains("Traceback: boom"), "{seen}");
+}
+
+#[test]
+fn follow_multiple_jobs_all_and_any() {
+    let mut q = TestQueue::new();
+    let fast = q.submit(
+        &["--name", "multi-fast", "--max-parallel-runs", "2"],
+        &["sh", "-c", "sleep 0.1"],
+    );
+    let fail = q.submit(
+        &["--name", "multi-fail", "--max-parallel-runs", "2"],
+        &["sh", "-c", "sleep 0.3; exit 4"],
+    );
+
+    let out = q.try_cli(&["follow", &format!("{fast},{fail}")]);
+    assert_eq!(out.status.code(), Some(4));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("job {fast} [multi-fast] finished succeeded")), "{stdout}");
+    assert!(stdout.contains(&format!("job {fail} [multi-fail] finished failed (exit 4)")), "{stdout}");
+    assert!(stdout.contains("[2/2]"), "{stdout}");
+
+    // --any exits as soon as the faster job completes without waiting for the slower one.
+    let quick = q.submit(
+        &["--name", "any-quick", "--max-parallel-runs", "2"],
+        &["true"],
+    );
+    let slow = q.submit(
+        &["--name", "any-slow", "--max-parallel-runs", "2"],
+        &["sleep", "20"],
+    );
+    let started = Instant::now();
+    let any = q.try_cli(&["follow", "--any", &quick.to_string(), &slow.to_string()]);
+    assert!(any.status.success(), "{}", String::from_utf8_lossy(&any.stderr));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "--any waited for the slow job"
+    );
+    q.cli(&["cancel", &slow.to_string()]);
+
+    // A batch follows over one queue subscription, reports lifecycle events
+    // from the durable log, and rides out a daemon restart.
+    // Paused so that every start happens after the follower has attached.
+    q.cli(&["pause"]);
+    let mut batch = Vec::new();
+    for i in 0..10 {
+        batch.push(q.submit(
+            &["--name", &format!("sweep-{i}"), "--max-parallel-runs", "10"],
+            &["sleep", "1.5"],
+        ));
+    }
+    let range = format!("{}-{}", batch.first().unwrap(), batch.last().unwrap());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mlq"));
+    q.apply_env(&mut command);
+    command
+        .args(["follow", "--json", "--events", "started", &range])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let follower = command.spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    q.cli(&["unpause"]);
+    q.wait_state(batch[0], "running", Duration::from_secs(10));
+    q.kill_daemon();
+    q.start_daemon();
+    let multi = follower.wait_with_output().unwrap();
+    assert!(
+        multi.status.success(),
+        "batch follow failed: {}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&multi.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let finished: Vec<_> = lines.iter().filter(|l| l["event"] == "finished").collect();
+    assert_eq!(finished.len(), 10, "{lines:?}");
+    assert_eq!(finished.last().unwrap()["completed"], 10);
+    for job in &batch {
+        assert!(
+            lines.iter().any(|l| l["event"] == "started" && l["job"] == *job),
+            "no started event for {job}: {lines:?}"
+        );
+    }
 }

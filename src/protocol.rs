@@ -50,6 +50,8 @@ pub struct Request {
 pub enum Op {
     Submit(SubmitParams),
     Status,
+    /// Filtered query across active and historical jobs.
+    List(ListParams),
     /// Turns the connection into a stream of `Status` snapshots (see
     /// ARCHITECTURE.md); the reply payload is identical to `Status`.
     Subscribe,
@@ -162,6 +164,7 @@ impl Op {
         match self {
             Op::Submit(_) => "submit",
             Op::Status => "status",
+            Op::List(_) => "list",
             Op::Subscribe => "subscribe",
             Op::SubscribeJob { .. } => "subscribe_job",
             Op::FollowTtsSnapshot => "follow_tts_snapshot",
@@ -224,7 +227,7 @@ impl Op {
         let Self::Submit(params) = self else {
             return None;
         };
-        if params.time_limit_ms.is_some() || params.yield_policy.is_some() {
+        if params.time_limit_ms.is_some() || params.yield_policy.is_some() || params.hold {
             return None;
         }
         let after_success: Vec<_> = params
@@ -313,6 +316,35 @@ pub struct SubmitParams {
     /// Optional resource declarations. Omitted when empty.
     #[serde(default, skip_serializing_if = "Declared::is_empty")]
     pub resources: Declared,
+    /// Submit directly into held state so the scheduler skips it until released.
+    /// Omitted when false so older request hashes are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
+}
+
+/// Unknown fields are refused: a newer client's filter must never be
+/// silently dropped, which would widen the match it feeds to control ops.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListParams {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<JobId>,
+    /// Active jobs always match; finished ones only if they finished within
+    /// the last `since_ms` milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default)]
+    pub limit: u32,
+    /// Omit `args` from returned `JobView`s so large listings stay well under
+    /// the frame limit when the caller only renders summary rows or IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 impl SubmitParams {
@@ -357,6 +389,7 @@ pub struct ErrorBody {
 pub enum Reply {
     Submitted { job: JobView },
     Job { job: JobView },
+    Jobs { jobs: Vec<JobView>, total: u64 },
     Status(StatusView),
     FollowTtsSnapshot(FollowTtsSnapshotView),
     JobUpdate(JobUpdateView),
@@ -406,8 +439,17 @@ pub struct JobView {
     pub attempt_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// When the latest attempt started executing (command spawn, or running timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// Latest attempt's exit code, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Latest attempt's terminating signal, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_signal: Option<i32>,
     /// Included by `show`; compact status responses rely on `eligibility`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<DependencyView>,
@@ -457,6 +499,9 @@ pub struct AttemptResourcesView {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::process::artifacts::Usage>,
+    /// Peak VRAM attributed to the attempt, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_peak: Option<u64>,
     /// Warnings from comparing usage with declarations and grants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -491,22 +536,84 @@ pub struct ControllerView {
     /// pressure in hundredths: under-declared, so they stall themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_memory_cap: Vec<(JobId, u32)>,
-    /// Each running job's memory charge and resident memory: the gap is
-    /// room held for its growth, which the headroom already subtracts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub memory_charges: Vec<MemoryCharge>,
+    /// What the fit charges each running job. Keeps its released wire name.
+    #[serde(rename = "memoryCharges", default, skip_serializing_if = "Vec::is_empty")]
+    pub charges: Vec<JobCharge>,
     /// Queued jobs whose VRAM need exceeds what the card gives once every
     /// job of ours ends: they wait on the desktop, not on the queue.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vram_never_fits: Vec<crate::controller::VramShort>,
+    /// When the pass ran (ms). Passes stop while paused or blocked, so a
+    /// reader judges how current the accounting is.
+    #[serde(default)]
+    pub at: i64,
 }
 
+/// What the controlled fit charges one running job. Memory above
+/// `resident` is room held for its growth, which the headroom already
+/// subtracts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MemoryCharge {
+pub struct JobCharge {
     pub job: JobId,
-    pub charge: u64,
+    /// Released as `charge` when this held memory only.
+    #[serde(rename = "charge")]
+    pub memory: u64,
     pub resident: u64,
+    /// Measured use with margin once past its ramp, else its grant. Absent
+    /// from older daemons.
+    #[serde(default)]
+    pub cpu_millis: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub vram: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ramping: bool,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Host and per-job readings, in any admission mode once scopes measure
+/// jobs. Refreshed by every pass and on demand by `status`, including while
+/// paused; `at` says when.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryView {
+    pub at: i64,
+    pub mem_available: u64,
+    pub mem_total: u64,
+    /// Summed over cards, from a fresh probe reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total: Option<u64>,
+    /// GPU compute utilization (0..=100), averaged across cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<u32>,
+    /// Total GPU power draw in watts, rounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_power_w: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<LiveJobMetrics>,
+}
+
+/// One running job's measured use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveJobMetrics {
+    pub job: JobId,
+    /// Resident memory, page cache excluded.
+    pub resident: u64,
+    /// CPU used between its two latest usage readings; `None` until two
+    /// readings a second apart exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_used_millis: Option<u32>,
+    /// Its cpuset grant.
+    pub cpu_granted_millis: u32,
+    /// VRAM a fresh probe attributed to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used: Option<u64>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -593,6 +700,8 @@ pub struct AttemptView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -643,6 +752,8 @@ pub struct StatusView {
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller: Option<ControllerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -788,6 +899,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn job_charges_keep_their_released_wire_names() {
+        let charge = JobCharge { job: 7, memory: 3, resident: 2, cpu_millis: 500, vram: 0, ramping: false };
+        let wire = serde_json::to_value(charge).unwrap();
+        assert_eq!(wire["charge"], 3);
+        // A pre-0.4 daemon's entry still reads.
+        let old: JobCharge = serde_json::from_str(r#"{"job":7,"charge":3,"resident":2}"#).unwrap();
+        assert_eq!((old.memory, old.cpu_millis), (3, 0));
+        let view: serde_json::Value = serde_json::from_str(
+            &serde_json::to_string(&ControllerView { charges: vec![charge], ..ControllerView::default() }).unwrap(),
+        )
+        .unwrap();
+        assert!(view.get("memoryCharges").is_some(), "{view}");
+    }
+
+    #[test]
     fn request_hash_is_stable_and_payload_sensitive() {
         let mk = |limit, priority| {
             Op::Submit(SubmitParams {
@@ -804,6 +930,7 @@ mod tests {
                 time_limit_ms: None,
                 dependencies: vec![],
                 yield_policy: None,
+                hold: false,
             })
         };
         assert_eq!(mk(1, 0).request_hash(), mk(1, 0).request_hash());
@@ -1109,6 +1236,7 @@ mod tests {
             term_signal: None,
             message: None,
             created_at: 0,
+            started_at: None,
             finished_at: None,
             yield_requested_at: None,
             yield_reason: None,
@@ -1116,5 +1244,15 @@ mod tests {
         };
         let json = serde_json::to_string(&view).unwrap();
         assert!(json.contains("\"maxParallelRuns\":3"), "{json}");
+    }
+
+    /// A newer client's filter must fail here, not widen the match.
+    #[test]
+    fn list_params_refuse_unknown_filters() {
+        let parsed: Result<ListParams, _> =
+            serde_json::from_str(r#"{"states":["failed"],"exitCode":137}"#);
+        assert!(parsed.is_err());
+        let parsed: ListParams = serde_json::from_str(r#"{"states":["failed"],"limit":5}"#).unwrap();
+        assert_eq!(parsed.limit, 5);
     }
 }

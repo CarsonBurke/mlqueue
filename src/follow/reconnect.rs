@@ -27,6 +27,12 @@ pub(super) struct DaemonGone {
     source: ClientError,
 }
 
+impl DaemonGone {
+    pub(super) fn new(waited: Duration, source: ClientError) -> Self {
+        Self { waited, source }
+    }
+}
+
 pub(super) struct Subscription {
     paths: Paths,
     job: JobId,
@@ -114,7 +120,7 @@ impl Subscription {
     }
 }
 
-fn transient(error: &ClientError) -> bool {
+pub(super) fn transient(error: &ClientError) -> bool {
     match error {
         // An oversized or malformed frame would recur on every reconnect.
         ClientError::Unavailable { source, .. } => source.kind() != std::io::ErrorKind::InvalidData,
@@ -127,16 +133,16 @@ fn transient(error: &ClientError) -> bool {
 
 /// One period of unreachability. Pure, so the schedule is testable.
 #[derive(Clone, Copy, Debug)]
-struct Outage {
-    started: Instant,
+pub(super) struct Outage {
+    pub(super) started: Instant,
     /// `None` when the bound overflows `Instant`: effectively unbounded.
     deadline: Option<Instant>,
     failures: u32,
-    announced: bool,
+    pub(super) announced: bool,
 }
 
 impl Outage {
-    fn new(now: Instant, bound: Duration) -> Self {
+    pub(super) fn new(now: Instant, bound: Duration) -> Self {
         Self {
             started: now,
             deadline: now.checked_add(bound),
@@ -147,7 +153,7 @@ impl Outage {
 
     /// The wait before the next attempt, or `None` once the bound is spent.
     /// The last wait is clipped so a final attempt lands on the deadline.
-    fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+    pub(super) fn next_delay(&mut self, now: Instant) -> Option<Duration> {
         let mut delay = backoff(self.failures);
         if let Some(deadline) = self.deadline {
             let remaining = deadline

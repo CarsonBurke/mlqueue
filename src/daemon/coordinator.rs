@@ -56,6 +56,12 @@ const IDLE_TICK_BACKSTOP: Duration = Duration::from_secs(5);
 /// How often a pass re-reads the host while measured state holds work back.
 /// PSI avg10 and MemAvailable move on this scale.
 const CONTROLLER_POLL: Duration = Duration::from_secs(1);
+/// Passes refresh telemetry at most this often; the runners' usage files
+/// change once a second.
+const TELEMETRY_PASS_EVERY_MS: i64 = 1_000;
+/// A `status` refreshes telemetry older than this: a quiet queue may not
+/// have run a pass for [`IDLE_TICK_BACKSTOP`].
+const TELEMETRY_STATUS_MAX_AGE_MS: i64 = 2_000;
 /// How often the contention file is rewritten while unchanged; runners
 /// treat one older than two minutes as stale.
 const CONTENTION_REFRESH: Duration = Duration::from_secs(10);
@@ -406,13 +412,63 @@ impl Coordinator {
             // the connection requests after a revision bump — is a `Status`
             // reply built here, so streaming never queries the database from a
             // connection task.
-            Op::Status | Op::Subscribe => Ok(Reply::Status(views::status_view(
+            Op::Status | Op::Subscribe => {
+                self.refresh_telemetry(TELEMETRY_STATUS_MAX_AGE_MS)?;
+                Ok(Reply::Status(views::status_view(
                 &self.conn,
                 &self.paths,
                 self.admission_blocked.is_some(),
                 self.admission.as_ref(),
                 admission::controlled(&self.config),
-            )?)),
+            )?))
+            }
+            Op::List(params) => {
+                let mut states = Vec::new();
+                for token in &params.states {
+                    match token.to_ascii_lowercase().as_str() {
+                        "active" => states.extend([
+                            JobState::Queued,
+                            JobState::Starting,
+                            JobState::Running,
+                            JobState::Held,
+                            JobState::NeedsAttention,
+                        ]),
+                        "finished" | "terminal" => states.extend([
+                            JobState::Succeeded,
+                            JobState::Failed,
+                            JobState::Cancelled,
+                            JobState::Lost,
+                            JobState::Skipped,
+                        ]),
+                        other => match other.parse::<JobState>() {
+                            Ok(state) => states.push(state),
+                            Err(_) => {
+                                return Err(ApiError::new(
+                                    error_codes::INVALID_ARGUMENT,
+                                    format!("unknown job state filter {token:?}"),
+                                ));
+                            }
+                        },
+                    }
+                }
+                states.sort_by_key(|s| s.as_str());
+                states.dedup();
+                let (rows, total) = db::list_jobs(&self.conn, params, &states, now_ms())?;
+                let scope = views::ViewScope::load(&self.conn)?;
+                let mut jobs = rows
+                    .iter()
+                    .map(|row| {
+                        views::job_view_in(&self.conn, &self.paths, &scope, row, false, self.admission.as_ref())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if params.compact {
+                    for job in &mut jobs {
+                        job.args.clear();
+                    }
+                }
+                fit_jobs_in_frame(&mut jobs, self.config.max_frame_bytes as usize);
+                Ok(Reply::Jobs { jobs, total })
+            }
             Op::SubscribeJob { job, after } => {
                 if after.is_some_and(|cursor| cursor < 0) {
                     return Err(ApiError::new(
@@ -1561,6 +1617,24 @@ impl Coordinator {
     // Scheduling
     // -----------------------------------------------------------------------
 
+    /// Refresh the admission's telemetry if it is older than `max_age_ms`.
+    fn refresh_telemetry(&mut self, max_age_ms: i64) -> Result<()> {
+        let now = now_ms();
+        let Some(adm) = self.admission.as_mut() else {
+            return Ok(());
+        };
+        if adm.telemetry.as_ref().is_some_and(|t| (0..max_age_ms).contains(&now.saturating_sub(t.at))) {
+            return Ok(());
+        }
+        let mut leases = Vec::new();
+        for (attempt, lease) in db::active_leases(&self.conn)? {
+            let started = db::attempt_row(&self.conn, attempt)?.and_then(|row| row.command_started_at);
+            leases.push((attempt, lease.job_id, started));
+        }
+        adm.refresh_telemetry(&self.paths, &leases, now);
+        Ok(())
+    }
+
     /// Attribute the latest VRAM reading to running attempts. Runs before
     /// any early return of a pass, so history is learned while paused or
     /// blocked too.
@@ -1735,6 +1809,8 @@ impl Coordinator {
     fn schedule(&mut self) -> Result<()> {
         self.contended.clear();
         self.observe_vram()?;
+        // Before any early return: paused or blocked is when readings matter.
+        self.refresh_telemetry(TELEMETRY_PASS_EVERY_MS)?;
         if self.admission_blocked.is_some() {
             // Blocked admission heals once the offending reservation is gone
             // or interpretable again (the operator cancelled or held the
@@ -2145,18 +2221,22 @@ impl Coordinator {
                 .filter(|scope| scope.at_own_limit && scope.memory_full >= limits.jobs_memory_full)
                 .filter_map(|scope| Some((scope.job?, scope.memory_full)))
                 .collect(),
-            memory_charges: running
+            charges: running
                 .iter()
                 .filter_map(|a| {
                     let (_, lease) = leases.iter().find(|(attempt, _)| *attempt == a.attempt_id)?;
-                    Some(protocol::MemoryCharge {
+                    Some(protocol::JobCharge {
                         job: lease.job_id,
-                        charge: a.memory_charge.max(a.resident),
+                        memory: a.memory_charge.max(a.resident),
                         resident: a.resident,
+                        cpu_millis: a.cpu_charge,
+                        vram: a.forecast.vram.max(a.vram.unwrap_or(0)),
+                        ramping: a.ramping,
                     })
                 })
                 .collect(),
             vram_never_fits: Vec::new(),
+            at: now,
         });
         if let Some(reason) = trip {
             if adm.gate.as_ref().is_none_or(|(gate, _)| *gate != Blocker::PressureBackoff) {
@@ -2749,6 +2829,13 @@ fn apply_mutation(
                 ),
             )?;
             db::advance_dependency_graph(tx, now)?;
+            if params.hold
+                && let Some(row) = db::job_row(tx, job)?
+                && row.state == JobState::Queued
+            {
+                db::update_job_state(tx, job, JobState::Held, None, now)?;
+                db::append_event(tx, Some(job), None, "job_held", "client", None)?;
+            }
             let row = db::job_row(tx, job)?.ok_or_else(|| api_not_found(job))?;
             Ok((
                 Reply::Submitted {
@@ -3546,6 +3633,27 @@ fn signal_orphan(pgid: i32, scope: Option<&str>, signal: i32) {
     }
 }
 
+/// Room a reply's envelope (request id, field names) needs beside its jobs.
+const FRAME_ENVELOPE_BYTES: usize = 4 * 1024;
+
+/// Shrink a `list` page until it fits one frame: halve it while more than
+/// one job is left, then drop the last job's arguments, the one field
+/// without a bound (a 300 KB command line is real). The reply keeps the
+/// full `total`, so a reader sees that rows were left out and narrows the
+/// filter. An oversized frame would otherwise read as an unreachable daemon.
+fn fit_jobs_in_frame(jobs: &mut Vec<protocol::JobView>, max_frame_bytes: usize) {
+    let budget = max_frame_bytes.saturating_sub(FRAME_ENVELOPE_BYTES);
+    let size = |jobs: &[protocol::JobView]| serde_json::to_vec(jobs).map_or(usize::MAX, |bytes| bytes.len());
+    while jobs.len() > 1 && size(jobs) > budget {
+        jobs.truncate(jobs.len() / 2);
+    }
+    if size(jobs) > budget
+        && let Some(job) = jobs.first_mut()
+    {
+        job.args.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3585,6 +3693,7 @@ mod tests {
             time_limit_ms: None,
             dependencies: Vec::new(),
             yield_policy: None,
+            hold: false,
         }
     }
 
@@ -4084,6 +4193,7 @@ mod tests {
             time_limit_ms: None,
             dependencies: Vec::new(),
             yield_policy: None,
+            hold: false,
         };
         let job = db::insert_job(&conn, &params, 1000).unwrap();
         let other = db::insert_job(&conn, &params, 1000).unwrap();
@@ -4269,5 +4379,30 @@ mod tests {
         time("status", 200, &mut || {
             views::status_view(&coordinator.conn, &paths, false, None, false).unwrap();
         });
+    }
+
+    /// An oversized page loses rows, then the one left loses its
+    /// arguments: never a frame the transport refuses.
+    #[test]
+    fn list_pages_shrink_to_fit_a_frame() {
+        let conn = db::open_in_memory().unwrap();
+        let paths = Paths {
+            runtime_dir: "/nonexistent/runtime".into(),
+            state_dir: "/nonexistent/state".into(),
+            config_file: "/nonexistent/config.toml".into(),
+        };
+        let mut params = submission(std::path::Path::new("/tmp"));
+        params.args = vec!["x".repeat(10_000)];
+        let id = db::insert_job(&conn, &params, 1).unwrap();
+        let row = db::job_row(&conn, id).unwrap().unwrap();
+        let view = views::job_view(&conn, &paths, &row, false, None).unwrap();
+        let mut jobs = vec![view; 100];
+        fit_jobs_in_frame(&mut jobs, 64 * 1024);
+        assert!(!jobs.is_empty() && jobs.len() < 100);
+        assert!(serde_json::to_vec(&jobs).unwrap().len() <= 60 * 1024);
+        let mut one = vec![jobs[0].clone()];
+        fit_jobs_in_frame(&mut one, 8 * 1024);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].args.is_empty());
     }
 }

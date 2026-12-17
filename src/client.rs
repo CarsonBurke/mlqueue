@@ -122,6 +122,42 @@ pub fn subscribe(
     }
 }
 
+/// One request on the async runtime, without retries: callers that ride out
+/// restarts own their retry policy. Bounded so a stalled daemon cannot hold
+/// a cancellable caller.
+pub async fn request_async(paths: &Paths, op: Op) -> Result<Reply, ClientError> {
+    let unavailable = |source| ClientError::Unavailable {
+        socket: paths.socket().display().to_string(),
+        source,
+    };
+    let request = Request {
+        protocol_version: protocol::PROTOCOL_VERSION,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        idempotency_key: None,
+        op,
+    };
+    let bytes = serde_json::to_vec(&request).expect("request serializes");
+    let frame = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut stream = tokio::net::UnixStream::connect(paths.socket()).await?;
+        protocol::write_frame(&mut stream, &bytes, protocol::DEFAULT_MAX_FRAME_BYTES).await?;
+        protocol::read_frame(&mut stream, protocol::DEFAULT_MAX_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed connection"))
+    })
+    .await
+    .map_err(|_| unavailable(io::Error::new(io::ErrorKind::TimedOut, "daemon did not reply")))?
+    .map_err(unavailable)?;
+    let response: Response = serde_json::from_slice(&frame)
+        .map_err(|err| unavailable(io::Error::new(io::ErrorKind::InvalidData, err.to_string())))?;
+    if let Some(error) = response.error {
+        return Err(ClientError::Daemon(error));
+    }
+    response
+        .reply
+        .context("daemon response carried neither reply nor error")
+        .map_err(ClientError::Other)
+}
+
 /// One asynchronous, job-scoped subscription. Quiet streams have no read
 /// timeout; EOF is an error, never evidence that the job completed.
 pub struct JobSubscription {
