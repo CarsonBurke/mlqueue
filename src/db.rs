@@ -678,6 +678,130 @@ pub fn status_jobs(conn: &Connection, recent_terminal: u32) -> Result<Vec<JobRow
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Compact summary of a job's latest attempt for status/list views.
+#[derive(Debug, Clone, Default)]
+pub struct AttemptSummary {
+    pub state: String,
+    pub started_at: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub term_signal: Option<i32>,
+}
+
+/// Latest attempt's state, start timestamp, and terminal exit status, for
+/// compact status/list views without loading full attempt histories.
+pub fn latest_attempt_summary(conn: &Connection, job_id: JobId) -> Result<Option<AttemptSummary>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT state, COALESCE(command_started_at, running_at), exit_code, term_signal
+         FROM attempts WHERE job_id = ?1 ORDER BY number DESC LIMIT 1",
+    )?;
+    Ok(stmt
+        .query_row([job_id], |row| {
+            Ok(AttemptSummary {
+                state: row.get(0)?,
+                started_at: row.get(1)?,
+                exit_code: row.get(2)?,
+                term_signal: row.get(3)?,
+            })
+        })
+        .optional()?)
+}
+
+fn escape_like(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('%');
+    // SQLite's built-in LOWER() is ASCII-only; fold ASCII to match it cleanly.
+    for ch in text.to_ascii_lowercase().chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+/// Query jobs across active and historical rows with optional filters.
+/// Returns `(rows, total_matching)`.
+pub fn list_jobs(
+    conn: &Connection,
+    params: &crate::protocol::ListParams,
+    states: &[JobState],
+    now: i64,
+) -> Result<(Vec<JobRow>, u64)> {
+    use rusqlite::types::Value;
+
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<Value> = Vec::new();
+
+    if !states.is_empty() {
+        let mut placeholders = Vec::with_capacity(states.len());
+        for state in states {
+            values.push(Value::Text(state.as_str().to_string()));
+            placeholders.push(format!("?{}", values.len()));
+        }
+        clauses.push(format!("state IN ({})", placeholders.join(", ")));
+    }
+    if let Some(name) = params.name_contains.as_deref().filter(|s| !s.is_empty()) {
+        values.push(Value::Text(escape_like(name)));
+        clauses.push(format!("LOWER(name) LIKE ?{} ESCAPE '\\'", values.len()));
+    }
+    if let Some(cwd) = params.cwd_contains.as_deref().filter(|s| !s.is_empty()) {
+        values.push(Value::Text(escape_like(cwd)));
+        let idx = values.len();
+        clauses.push(format!(
+            "(LOWER(cwd) LIKE ?{idx} ESCAPE '\\' \
+              OR LOWER(COALESCE(json_extract(context, '$.repository'), '')) LIKE ?{idx} ESCAPE '\\' \
+              OR LOWER(COALESCE(json_extract(context, '$.worktree'), '')) LIKE ?{idx} ESCAPE '\\' \
+              OR LOWER(COALESCE(json_extract(context, '$.subdirectory'), '')) LIKE ?{idx} ESCAPE '\\')"
+        ));
+    }
+    if let Some(parent) = params.parent {
+        values.push(Value::Integer(parent));
+        clauses.push(format!(
+            "CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?{}",
+            values.len()
+        ));
+    }
+    if let Some(since_ms) = params.since_ms {
+        let cutoff = now.saturating_sub(since_ms.max(0));
+        values.push(Value::Integer(cutoff));
+        clauses.push(format!(
+            "COALESCE(finished_at, updated_at, created_at) >= ?{}",
+            values.len()
+        ));
+    }
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+
+    let count_sql = format!("SELECT COUNT(*) FROM jobs{where_sql}");
+    let total: i64 = conn.query_row(&count_sql, rusqlite::params_from_iter(&values), |row| {
+        row.get(0)
+    })?;
+
+    let limit = match params.limit {
+        0 => 20,
+        n => n.min(500),
+    };
+    let mut query_values = values;
+    query_values.push(Value::Integer(i64::from(limit)));
+    let limit_idx = query_values.len();
+    let list_sql = format!(
+        "SELECT {JOB_COLUMNS} FROM jobs{where_sql}
+         ORDER BY CASE WHEN finished_at IS NULL THEN 0 ELSE 1 END,
+                  COALESCE(finished_at, created_at) DESC,
+                  id DESC
+         LIMIT ?{limit_idx}"
+    );
+    let mut stmt = conn.prepare(&list_sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(&query_values), job_from_row)?;
+    let jobs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((jobs, total.max(0) as u64))
+}
+
 pub fn update_job_state(
     conn: &Connection,
     id: JobId,
@@ -2165,6 +2289,7 @@ mod tests {
             time_limit_ms: None,
             dependencies: vec![],
             yield_policy: None,
+            hold: false,
         }
     }
 

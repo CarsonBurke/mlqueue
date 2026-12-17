@@ -8,10 +8,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
+use crate::cli_view::{JobSpec, expand_job_specs, fmt_duration_ms};
 use crate::domain::{JobId, JobState};
 use crate::follow_checks::{self, CheckRunner, FollowConfig, HookConfig};
 use crate::paths::Paths;
@@ -48,7 +49,12 @@ impl EventKind {
 
 #[derive(Args)]
 pub(crate) struct FollowArgs {
-    pub job: JobId,
+    /// One or more job IDs, comma lists, or ranges (e.g. 42, 42,43, 42-45).
+    #[arg(required = true)]
+    pub jobs: Vec<JobSpec>,
+    /// With multiple jobs, exit as soon as any one job reaches a terminal state.
+    #[arg(long)]
+    pub any: bool,
     /// Opt into intermediate events (comma-separated). Final outcome is always included.
     #[arg(long, value_enum, value_delimiter = ',')]
     events: Option<Vec<EventKind>>,
@@ -77,6 +83,21 @@ pub(crate) struct FollowArgs {
 }
 
 impl FollowArgs {
+    pub(crate) fn for_single(job: JobId, json: bool) -> Self {
+        Self {
+            jobs: vec![JobSpec(vec![job])],
+            any: false,
+            events: None,
+            config: None,
+            only_finish: false,
+            no_hooks: false,
+            no_checks: false,
+            timeout: Duration::from_secs(55 * 60),
+            reconnect_timeout: Duration::from_secs(5 * 60),
+            json,
+        }
+    }
+
     fn configure(&self) -> Result<FollowConfig> {
         let mut config = match &self.config {
             Some(path) => follow_checks::load(path)?,
@@ -103,6 +124,13 @@ impl FollowArgs {
 }
 
 pub(crate) fn run(paths: &Paths, args: FollowArgs) -> Result<i32> {
+    let job_ids = expand_job_specs(&args.jobs);
+    if job_ids.is_empty() {
+        bail!("at least one job ID is required");
+    }
+    if job_ids.len() > 1 && args.config.is_some() {
+        bail!("--config is only supported when following a single job");
+    }
     let config = args.configure()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -116,31 +144,47 @@ pub(crate) fn run(paths: &Paths, args: FollowArgs) -> Result<i32> {
         // subprocess groups, so a closed output pipe must run cleanup too.
         let mut pipe = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::pipe())?;
         let following = async {
-            let watching = async {
-                let (job, mut output) = follow(paths, &args, config).await?;
-                let (code, event) = finish(&mut output, job).await?;
-                Ok::<_, anyhow::Error>((code, event, output))
-            };
             // The deadline includes printing the outcome; explicitly selected
             // finish hooks may complete after it has been delivered.
             let deadline = Instant::now()
                 .checked_add(args.timeout)
                 .ok_or_else(|| anyhow::anyhow!("follow timeout is too large"))?;
-            let (code, event, mut output) = match tokio::time::timeout_at(deadline.into(), watching).await {
-                Ok(Err(error)) if error.is::<reconnect::DaemonGone>() => {
-                    output::diagnostic(&format!("[mlq] {error}\n")).await;
-                    return Ok(DAEMON_GONE_EXIT_CODE);
+            if job_ids.len() == 1 {
+                let job_id = job_ids[0];
+                let watching = async {
+                    let (job, mut output) = follow(paths, job_id, &args, config).await?;
+                    let (code, event) = finish(&mut output, job).await?;
+                    Ok::<_, anyhow::Error>((code, event, output))
+                };
+                let (code, event, mut output) = match tokio::time::timeout_at(deadline.into(), watching).await {
+                    Ok(Err(error)) if error.is::<reconnect::DaemonGone>() => {
+                        output::diagnostic(&format!("[mlq] {error}\n")).await;
+                        return Ok(DAEMON_GONE_EXIT_CODE);
+                    }
+                    Ok(result) => result?,
+                    Err(_) => {
+                        output::diagnostic(&format!("follow timed out after {} minutes\n", args.timeout.as_secs_f64() / 60.0)).await;
+                        return Ok::<i32, anyhow::Error>(124);
+                    }
+                };
+                if let Some(hooks) = &mut output.hooks {
+                    hooks.finish(&event).await;
                 }
-                Ok(result) => result?,
-                Err(_) => {
-                    output::diagnostic(&format!("follow timed out after {} minutes\n", args.timeout.as_secs_f64() / 60.0)).await;
-                    return Ok::<i32, anyhow::Error>(124);
+                Ok(code)
+            } else {
+                let watching = follow_many(paths, &job_ids, &args, config);
+                match tokio::time::timeout_at(deadline.into(), watching).await {
+                    Ok(Err(error)) if error.is::<reconnect::DaemonGone>() => {
+                        output::diagnostic(&format!("[mlq] {error}\n")).await;
+                        Ok(DAEMON_GONE_EXIT_CODE)
+                    }
+                    Ok(result) => result,
+                    Err(_) => {
+                        output::diagnostic(&format!("follow timed out after {} minutes\n", args.timeout.as_secs_f64() / 60.0)).await;
+                        Ok(124)
+                    }
                 }
-            };
-            if let Some(hooks) = &mut output.hooks {
-                hooks.finish(&event).await;
             }
-            Ok(code)
         };
         tokio::select! {
             biased;
@@ -156,12 +200,320 @@ pub(crate) fn run(paths: &Paths, args: FollowArgs) -> Result<i32> {
     })
 }
 
+const DIRECT_MULTI_SUBSCRIPTION_LIMIT: usize = 8;
+
+async fn follow_many(
+    paths: &Paths,
+    job_ids: &[JobId],
+    args: &FollowArgs,
+    config: FollowConfig,
+) -> Result<i32> {
+    if job_ids.len() > DIRECT_MULTI_SUBSCRIPTION_LIMIT {
+        return follow_many_multiplexed(paths, job_ids, args).await;
+    }
+
+    let mut writer = output::EventWriter::stdout()?;
+    let selected_events = config.events.unwrap_or_default();
+    let total = job_ids.len();
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for &job_id in job_ids {
+        let paths = paths.clone();
+        let reconnect_timeout = args.reconnect_timeout;
+        let selected = selected_events.clone();
+        let json_mode = args.json;
+        let ev_tx = ev_tx.clone();
+        join_set.spawn(async move {
+            let mut subscription = reconnect::Subscription::new(&paths, job_id, reconnect_timeout);
+            let mut initial = true;
+            loop {
+                let update = subscription.next().await?;
+                for event in &update.events {
+                    let kind = match event.event_type.as_str() {
+                        "attempt_running" => EventKind::Started,
+                        "retry_scheduled" => EventKind::Retry,
+                        "job_yielded" => EventKind::Yielded,
+                        "attempt_orphaned" | "attempt_quarantined" => EventKind::Attention,
+                        _ => continue,
+                    };
+                    if selected.iter().any(|e| e == kind.name()) {
+                        let mut line = Vec::new();
+                        if json_mode {
+                            serde_json::to_writer(
+                                &mut line,
+                                &json!({
+                                    "event": kind.name(),
+                                    "job": job_id,
+                                    "attempt": event.attempt_number,
+                                    "eventId": event.id,
+                                }),
+                            )?;
+                            writeln!(line)?;
+                        } else {
+                            write!(line, "job {job_id} {}", kind.name())?;
+                            if let Some(attempt) = event.attempt_number {
+                                write!(line, " attempt {attempt}")?;
+                            }
+                            writeln!(line)?;
+                        }
+                        let _ = ev_tx.send(line).await;
+                    }
+                }
+                let attempt = update.job.attempts.last();
+                if initial
+                    && selected.iter().any(|e| e == EventKind::Attention.name())
+                    && attempt.is_some_and(|a| matches!(a.state.as_str(), "orphaned" | "quarantined"))
+                {
+                    let mut line = Vec::new();
+                    if json_mode {
+                        serde_json::to_writer(
+                            &mut line,
+                            &json!({
+                                "event": "attention",
+                                "job": job_id,
+                                "attempt": attempt.map(|a| a.number),
+                                "message": "operator recovery required",
+                            }),
+                        )?;
+                        writeln!(line)?;
+                    } else {
+                        writeln!(line, "job {job_id} attention: operator recovery required")?;
+                    }
+                    let _ = ev_tx.send(line).await;
+                }
+                initial = false;
+                if !update.has_more && terminal(&update.job) {
+                    return Ok::<_, anyhow::Error>(update.job);
+                }
+            }
+        });
+    }
+    drop(ev_tx);
+
+    let mut completed = 0usize;
+    let mut first_nonzero: Option<i32> = None;
+    loop {
+        tokio::select! {
+            biased;
+            Some(line) = ev_rx.recv() => {
+                writer.write_all(&line).await?;
+            }
+            joined = join_set.join_next() => {
+                let Some(joined) = joined else {
+                    break;
+                };
+                let job = joined.map_err(|err| anyhow::anyhow!("follow task panicked: {err}"))??;
+                completed += 1;
+                let code = emit_many_finish(&mut writer, &job, completed, total, args.json).await?;
+                if code != 0 && first_nonzero.is_none() {
+                    first_nonzero = Some(code);
+                }
+                if args.any {
+                    join_set.abort_all();
+                    return Ok(code);
+                }
+            }
+        }
+    }
+    Ok(first_nonzero.unwrap_or(0))
+}
+
+/// Large multi-job follow (>8 jobs): uses a single `Op::Subscribe` stream so
+/// watching a big sweep never exhausts `mlqd`'s subscription slots.
+async fn follow_many_multiplexed(
+    paths: &Paths,
+    job_ids: &[JobId],
+    args: &FollowArgs,
+) -> Result<i32> {
+    use std::collections::{BTreeSet, HashSet};
+    use crate::protocol::{self, Op, Reply, Request, Response};
+
+    let mut writer = output::EventWriter::stdout()?;
+    let total = job_ids.len();
+    let mut pending: BTreeSet<JobId> = job_ids.iter().copied().collect();
+    let mut completed = 0usize;
+    let mut first_nonzero: Option<i32> = None;
+
+    // Fetch a single job via Show on the blocking pool.
+    let fetch_job = |paths: Paths, id: JobId| async move {
+        tokio::task::spawn_blocking(move || crate::client::request(&paths, Op::Show { job: id }, None))
+            .await
+            .map_err(|err| anyhow::anyhow!("show task panicked: {err}"))?
+            .map_err(|err| anyhow::anyhow!("{err}"))
+    };
+
+    // Initial check: immediately report already-terminal jobs and fail fast on missing IDs.
+    for &id in job_ids {
+        let Reply::Job { job } = fetch_job(paths.clone(), id).await? else {
+            anyhow::bail!("unexpected daemon reply for job {id}");
+        };
+        if terminal(&job) {
+            pending.remove(&id);
+            completed += 1;
+            let code = emit_many_finish(&mut writer, &job, completed, total, args.json).await?;
+            if code != 0 && first_nonzero.is_none() {
+                first_nonzero = Some(code);
+            }
+            if args.any {
+                return Ok(code);
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(first_nonzero.unwrap_or(0));
+    }
+
+    let mut disconnected_since: Option<Instant> = None;
+    loop {
+        let connected = async {
+            let mut stream = tokio::net::UnixStream::connect(paths.socket()).await?;
+            let req = Request {
+                protocol_version: protocol::PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                idempotency_key: None,
+                op: Op::Subscribe,
+            };
+            let bytes = serde_json::to_vec(&req)?;
+            protocol::write_frame(&mut stream, &bytes, protocol::DEFAULT_MAX_FRAME_BYTES).await?;
+            Ok::<_, anyhow::Error>(stream)
+        }
+        .await;
+
+        let mut stream = match connected {
+            Ok(stream) => {
+                disconnected_since = None;
+                stream
+            }
+            Err(_) => {
+                let since = *disconnected_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= args.reconnect_timeout {
+                    output::diagnostic("[mlq] daemon unreachable past reconnect timeout\n").await;
+                    return Ok(DAEMON_GONE_EXIT_CODE);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+
+        while let Ok(Some(frame)) =
+            protocol::read_frame(&mut stream, protocol::DEFAULT_MAX_FRAME_BYTES).await
+        {
+            let response: Response = match serde_json::from_slice(&frame) {
+                Ok(resp) => resp,
+                Err(_) => break,
+            };
+            let Some(Reply::Status(status)) = response.reply else {
+                if let Some(err) = response.error {
+                    anyhow::bail!("{}: {}", err.code, err.message);
+                }
+                break;
+            };
+            let active_ids: HashSet<JobId> = status
+                .jobs
+                .iter()
+                .filter(|j| j.finished_at.is_none())
+                .map(|j| j.id)
+                .collect();
+            let newly_done: Vec<JobId> = pending
+                .iter()
+                .copied()
+                .filter(|id| !active_ids.contains(id))
+                .collect();
+            for id in newly_done {
+                let Reply::Job { job } = fetch_job(paths.clone(), id).await? else {
+                    continue;
+                };
+                if !terminal(&job) {
+                    continue;
+                }
+                pending.remove(&id);
+                completed += 1;
+                let code = emit_many_finish(&mut writer, &job, completed, total, args.json).await?;
+                if code != 0 && first_nonzero.is_none() {
+                    first_nonzero = Some(code);
+                }
+                if args.any {
+                    return Ok(code);
+                }
+            }
+            if pending.is_empty() {
+                return Ok(first_nonzero.unwrap_or(0));
+            }
+        }
+        // Stream ended (e.g. daemon restart): loop and reconnect.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn emit_many_finish(
+    writer: &mut output::EventWriter,
+    job: &JobView,
+    completed: usize,
+    total: usize,
+    json_mode: bool,
+) -> Result<i32> {
+    let attempt = job
+        .attempts
+        .last()
+        .filter(|attempt| attempt.state == job.state);
+    let code = crate::cli::outcome_exit_code(
+        job.state == "succeeded",
+        attempt.and_then(|a| a.exit_code).or(job.exit_code),
+        attempt.and_then(|a| a.term_signal).or(job.term_signal),
+    );
+    let reason = job
+        .state_reason
+        .as_deref()
+        .or(attempt.and_then(|a| a.message.as_deref()));
+    let duration_ms = match (job.started_at, job.finished_at) {
+        (Some(s), Some(f)) if f >= s => Some((f - s) as u64),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    if json_mode {
+        let mut payload = json!({
+            "event": "finished",
+            "job": job.id,
+            "name": job.name,
+            "state": job.state,
+            "exitCode": code,
+            "completed": completed,
+            "total": total,
+        });
+        if let Some(ms) = duration_ms {
+            payload["durationMs"] = json!(ms);
+        }
+        if let Some(reason) = reason {
+            payload["message"] = Value::String(one_line(reason, 240));
+        }
+        serde_json::to_writer(&mut out, &payload)?;
+        writeln!(out)?;
+    } else {
+        write!(
+            out,
+            "job {} [{}] finished {} (exit {})",
+            job.id, job.name, job.state, code
+        )?;
+        if let Some(ms) = duration_ms {
+            write!(out, " in {}", fmt_duration_ms(ms))?;
+        }
+        if let Some(reason) = reason {
+            write!(out, ": {}", one_line(reason, 240))?;
+        }
+        writeln!(out, " [{completed}/{total}]")?;
+    }
+    writer.write_all(&out).await?;
+    Ok(code)
+}
+
 async fn follow(
     paths: &Paths,
+    job_id: JobId,
     args: &FollowArgs,
     config: FollowConfig,
 ) -> Result<(JobView, Output)> {
-    let mut subscription = reconnect::Subscription::new(paths, args.job, args.reconnect_timeout);
+    let mut subscription = reconnect::Subscription::new(paths, job_id, args.reconnect_timeout);
     let mut checks = CheckRunner::new(config.checks);
     let mut output = Output {
         writer: output::EventWriter::stdout()?,
@@ -197,7 +549,7 @@ async fn follow(
                 .emit(
                     kind,
                     &json!({
-                        "event": kind.name(), "job": args.job, "attempt": event.attempt_number,
+                        "event": kind.name(), "job": job_id, "attempt": event.attempt_number,
                         "eventId": event.id,
                     }),
                 )
@@ -211,7 +563,7 @@ async fn follow(
                 .emit(
                     EventKind::Attention,
                     &json!({
-                        "event": "attention", "job": args.job, "attempt": attempt.map(|a| a.number),
+                        "event": "attention", "job": job_id, "attempt": attempt.map(|a| a.number),
                         "message": "operator recovery required",
                     }),
                 )
@@ -250,7 +602,7 @@ async fn follow(
                             finding
                         }).collect::<Vec<_>>();
                         output.emit(EventKind::Warning, &json!({
-                            "event": "warning", "job": args.job,
+                            "event": "warning", "job": job_id,
                             "attempt": update.job.attempts.last().map(|a| a.number),
                             "findings": findings,
                             "suppressed": suppressed,

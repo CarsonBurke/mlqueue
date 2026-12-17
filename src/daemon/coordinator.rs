@@ -413,6 +413,51 @@ impl Coordinator {
                 self.admission.as_ref(),
                 admission::controlled(&self.config),
             )?)),
+            Op::List(params) => {
+                let mut states = Vec::new();
+                for token in &params.states {
+                    match token.to_ascii_lowercase().as_str() {
+                        "active" => states.extend([
+                            JobState::Queued,
+                            JobState::Starting,
+                            JobState::Running,
+                            JobState::Held,
+                            JobState::NeedsAttention,
+                        ]),
+                        "finished" | "terminal" => states.extend([
+                            JobState::Succeeded,
+                            JobState::Failed,
+                            JobState::Cancelled,
+                            JobState::Lost,
+                            JobState::Skipped,
+                        ]),
+                        other => match other.parse::<JobState>() {
+                            Ok(state) => states.push(state),
+                            Err(_) => {
+                                return Err(ApiError::new(
+                                    error_codes::INVALID_ARGUMENT,
+                                    format!("unknown job state filter {token:?}"),
+                                ));
+                            }
+                        },
+                    }
+                }
+                states.sort_by_key(|s| s.as_str());
+                states.dedup();
+                let (rows, total) = db::list_jobs(&self.conn, params, &states, now_ms())?;
+                let mut jobs = rows
+                    .iter()
+                    .map(|row| {
+                        views::job_view(&self.conn, &self.paths, row, false, self.admission.as_ref())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if params.compact {
+                    for job in &mut jobs {
+                        job.args.clear();
+                    }
+                }
+                Ok(Reply::Jobs { jobs, total })
+            }
             Op::SubscribeJob { job, after } => {
                 if after.is_some_and(|cursor| cursor < 0) {
                     return Err(ApiError::new(
@@ -2136,6 +2181,9 @@ impl Coordinator {
             cpu_charged_millis: running.iter().map(|a| a.cpu_charge).sum(),
             cpu_grant_cap_millis: limits.cpu_grant_cap_millis,
             vram_free: host.vram_free,
+            vram_total: host.vram_total,
+            gpu_util_pct: host.gpu_util_pct,
+            gpu_power_w: host.gpu_power_w,
             window: adm.window.size,
             ramping: ramping.len() as u32,
             gate: None,
@@ -2153,6 +2201,22 @@ impl Coordinator {
                         job: lease.job_id,
                         charge: a.memory_charge.max(a.resident),
                         resident: a.resident,
+                    })
+                })
+                .collect(),
+            live_jobs: running
+                .iter()
+                .filter_map(|a| {
+                    let (_, lease) = leases.iter().find(|(attempt, _)| *attempt == a.attempt_id)?;
+                    Some(protocol::LiveJobMetrics {
+                        job: lease.job_id,
+                        resident: a.resident,
+                        memory_charge: a.memory_charge.max(a.resident),
+                        cpu_millis: a.cpu_charge,
+                        cpu_granted_millis: a.forecast.cpu_millis,
+                        vram_used: a.vram,
+                        vram_charge: a.forecast.vram.max(a.vram.unwrap_or(0)),
+                        ramping: a.ramping,
                     })
                 })
                 .collect(),
@@ -2749,6 +2813,13 @@ fn apply_mutation(
                 ),
             )?;
             db::advance_dependency_graph(tx, now)?;
+            if params.hold
+                && let Some(row) = db::job_row(tx, job)?
+                && row.state == JobState::Queued
+            {
+                db::update_job_state(tx, job, JobState::Held, None, now)?;
+                db::append_event(tx, Some(job), None, "job_held", "client", None)?;
+            }
             let row = db::job_row(tx, job)?.ok_or_else(|| api_not_found(job))?;
             Ok((
                 Reply::Submitted {
@@ -3585,6 +3656,7 @@ mod tests {
             time_limit_ms: None,
             dependencies: Vec::new(),
             yield_policy: None,
+            hold: false,
         }
     }
 
@@ -4084,6 +4156,7 @@ mod tests {
             time_limit_ms: None,
             dependencies: Vec::new(),
             yield_policy: None,
+            hold: false,
         };
         let job = db::insert_job(&conn, &params, 1000).unwrap();
         let other = db::insert_job(&conn, &params, 1000).unwrap();

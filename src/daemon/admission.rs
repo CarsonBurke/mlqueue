@@ -45,6 +45,8 @@ pub struct VramReading {
     pub at_ms: i64,
     pub free: u64,
     pub total: u64,
+    pub gpu_util_pct: Option<u32>,
+    pub gpu_power_w: Option<u32>,
     /// Per process: (pid, bytes).
     pub processes: Vec<(i32, u64)>,
 }
@@ -375,6 +377,8 @@ impl Admission {
             mem_total,
             vram_free: vram.as_ref().map(|reading| reading.free),
             vram_total: vram.as_ref().map(|reading| reading.total),
+            gpu_util_pct: vram.as_ref().and_then(|reading| reading.gpu_util_pct),
+            gpu_power_w: vram.as_ref().and_then(|reading| reading.gpu_power_w),
             slice_room,
             vram_probed: self.vram.is_some(),
             // Set by the pass, which knows the leases.
@@ -938,39 +942,66 @@ fn run_with_timeout(probe: &str, args: &[&str]) -> std::io::Result<String> {
 }
 
 fn probe_once(probe: &str) -> std::io::Result<VramReading> {
-    let gpu = run_with_timeout(
-        probe,
-        &["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
-    )?;
     let apps = run_with_timeout(
         probe,
         &["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
     )?;
-    parse_probe(&gpu, &apps)
-        .map(|(free, total, processes)| VramReading {
-            at: Some(Instant::now()),
-            at_ms: now_ms(),
-            free,
-            total,
-            processes,
-        })
+    // Prefer 4-column query (with GPU util & power), but fall back cleanly to
+    // the 2-column query so custom probe scripts or older drivers never stall
+    // GPU admission.
+    let gpu = run_with_timeout(
+        probe,
+        &[
+            "--query-gpu=memory.free,memory.total,utilization.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ],
+    );
+    if let Ok(gpu) = gpu
+        && let Some(reading) = parse_probe_reading(&gpu, &apps)
+    {
+        return Ok(reading);
+    }
+    let gpu = run_with_timeout(
+        probe,
+        &["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+    )?;
+    parse_probe_reading(&gpu, &apps)
         .ok_or_else(|| std::io::Error::other("unparseable nvidia-smi output"))
 }
 
 /// Free and total VRAM, and per-process use as `(pid, bytes)`.
+#[cfg(test)]
 pub type Probe = (u64, u64, Vec<(i32, u64)>);
 
 /// `free, total` MiB per GPU (summed over GPUs: placement across cards is
-/// not modelled) and `pid, MiB` lines, to bytes.
-pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
+/// not modelled), optional `utilization.gpu` (%) and `power.draw` (W),
+/// and `pid, MiB` lines, to bytes.
+pub fn parse_probe_reading(gpu: &str, apps: &str) -> Option<VramReading> {
     let mut free = 0u64;
     let mut total = 0u64;
-    let mut cards = 0;
+    let mut cards = 0u32;
+    let mut util_sum = 0u64;
+    let mut util_cards = 0u32;
+    let mut power_sum = 0.0f64;
+    let mut power_cards = 0u32;
     for line in gpu.lines().filter(|line| !line.trim().is_empty()) {
-        let (f, t) = line.split_once(',')?;
-        free += f.trim().parse::<u64>().ok()?;
-        total += t.trim().parse::<u64>().ok()?;
+        let mut cols = line.split(',');
+        let f = cols.next()?.trim().parse::<u64>().ok()?;
+        let t = cols.next()?.trim().parse::<u64>().ok()?;
+        free = free.saturating_add(f);
+        total = total.saturating_add(t);
         cards += 1;
+        if let Some(u) = cols.next().and_then(|s| s.trim().parse::<u64>().ok()) {
+            util_sum = util_sum.saturating_add(u);
+            util_cards += 1;
+        }
+        if let Some(p) = cols.next().and_then(|s| s.trim().parse::<f64>().ok())
+            && p.is_finite()
+            && p >= 0.0
+        {
+            power_sum += p;
+            power_cards += 1;
+        }
     }
     if cards == 0 {
         return None;
@@ -979,10 +1010,29 @@ pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
         .lines()
         .filter_map(|line| {
             let (pid, used) = line.split_once(',')?;
-            Some((pid.trim().parse().ok()?, used.trim().parse::<u64>().ok()? * resources::MIB))
+            Some((
+                pid.trim().parse().ok()?,
+                used.trim().parse::<u64>().ok()?.saturating_mul(resources::MIB),
+            ))
         })
         .collect();
-    Some((free * resources::MIB, total * resources::MIB, processes))
+    Some(VramReading {
+        at: Some(Instant::now()),
+        at_ms: now_ms(),
+        free: free.saturating_mul(resources::MIB),
+        total: total.saturating_mul(resources::MIB),
+        gpu_util_pct: (util_cards > 0).then(|| (util_sum / u64::from(util_cards)) as u32),
+        gpu_power_w: (power_cards > 0).then(|| power_sum.round() as u32),
+        processes,
+    })
+}
+
+/// `free, total` MiB per GPU (summed over GPUs: placement across cards is
+/// not modelled) and `pid, MiB` lines, to bytes.
+#[cfg(test)]
+pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
+    let reading = parse_probe_reading(gpu, apps)?;
+    Some((reading.free, reading.total, reading.processes))
 }
 
 #[cfg(test)]
@@ -1499,5 +1549,15 @@ mod tests {
         assert!(parse_probe("", "").is_none());
         let (_, _, none) = parse_probe("100, 200\n", "").unwrap();
         assert!(none.is_empty());
+
+        let rich = parse_probe_reading("28000, 32607, 64, 210.4\n", "").unwrap();
+        assert_eq!(rich.free, 28000 * resources::MIB);
+        assert_eq!(rich.total, 32607 * resources::MIB);
+        assert_eq!(rich.gpu_util_pct, Some(64));
+        assert_eq!(rich.gpu_power_w, Some(210));
+
+        let na = parse_probe_reading("12000, 16000, [N/A], [N/A]\n", "").unwrap();
+        assert_eq!(na.gpu_util_pct, None);
+        assert_eq!(na.gpu_power_w, None);
     }
 }

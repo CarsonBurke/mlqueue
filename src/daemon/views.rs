@@ -73,6 +73,7 @@ pub fn attempt_view(paths: &Paths, attempt: &AttemptRow) -> AttemptView {
         term_signal: attempt.term_signal,
         message: attempt.message.clone(),
         created_at: attempt.created_at,
+        started_at: attempt.command_started_at.or(attempt.running_at),
         finished_at: attempt.finished_at,
         yield_requested_at: attempt.yield_requested_at,
         yield_reason: attempt.yield_reason.clone(),
@@ -83,8 +84,10 @@ pub fn attempt_view(paths: &Paths, attempt: &AttemptRow) -> AttemptView {
 
 fn attempt_resources_view(
     conn: &Connection,
+    paths: &Paths,
     attempt: &AttemptRow,
     declared: &Declared,
+    live: Option<&Admission>,
 ) -> Result<Option<AttemptResourcesView>> {
     let Some(row) = db::attempt_resources(conn, attempt.id)? else {
         return Ok(None);
@@ -97,11 +100,23 @@ fn attempt_resources_view(
         .into_iter()
         .chain(vram_warnings(row.vram_peak, declared))
         .collect();
+    // For a running attempt, surface the runner's live usage.json and live VRAM
+    // peak without running post-hoc under/over-declaration warnings on it.
+    let is_live = !attempt.state.is_terminal();
+    let usage = match row.usage {
+        Some(usage) => Some(usage),
+        None if is_live => super::admission::usage(paths, attempt.id),
+        None => None,
+    };
+    let vram_peak = row
+        .vram_peak
+        .or_else(|| is_live.then(|| live.and_then(|adm| adm.vram_peaks.get(&attempt.id).copied())).flatten());
     Ok(Some(AttemptResourcesView {
         forecast: row.forecast,
         cpus: row.cpus,
         scope: row.scope_unit,
-        usage: row.usage,
+        usage,
+        vram_peak,
         warnings,
     }))
 }
@@ -316,12 +331,45 @@ pub fn job_view(
             .iter()
             .map(|attempt| {
                 let mut view = attempt_view(paths, attempt);
-                view.resources = attempt_resources_view(conn, attempt, &job.declared)?;
+                view.resources = attempt_resources_view(conn, paths, attempt, &job.declared, live)?;
                 Ok(view)
             })
             .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
+    };
+    let latest_summary = if let Some(last) = attempts.last() {
+        Some(db::AttemptSummary {
+            state: last.state.clone(),
+            started_at: last.started_at,
+            exit_code: last.exit_code,
+            term_signal: last.term_signal,
+        })
+    } else if job.attempt_count > 0 {
+        db::latest_attempt_summary(conn, job.id)?
+    } else {
+        None
+    };
+    // Only expose start time and exit status when the latest attempt actually
+    // belongs to the job's current live run or final terminal outcome — never
+    // leak a prior failed/yielded attempt onto a queued, held, or pre-retry
+    // cancelled job.
+    let (started_at, exit_code, term_signal) = match latest_summary {
+        Some(s) if job.state.is_terminal() && s.state == job.state.as_str() => {
+            (s.started_at, s.exit_code, s.term_signal)
+        }
+        Some(s)
+            if matches!(
+                job.state,
+                JobState::Starting | JobState::Running | JobState::NeedsAttention
+            ) && !s
+                .state
+                .parse::<crate::domain::AttemptState>()
+                .is_ok_and(crate::domain::AttemptState::is_terminal) =>
+        {
+            (s.started_at, None, None)
+        }
+        _ => (None, None, None),
     };
     let forecast = live
         .filter(|_| matches!(job.state, JobState::Queued | JobState::Held))
@@ -387,7 +435,10 @@ pub fn job_view(
         attempt_count: job.attempt_count,
         created_at: job.created_at,
         updated_at: job.updated_at,
+        started_at,
         finished_at: job.finished_at,
+        exit_code,
+        term_signal,
         dependencies,
         attempts,
         cancel_requested,

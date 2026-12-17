@@ -1,7 +1,6 @@
 //! The `mlq` CLI: argument parsing, environment capture, idempotency-key
 //! generation, and human/JSON rendering of daemon replies.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU8;
@@ -11,16 +10,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
+use crate::cli_view::{
+    self, JobSpec, LOGS_BOUNDED_MAX_BYTES, SEE_MAX_BYTES, SEE_STDERR_TAIL_DEFAULT,
+    SEE_STDOUT_TAIL_DEFAULT, STATUS_FINISHED_DEFAULT_LIMIT, STATUS_RECENT_DEFAULT_LIMIT,
+    StatusOptions, expand_job_specs,
+};
 use crate::client::{self, ClientError};
 use crate::domain::{
     AttemptState, DEFAULT_YIELD_EXIT_CODE, DependencyCondition, JobId, YieldPolicy, YieldSignal,
+    now_ms,
 };
 use crate::paths::Paths;
-use crate::resources::Declared;
 use crate::protocol::{
-    DependencySpec, EventView, JobView, LogPathsView, Op, Reply, ResolveAs, StatusView,
+    DependencySpec, EventView, JobView, ListParams, LogPathsView, Op, Reply, ResolveAs,
     SubmitParams,
 };
+use crate::resources::Declared;
 use crate::systemd::{self, DAEMON_SERVICE};
 use crate::update;
 
@@ -38,11 +43,6 @@ const SENSITIVE_MARKERS: &[&str] = &[
     "CREDENTIAL",
     "PRIVATE",
 ];
-
-const STATUS_NAME_WIDTH: usize = 32;
-const STATUS_QUEUE_LIMIT: usize = 10;
-const STATUS_FINISHED_LIMIT: usize = 10;
-const STATUS_HELD_LIMIT: usize = 10;
 
 #[derive(Parser)]
 #[command(
@@ -63,16 +63,11 @@ struct Cli {
 enum Command {
     /// Submit a command to the queue.
     Submit(SubmitArgs),
-    /// Show queue state, concurrency declarations, and admission reasons.
-    Status {
-        #[arg(long)]
-        watch: bool,
-        /// Show only the most recent finished runs (not the live queue).
-        #[arg(short = 'f', long)]
-        finished: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    /// Show compact queue state, host/GPU headroom, active runs, and recent outcomes.
+    Status(StatusArgs),
+    /// Query and filter active and historical jobs beyond the status window.
+    #[command(alias = "ls")]
+    List(ListArgs),
     /// Stream queue snapshots as newline-delimited JSON (one complete snapshot
     /// per line, flushed immediately) for programmatic consumers.
     Subscribe,
@@ -82,16 +77,33 @@ enum Command {
         #[arg(long)]
         tts_backend: Option<String>,
     },
-    /// Show one job in detail, including its attempts.
+    /// Show one or more jobs in detail, including attempts and resource peaks.
     Show {
-        job: JobId,
+        /// One or more job IDs, comma lists, or ranges (e.g. 42, 42,43, 42-45).
+        #[arg(required = true)]
+        jobs: Vec<JobSpec>,
+        /// Print the full command line without truncating long inline scripts.
+        #[arg(long, alias = "full")]
+        full_command: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Inspect one job: detail and latest stdout. Omit JOB to pick the most
-    /// recently submitted job.
+    /// Inspect one job: detail plus bounded stdout and stderr tails. Omit JOB
+    /// to pick the most recently submitted job.
     See {
         job: Option<JobId>,
+        /// Lines to show from the end of stdout (and stderr, capped at 30 unless set).
+        #[arg(short = 'n', long, conflicts_with = "all")]
+        tail: Option<usize>,
+        /// Print complete stdout and stderr without tail truncation.
+        #[arg(long, conflicts_with = "tail")]
+        all: bool,
+        /// Show only stderr (omit stdout).
+        #[arg(long)]
+        stderr: bool,
+        /// Print the full command line without truncation.
+        #[arg(long, alias = "full")]
+        full_command: bool,
         #[arg(long)]
         json: bool,
     },
@@ -102,20 +114,32 @@ enum Command {
         #[arg(long)]
         attempt: Option<i64>,
         /// Read stderr instead of stdout.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "both")]
         stderr: bool,
+        /// Print both stdout and stderr (omitting empty streams).
+        #[arg(short = 'b', long, conflicts_with_all = ["stderr", "follow"])]
+        both: bool,
+        /// Show only the last N lines (combinable with --follow).
+        #[arg(short = 'n', long, conflicts_with_all = ["head", "path"])]
+        tail: Option<usize>,
+        /// Show only the first N lines.
+        #[arg(long, conflicts_with_all = ["tail", "follow", "path"])]
+        head: Option<usize>,
+        /// Print the log file path(s) instead of contents.
+        #[arg(long, conflicts_with_all = ["follow", "tail", "head"])]
+        path: bool,
         #[arg(long, short = 'f')]
         follow: bool,
     },
-    /// Subscribe until terminal, printing only the final outcome by default.
-    /// Exit with the command's outcome (or 128+signal), or 124 on --timeout.
-    /// Reconnects across daemon restarts; exits 200 if mlqd stays unreachable
-    /// past --reconnect-timeout.
+    /// Subscribe to one or more jobs until terminal (or --any for first done).
+    /// Exits with the command's outcome (or 128+signal), 124 on --timeout,
+    /// or 200 if mlqd stays unreachable past --reconnect-timeout.
     Follow(crate::follow::FollowArgs),
-    /// Cancel a job. Running work receives SIGTERM; --force escalates to
-    /// SIGKILL after the configured grace period.
+    /// Cancel one or more jobs. Running work receives SIGTERM; --force
+    /// escalates to SIGKILL after the configured grace period.
     Cancel {
-        job: JobId,
+        #[arg(required = true)]
+        jobs: Vec<JobSpec>,
         #[arg(long)]
         force: bool,
         #[arg(long)]
@@ -137,15 +161,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Hold a queued job so the scheduler skips it.
+    /// Hold one or more queued jobs so the scheduler skips them.
     Hold {
-        job: JobId,
+        #[arg(required = true)]
+        jobs: Vec<JobSpec>,
         #[arg(long)]
         json: bool,
     },
-    /// Release a held job back to the queue.
+    /// Release one or more held jobs back to the queue.
     Release {
-        job: JobId,
+        #[arg(required = true)]
+        jobs: Vec<JobSpec>,
         #[arg(long)]
         json: bool,
     },
@@ -160,28 +186,32 @@ enum Command {
         json: bool,
     },
 
-    /// Requeue a failed or lost job for one more attempt.
+    /// Requeue one or more failed or lost jobs for one more attempt.
     Retry {
-        job: JobId,
+        #[arg(required = true)]
+        jobs: Vec<JobSpec>,
         #[arg(long)]
         json: bool,
     },
-    /// Change a queued or live job's concurrency declaration. `auto` hands
+    /// Change queued or live job(s)' concurrency declaration. `auto` hands
     /// the choice back to the daemon.
     SetMaxParallelRuns {
-        job: JobId,
+        /// Job ID, comma list, or range (e.g. 42, 42,43, 42-45).
+        jobs: JobSpec,
         #[arg(value_parser = parse_max_parallel)]
         max_parallel_runs: MaxParallel,
         #[arg(long)]
         json: bool,
     },
-    /// Change a queued or held job's resource declarations. `none` clears one.
+    /// Change queued or held job(s)' resource declarations. `none` clears one.
     ///
     /// On a running job, `--memory` and `--vram` lower what admission
     /// charges its attempt (never raise it); its cpuset and memory limit
     /// stay as it started, and later attempts get the new declaration.
     SetResources {
-        job: JobId,
+        /// One or more job IDs, comma lists, or ranges (e.g. 42, 42,43, 42-45).
+        #[arg(required = true)]
+        jobs: Vec<JobSpec>,
         /// Hard memory cap (e.g. 6G): the attempt's MemoryMax.
         #[arg(long, value_parser = parse_size_or_none)]
         memory: Option<u64>,
@@ -198,18 +228,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change a queued or held job's scheduling priority.
+    /// Change queued or held job(s)' scheduling priority.
     SetPriority {
-        job: JobId,
+        /// Job ID, comma list, or range (e.g. 42, 42,43, 42-45).
+        jobs: JobSpec,
         /// Higher values run before lower values; equal priorities remain FIFO.
         #[arg(allow_hyphen_values = true)]
         priority: i64,
         #[arg(long)]
         json: bool,
     },
-    /// Change the per-attempt wall-clock limit of a queued or live job.
+    /// Change the per-attempt wall-clock limit of queued or live job(s).
     SetTimeLimit {
-        job: JobId,
+        /// Job ID, comma list, or range (e.g. 42, 42,43, 42-45).
+        jobs: JobSpec,
         /// New limit (e.g. "30m", "2h"), measured from command spawn.
         #[arg(
             value_parser = humantime::parse_duration,
@@ -331,6 +363,80 @@ fn parse_resolve_as(value: &str) -> Result<ResolveAsArg, String> {
 }
 
 #[derive(Args)]
+struct StatusArgs {
+    #[arg(long)]
+    watch: bool,
+    /// Show only finished runs.
+    #[arg(short = 'f', long)]
+    finished: bool,
+    /// Expand held jobs instead of collapsing to a summary line.
+    #[arg(long)]
+    held: bool,
+    /// Do not truncate queued or held sections.
+    #[arg(short = 'a', long)]
+    all: bool,
+    /// Maximum rows per section (queued, held, or finished).
+    #[arg(short = 'n', long)]
+    limit: Option<usize>,
+    /// Recent finished runs included in default status (0 hides them).
+    #[arg(long, default_value_t = STATUS_RECENT_DEFAULT_LIMIT)]
+    recent: usize,
+    /// Filter jobs whose name contains TEXT (case-insensitive).
+    #[arg(long = "match")]
+    name_match: Option<String>,
+    /// Filter jobs whose repo/worktree/cwd contains TEXT (case-insensitive).
+    #[arg(long)]
+    repo: Option<String>,
+    /// Show raw eligibility strings and scheduler internals (window, ramping).
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// Filter by states (comma-separated: running, queued, held, failed, succeeded, cancelled, active, finished).
+    #[arg(long, value_delimiter = ',')]
+    state: Vec<String>,
+    /// Shorthand for --state failed.
+    #[arg(long)]
+    failed: bool,
+    /// Shorthand for --state active.
+    #[arg(long)]
+    active: bool,
+    /// Shorthand for --state finished.
+    #[arg(long)]
+    finished: bool,
+    /// Shorthand for --state held.
+    #[arg(long)]
+    held: bool,
+    /// Shorthand for --state queued.
+    #[arg(long)]
+    queued: bool,
+    /// Filter jobs whose name contains TEXT (case-insensitive).
+    #[arg(long = "match")]
+    name_match: Option<String>,
+    /// Filter jobs whose repo/worktree/cwd contains TEXT (case-insensitive).
+    #[arg(long)]
+    repo: Option<String>,
+    /// Show children submitted from inside JOB.
+    #[arg(long)]
+    parent: Option<JobId>,
+    /// Only jobs updated/finished within DURATION (e.g. "2h", "30m", "1d").
+    #[arg(long, value_parser = humantime::parse_duration)]
+    since: Option<Duration>,
+    /// Maximum jobs to return (1..=500, default 20).
+    #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
+    limit: u32,
+    /// Print only job IDs, one per line (for shell composition).
+    #[arg(long)]
+    ids: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct SubmitArgs {
     /// Job name (defaults to the executable's basename).
     #[arg(long)]
@@ -404,6 +510,16 @@ struct SubmitArgs {
     /// killed as stalled.
     #[arg(long)]
     no_parent: bool,
+    /// Submit directly in held state so the job will not start until released.
+    #[arg(long, conflicts_with = "follow")]
+    hold: bool,
+    /// Print only the numeric job ID (for scripting/dependency chaining).
+    #[arg(short = 'q', long, alias = "id-only", conflicts_with = "json")]
+    quiet: bool,
+    /// Submit and immediately follow the job until it finishes, exiting with
+    /// its outcome code.
+    #[arg(long, alias = "wait", conflicts_with = "hold")]
+    follow: bool,
     #[arg(long)]
     json: bool,
     /// The command to run, after `--`.
@@ -442,33 +558,33 @@ pub fn main() -> Result<()> {
 
     match cli.command {
         Command::Submit(args) => submit(&paths, args, key),
-        Command::Status {
-            watch,
-            finished,
-            json,
-        } => status(&paths, watch, finished, json),
+        Command::Status(args) => status(&paths, args),
+        Command::List(args) => list_jobs(&paths, args),
         Command::Subscribe => subscribe(&paths),
         Command::FollowTts { tts_backend } => follow_tts(&paths, tts_backend.as_deref()),
-        Command::Show { job, json } => {
-            let reply = send(&paths, Op::Show { job }, None)?;
-            let Reply::Job { mut job } = reply else {
-                bail!(client::unexpected("job"))
-            };
-            ContextCache::default().enrich(&mut job);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&job)?);
-            } else {
-                print_job_detail(&job);
-            }
-            Ok(())
-        }
-        Command::See { job, json } => see(&paths, job, json),
+        Command::Show {
+            jobs,
+            full_command,
+            json,
+        } => show_jobs(&paths, &expand_job_specs(&jobs), full_command, json),
+        Command::See {
+            job,
+            tail,
+            all,
+            stderr,
+            full_command,
+            json,
+        } => see(&paths, job, tail, all, stderr, full_command, json),
         Command::Logs {
             job,
             attempt,
             stderr,
+            both,
+            tail,
+            head,
+            path,
             follow,
-        } => logs(&paths, job, attempt, stderr, follow),
+        } => logs(&paths, job, attempt, stderr, both, tail, head, path, follow),
         Command::Follow(args) => {
             let code = crate::follow::run(&paths, args)?;
             if code != 0 {
@@ -476,9 +592,13 @@ pub fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Cancel { job, force, json } => {
-            mutate_job(&paths, Op::Cancel { job, force }, key, json)
-        }
+        Command::Cancel { jobs, force, json } => mutate_jobs(
+            &paths,
+            &expand_job_specs(&jobs),
+            |job| Op::Cancel { job, force },
+            key,
+            json,
+        ),
         Command::Yield {
             job,
             reason,
@@ -501,13 +621,27 @@ pub fn main() -> Result<()> {
                 json,
             )
         }
-        Command::Hold { job, json } => mutate_job(&paths, Op::Hold { job }, key, json),
-        Command::Release { job, json } => mutate_job(&paths, Op::Release { job }, key, json),
+        Command::Hold { jobs, json } => {
+            mutate_jobs(&paths, &expand_job_specs(&jobs), |job| Op::Hold { job }, key, json)
+        }
+        Command::Release { jobs, json } => mutate_jobs(
+            &paths,
+            &expand_job_specs(&jobs),
+            |job| Op::Release { job },
+            key,
+            json,
+        ),
         Command::Pause { json } => mutate_pause(&paths, Op::Pause, key, json),
         Command::Unpause { json } => mutate_pause(&paths, Op::Unpause, key, json),
-        Command::Retry { job, json } => mutate_job(&paths, Op::Retry { job }, key, json),
+        Command::Retry { jobs, json } => mutate_jobs(
+            &paths,
+            &expand_job_specs(&jobs),
+            |job| Op::Retry { job },
+            key,
+            json,
+        ),
         Command::SetMaxParallelRuns {
-            job,
+            jobs,
             max_parallel_runs,
             json,
         } => {
@@ -515,9 +649,10 @@ pub fn main() -> Result<()> {
                 MaxParallel::Auto => (1, false),
                 MaxParallel::Limit(limit) => (limit, limit == 1),
             };
-            mutate_job(
+            mutate_jobs(
                 &paths,
-                Op::SetMaxParallelRuns {
+                &jobs.0,
+                |job| Op::SetMaxParallelRuns {
                     job,
                     max_parallel_runs,
                     exclusive,
@@ -527,33 +662,40 @@ pub fn main() -> Result<()> {
             )
         }
         Command::SetResources {
-            job,
+            jobs,
             memory,
             vram,
             cpus,
             stall_timeout,
             json,
-        } => mutate_job(
+        } => {
+            let resources = Declared {
+                memory_bytes: memory,
+                vram_bytes: vram,
+                cpu_millis: cpus,
+                stall_timeout_ms: stall_timeout,
+            };
+            mutate_jobs(
+                &paths,
+                &expand_job_specs(&jobs),
+                |job| Op::SetResources { job, resources },
+                key,
+                json,
+            )
+        }
+        Command::SetPriority {
+            jobs,
+            priority,
+            json,
+        } => mutate_jobs(
             &paths,
-            Op::SetResources {
-                job,
-                resources: Declared {
-                    memory_bytes: memory,
-                    vram_bytes: vram,
-                    cpu_millis: cpus,
-                    stall_timeout_ms: stall_timeout,
-                },
-            },
+            &jobs.0,
+            |job| Op::SetPriority { job, priority },
             key,
             json,
         ),
-        Command::SetPriority {
-            job,
-            priority,
-            json,
-        } => mutate_job(&paths, Op::SetPriority { job, priority }, key, json),
         Command::SetTimeLimit {
-            job,
+            jobs,
             time_limit,
             clear,
             json,
@@ -568,7 +710,13 @@ pub fn main() -> Result<()> {
                 }
                 Some(millis)
             };
-            mutate_job(&paths, Op::SetTimeLimit { job, time_limit_ms }, key, json)
+            mutate_jobs(
+                &paths,
+                &jobs.0,
+                |job| Op::SetTimeLimit { job, time_limit_ms },
+                key,
+                json,
+            )
         }
         Command::Daemon {
             command: DaemonCommand::Status { json },
@@ -704,6 +852,48 @@ fn mutate_job(paths: &Paths, op: Op, key: String, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn mutate_jobs(
+    paths: &Paths,
+    jobs: &[JobId],
+    build_op: impl Fn(JobId) -> Op,
+    key: String,
+    json: bool,
+) -> Result<()> {
+    if jobs.len() == 1 {
+        return mutate_job(paths, build_op(jobs[0]), key, json);
+    }
+    let mut updated = Vec::new();
+    let mut failures = 0usize;
+    for &id in jobs {
+        let op = build_op(id);
+        let item_key = format!("{key}:{id}");
+        match send(paths, op.clone(), Some(item_key)) {
+            Ok(Reply::Job { job }) => {
+                if json {
+                    updated.push(job);
+                } else {
+                    println!("{}", format_mutation_message(&op, &job));
+                }
+            }
+            Ok(_) => {
+                eprintln!("error: job {id}: {}", client::unexpected("job"));
+                failures += 1;
+            }
+            Err(err) => {
+                eprintln!("error: job {id}: {err:#}");
+                failures += 1;
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&updated)?);
+    }
+    if failures > 0 {
+        bail!("{failures} of {} job updates failed", jobs.len());
+    }
+    Ok(())
+}
+
 fn mutate_pause(paths: &Paths, op: Op, key: String, json: bool) -> Result<()> {
     let reply = send(paths, op.clone(), Some(key))?;
     let Reply::Paused { paused } = reply else {
@@ -774,7 +964,7 @@ fn format_mutation_message(op: &Op, job: &JobView) -> String {
             "job {} [{}] resources are now {}",
             job.id,
             job.name,
-            describe_declared(&declared)
+            cli_view::describe_declared(&declared)
         );
     }
 
@@ -914,24 +1104,78 @@ fn submit(paths: &Paths, args: SubmitArgs, key: String) -> Result<()> {
                 condition: DependencyCondition::Succeeded,
             }))
             .collect(),
+        hold: args.hold,
     };
-    let reply = send(paths, Op::Submit(params), Some(key))?;
+    let reply = match client::request(paths, Op::Submit(params), Some(key)) {
+        Ok(reply) => reply,
+        Err(ClientError::Daemon(body))
+            if args.hold && body.code == crate::protocol::error_codes::MALFORMED_REQUEST =>
+        {
+            bail!(
+                "the running mlqd does not support `submit --hold` yet; upgrade mlqd"
+            );
+        }
+        Err(ClientError::Daemon(body)) => bail!("{}: {}", body.code, body.message),
+        Err(err) => return Err(err.into()),
+    };
     let Reply::Submitted { mut job } = reply else {
         bail!(client::unexpected("submitted job"))
     };
     ContextCache::default().enrich(&mut job);
+    if args.follow {
+        if !args.quiet && !args.json {
+            eprintln!("submitted job {} [{}]; following...", job.id, job.name);
+        }
+        let code = crate::follow::run(paths, crate::follow::FollowArgs::for_single(job.id, args.json))?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&job)?);
+    } else if args.quiet {
+        println!("{}", job.id);
     } else {
-        println!(
-            "submitted job {} [{}] maxParallelRuns={} priority={}",
-            job.id, job.name, job.max_parallel_runs, job.priority
-        );
-        if let Some(context) = &job.context {
-            println!("  {}", context.label());
-        }
+        println!("{}", format_submit_message(&job));
     }
     Ok(())
+}
+
+fn format_submit_message(job: &JobView) -> String {
+    let mut extras = Vec::new();
+    if job.priority != 0 {
+        extras.push(format!("pri={}", job.priority));
+    }
+    if !cli_view::is_auto_parallel(job) {
+        extras.push(format!("max={}", job.max_parallel_runs));
+    }
+    if let Some(limit) = job.time_limit_ms {
+        extras.push(format!("limit={}", cli_view::fmt_duration_ms(limit)));
+    }
+    if let Some(resources) = &job.resources
+        && !resources.declared.is_empty()
+    {
+        extras.push(cli_view::describe_declared(&resources.declared));
+    }
+    if !job.dependencies.is_empty() {
+        let deps: Vec<String> = job.dependencies.iter().map(|d| d.parent.to_string()).collect();
+        extras.push(format!("after={}", deps.join(",")));
+    }
+    if let Some(context) = &job.context {
+        extras.push(format!("({})", context.label()));
+    }
+    if extras.is_empty() {
+        format!("job {} {} [{}]", job.id, job.state, job.name)
+    } else {
+        format!(
+            "job {} {} [{}] {}",
+            job.id,
+            job.state,
+            job.name,
+            extras.join(" ")
+        )
+    }
 }
 
 /// Older daemons have only cwd. Resolve those snapshots locally and cache each
@@ -960,34 +1204,224 @@ impl ContextCache {
     }
 }
 
-fn status(paths: &Paths, watch: bool, finished: bool, json: bool) -> Result<()> {
+fn status(paths: &Paths, args: StatusArgs) -> Result<()> {
+    let opts = StatusOptions {
+        finished_only: args.finished,
+        show_held: args.held,
+        show_all: args.all,
+        limit: args.limit,
+        recent: args.recent,
+        name_match: args.name_match.clone(),
+        repo_match: args.repo.clone(),
+        verbose: args.verbose,
+    };
     let mut contexts = ContextCache::default();
     loop {
+        if args.finished {
+            let list_params = ListParams {
+                states: vec!["finished".into()],
+                name_contains: args.name_match.clone(),
+                cwd_contains: args.repo.clone(),
+                parent: None,
+                since_ms: None,
+                limit: if args.all {
+                    500
+                } else {
+                    args.limit
+                        .unwrap_or(STATUS_FINISHED_DEFAULT_LIMIT)
+                        .clamp(1, 500) as u32
+                },
+                compact: !args.json,
+            };
+            match client::request(paths, Op::List(list_params), None) {
+                Ok(Reply::Jobs { mut jobs, total }) => {
+                    contexts.enrich_jobs(&mut jobs);
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "jobs": jobs,
+                                "total": total,
+                            }))?
+                        );
+                    } else {
+                        if args.watch {
+                            print!("\x1b[2J\x1b[H");
+                        }
+                        let refs: Vec<&JobView> = jobs.iter().collect();
+                        print!(
+                            "{}",
+                            cli_view::render_finished_only(&refs, Some(total), &opts, now_ms())
+                        );
+                        std::io::stdout().flush()?;
+                    }
+                    if !args.watch {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                // Fall back to Op::Status if talking to an older mlqd without Op::List.
+                Err(ClientError::Daemon(body))
+                    if body.code == crate::protocol::error_codes::MALFORMED_REQUEST => {}
+                Err(ClientError::Daemon(body)) => bail!("{}: {}", body.code, body.message),
+                Err(err) => return Err(err.into()),
+                Ok(_) => bail!(client::unexpected("jobs")),
+            }
+        }
+
         let reply = send(paths, Op::Status, None)?;
         let Reply::Status(mut view) = reply else {
             bail!(client::unexpected("status"))
         };
-        if finished {
-            view.jobs.retain(|job| job.finished_at.is_some());
-        } else {
-            view.jobs.retain(|job| job.finished_at.is_none());
-        }
-        contexts.enrich_jobs(&mut view.jobs);
-        if json {
+        if args.json {
+            if args.finished {
+                view.jobs.retain(|job| job.finished_at.is_some());
+            } else {
+                view.jobs.retain(|job| job.finished_at.is_none());
+            }
+            if args.name_match.is_some() || args.repo.is_some() {
+                view.jobs.retain(|job| {
+                    cli_view::job_matches_filters(
+                        job,
+                        args.name_match.as_deref(),
+                        args.repo.as_deref(),
+                    )
+                });
+            }
+            contexts.enrich_jobs(&mut view.jobs);
             println!("{}", serde_json::to_string_pretty(&view)?);
         } else {
-            if watch {
+            contexts.enrich_jobs(&mut view.jobs);
+            if args.watch {
                 // Clear screen and home the cursor.
                 print!("\x1b[2J\x1b[H");
             }
-            print_status(&view, finished);
+            print!("{}", cli_view::render_status(&view, &opts, now_ms()));
             std::io::stdout().flush()?;
         }
-        if !watch {
+        if !args.watch {
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+fn list_jobs(paths: &Paths, args: ListArgs) -> Result<()> {
+    let mut states = args.state;
+    if args.failed {
+        states.push("failed".into());
+    }
+    if args.active {
+        states.push("active".into());
+    }
+    if args.finished {
+        states.push("finished".into());
+    }
+    if args.held {
+        states.push("held".into());
+    }
+    if args.queued {
+        states.push("queued".into());
+    }
+    let since_ms = args
+        .since
+        .map(|d| i64::try_from(d.as_millis()).context("--since is too large"))
+        .transpose()?;
+    let params = ListParams {
+        states,
+        name_contains: args.name_match,
+        cwd_contains: args.repo,
+        parent: args.parent,
+        since_ms,
+        limit: args.limit,
+        compact: !args.json,
+    };
+    let reply = match client::request(paths, Op::List(params), None) {
+        Ok(reply) => reply,
+        Err(ClientError::Daemon(body))
+            if body.code == crate::protocol::error_codes::MALFORMED_REQUEST =>
+        {
+            bail!(
+                "the running mlqd does not support `mlq list` yet; upgrade mlqd or use `mlq status`"
+            );
+        }
+        Err(ClientError::Daemon(body)) => bail!("{}: {}", body.code, body.message),
+        Err(err) => return Err(err.into()),
+    };
+    let Reply::Jobs { mut jobs, total } = reply else {
+        bail!(client::unexpected("jobs"))
+    };
+    ContextCache::default().enrich_jobs(&mut jobs);
+    if args.ids {
+        for job in &jobs {
+            println!("{}", job.id);
+        }
+    } else if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "jobs": jobs,
+                "total": total,
+            }))?
+        );
+    } else {
+        print!("{}", cli_view::render_list(&jobs, total, now_ms()));
+    }
+    Ok(())
+}
+
+fn show_jobs(paths: &Paths, job_ids: &[JobId], full_command: bool, json: bool) -> Result<()> {
+    let mut contexts = ContextCache::default();
+    if job_ids.len() == 1 {
+        let reply = send(paths, Op::Show { job: job_ids[0] }, None)?;
+        let Reply::Job { mut job } = reply else {
+            bail!(client::unexpected("job"))
+        };
+        contexts.enrich(&mut job);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&job)?);
+        } else {
+            print!("{}", cli_view::render_job_detail(&job, full_command, now_ms()));
+        }
+        return Ok(());
+    }
+
+    let mut found = Vec::new();
+    let mut failures = 0usize;
+    let mut printed = 0usize;
+    let now = now_ms();
+    for &id in job_ids {
+        match send(paths, Op::Show { job: id }, None) {
+            Ok(Reply::Job { mut job }) => {
+                contexts.enrich(&mut job);
+                if json {
+                    found.push(job);
+                } else {
+                    if printed > 0 {
+                        println!();
+                    }
+                    print!("{}", cli_view::render_job_detail(&job, full_command, now));
+                    printed += 1;
+                }
+            }
+            Ok(_) => {
+                eprintln!("error: job {id}: {}", client::unexpected("job"));
+                failures += 1;
+            }
+            Err(err) => {
+                eprintln!("error: job {id}: {err:#}");
+                failures += 1;
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
+    }
+    if failures > 0 {
+        bail!("{failures} of {} jobs could not be shown", job_ids.len());
+    }
+    Ok(())
 }
 
 /// Machine-facing stream: one compact JSON snapshot per line, no rendering and
@@ -1242,7 +1676,7 @@ fn normalized_spoken_name(name: &str) -> String {
         })
         .collect::<String>();
     let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate(&normalized, 60)
+    cli_view::truncate(&normalized, 60)
 }
 
 fn speak_tts(backend: Option<&str>, title: &str, body: &str) {
@@ -1307,402 +1741,15 @@ fn tts_command(backend: Option<&str>) -> std::process::Command {
     command
 }
 
-fn print_status(view: &StatusView, finished_only: bool) {
-    print!("{}", render_status(view, finished_only));
-}
-
-fn render_status(view: &StatusView, finished_only: bool) -> String {
-    use std::fmt::Write as _;
-
-    let mut output = String::new();
-    let (live, queued, held, finished) = status_sections(view);
-
-    if finished_only {
-        if finished.is_empty() {
-            writeln!(output, "no finished runs").unwrap();
-            return output;
-        }
-        writeln!(output, "Finished Runs").unwrap();
-        write_status_header(&mut output);
-        for job in finished {
-            write_status_job(&mut output, job);
-        }
-        return output;
-    }
-
-    match view.effective_limit {
-        Some(limit) => writeln!(
-            output,
-            "active leases: {} (effective limit {})",
-            view.active_leases, limit
-        )
-        .unwrap(),
-        None if view.active_leases > 0 && view.controlled => writeln!(
-            output,
-            "active leases: {} (effective limit: none (controlled))",
-            view.active_leases
-        )
-        .unwrap(),
-        None => writeln!(output, "active leases: {}", view.active_leases).unwrap(),
-    }
-    if let Some(c) = &view.controller {
-        use crate::resources::{format_bytes, format_cpus};
-        let vram = c
-            .vram_free
-            .map(|free| format!(", VRAM free {}", format_bytes(free)))
-            .unwrap_or_default();
-        let cpus = if c.cpu_grant_cap_millis == 0 {
-            format!("{}/{}", format_cpus(c.cpu_granted_millis), format_cpus(c.cpu_budget_millis))
-        } else {
-            format!(
-                "{}/{} in use (granted {}/{})",
-                format_cpus(c.cpu_charged_millis),
-                format_cpus(c.cpu_budget_millis),
-                format_cpus(c.cpu_granted_millis),
-                format_cpus(c.cpu_grant_cap_millis),
-            )
-        };
-        writeln!(
-            output,
-            "controller: memory headroom {} (available {}, reserve {}), CPUs {cpus}{vram}, \
-             window {} ({} ramping){}",
-            format_bytes(c.memory_headroom.max(0) as u64),
-            format_bytes(c.mem_available),
-            format_bytes(c.memory_reserve),
-            c.window,
-            c.ramping,
-            c.gate
-                .as_deref()
-                .map(|gate| format!("; holding starts: {gate}"))
-                .unwrap_or_default(),
-        )
-        .unwrap();
-        let mut held: Vec<_> = c.memory_charges.iter().filter(|m| m.charge > m.resident).collect();
-        if !held.is_empty() {
-            held.sort_by_key(|m| std::cmp::Reverse(m.charge - m.resident));
-            let jobs: Vec<String> = held
-                .iter()
-                .map(|m| {
-                    format!(
-                        "{} +{} ({} charged, {} resident)",
-                        m.job,
-                        format_bytes(m.charge - m.resident),
-                        format_bytes(m.charge),
-                        format_bytes(m.resident)
-                    )
-                })
-                .collect();
-            writeln!(output, "held for growth: {}", jobs.join(", ")).unwrap();
-        }
-        for short in &c.vram_never_fits {
-            writeln!(
-                output,
-                "warning: job {} can never run with current desktop VRAM use ({} {}, the card gives {} \
-                 once our jobs end)",
-                short.job,
-                if short.confirmed { "confirmed peak" } else { "charged" },
-                format_bytes(short.need),
-                format_bytes(short.drained),
-            )
-            .unwrap();
-        }
-        for (job, full) in &c.at_memory_cap {
-            writeln!(
-                output,
-                "warning: job {job} is thrashing at its memory cap (memory full {:.0}%): \
-                 raise --memory",
-                f64::from(*full) / 100.0
-            )
-            .unwrap();
-        }
-    }
-    if let Some(res) = &view.reservation {
-        let frontier = match res.backfill_cutoff {
-            _ if res.backfill_window_open => "backfill window open".to_string(),
-            Some(cutoff) => format!("backfill readiness cutoff {cutoff}"),
-            None => "backfill frontier unavailable".to_string(),
-        };
-        writeln!(
-            output,
-            "protected job: {} ({frontier}; blocked by attempts {:?}; consumed bypasses {:?})",
-            res.protected_job, res.blocking_attempts, res.consumed_bypasses
-        )
-        .unwrap();
-    }
-    if view.paused {
-        writeln!(output, "paused: new runs will not start").unwrap();
-    }
-    if view.admission_blocked {
-        writeln!(output, "admission blocked (see daemon logs)").unwrap();
-    }
-
-    let has_queue = !live.is_empty() || !queued.is_empty() || !held.is_empty();
-    if !has_queue {
-        writeln!(output, "no jobs").unwrap();
-        return output;
-    }
-
-    if !live.is_empty() || !queued.is_empty() {
-        write_status_header(&mut output);
-        for job in live.into_iter().chain(queued) {
-            write_status_job(&mut output, job);
-        }
-    }
-    if !held.is_empty() {
-        writeln!(output).unwrap();
-        writeln!(output, "Held Jobs").unwrap();
-        write_status_header(&mut output);
-        for job in held {
-            write_status_job(&mut output, job);
-        }
-    }
-    output
-}
-
-fn status_sections(
-    view: &StatusView,
-) -> (Vec<&JobView>, Vec<&JobView>, Vec<&JobView>, Vec<&JobView>) {
-    let mut live = Vec::new();
-    let mut queued = Vec::new();
-    let mut held = Vec::new();
-    let mut finished = Vec::new();
-    for job in &view.jobs {
-        if job.finished_at.is_some() {
-            finished.push(job);
-        } else if job.state == "queued" {
-            queued.push(job);
-        } else if job.state == "held" {
-            held.push(job);
-        } else {
-            // Starting and recovery states are live operational work too;
-            // keep unknown future non-terminal states visible here as well.
-            live.push(job);
-        }
-    }
-
-    live.sort_by_key(|job| {
-        let rank = match job.state.as_str() {
-            "running" => 0,
-            "starting" => 1,
-            "needs_attention" => 2,
-            _ => 3,
-        };
-        (rank, job.id)
-    });
-    queued.sort_by_key(|job| {
-        (
-            job.ready_sequence.is_none(),
-            Reverse(job.priority),
-            job.ready_sequence.unwrap_or(i64::MAX),
-            job.id,
-        )
-    });
-    queued.truncate(STATUS_QUEUE_LIMIT);
-    held.sort_by_key(|job| {
-        (
-            job.ready_sequence.is_none(),
-            Reverse(job.priority),
-            job.ready_sequence.unwrap_or(i64::MAX),
-            job.id,
-        )
-    });
-    held.truncate(STATUS_HELD_LIMIT);
-    finished.sort_by_key(|job| Reverse((job.finished_at, job.id)));
-    finished.truncate(STATUS_FINISHED_LIMIT);
-    (live, queued, held, finished)
-}
-
-fn write_status_header(output: &mut String) {
-    use std::fmt::Write as _;
-
-    writeln!(
-        output,
-        "{:<6} {:<width$} {:<15} {:<3} {:<3} {:<5} REASON",
-        "JOB",
-        "NAME",
-        "STATE",
-        "PRI",
-        "MAX",
-        "TRIES",
-        width = STATUS_NAME_WIDTH,
-    )
-    .unwrap();
-}
-
-fn write_status_job(output: &mut String, job: &JobView) {
-    use std::fmt::Write as _;
-
-    let prior = job
-        .eligibility
-        .as_deref()
-        .or(job.state_reason.as_deref())
-        .filter(|reason| !reason.is_empty() && *reason != "-");
-    let pending = [
-        (job.cancel_requested == Some(true)).then_some("cancel_requested"),
-        job.yield_request.is_some().then_some("yield_requested"),
-    ];
-    let reason = pending
-        .into_iter()
-        .flatten()
-        .chain(prior)
-        .collect::<Vec<_>>()
-        .join("; ");
-    let reason = if reason.is_empty() {
-        "-".to_string()
-    } else {
-        reason
-    };
-    writeln!(
-        output,
-        "{:<6} {:<width$} {:<15} {:<3} {:<3} {:<5} {}",
-        job.id,
-        truncate(&job.name, STATUS_NAME_WIDTH),
-        job.state,
-        job.priority,
-        job.max_parallel_runs,
-        format!("{}/{}", counted_attempts(job), job.max_attempts),
-        reason,
-        width = STATUS_NAME_WIDTH,
-    )
-    .unwrap();
-    let context = job
-        .context
-        .as_ref()
-        .map(|context| context.label())
-        .unwrap_or_else(|| format!("cwd {}", job.cwd));
-    writeln!(output, "       {context}").unwrap();
-}
-
-fn print_job_detail(job: &JobView) {
-    println!("job {} [{}]", job.id, job.name);
-    println!(
-        "  state:            {}{}",
-        job.state,
-        match &job.state_reason {
-            Some(reason) => format!(" ({reason})"),
-            None => String::new(),
-        }
-    );
-    if let Some(eligibility) = &job.eligibility {
-        println!("  eligibility:      {eligibility}");
-    }
-    if job.cancel_requested == Some(true) {
-        println!("  cancel requested: yes");
-    }
-    if let Some(request) = &job.yield_request {
-        let delivered = if request.delivered {
-            "signal sent"
-        } else {
-            "not yet signalled"
-        };
-        let hold = if request.hold { ", then hold" } else { "" };
-        println!("  yield requested:  {delivered}{hold}");
-    }
-    println!("  priority:         {}", job.priority);
-    if let Some(parent) = job.parent {
-        println!("  parent:           job {parent} (waits on this one)");
-    }
-    if !job.children.is_empty() {
-        let children: Vec<String> = job.children.iter().map(|id| format!("job {id}")).collect();
-        println!("  children:         {}", children.join(", "));
-    }
-    match &job.resources {
-        Some(resources) if resources.max_parallel_auto => {
-            println!("  maxParallelRuns:  auto");
-        }
-        _ => println!("  maxParallelRuns:  {}", job.max_parallel_runs),
-    }
-    if let Some(resources) = &job.resources {
-        if !resources.declared.is_empty() {
-            println!("  declared:         {}", describe_declared(&resources.declared));
-        }
-        if let Some(forecast) = &resources.forecast {
-            println!("  forecast:         {}", describe_forecast(forecast));
-        }
-        if resources.oom_requeues > 0 {
-            println!("  oom requeues:     {}", resources.oom_requeues);
-        }
-    }
-    if let Some(context) = &job.context {
-        println!("  repository:       {}", context.repository);
-        println!("  worktree:         {}", context.worktree);
-    }
-    println!("  cwd:              {}", job.cwd);
-    println!("  command:          {}", shell_join(&job.args));
-    println!(
-        "  attempts:         {}/{}{}",
-        counted_attempts(job),
-        job.max_attempts,
-        match job.yield_count {
-            0 => String::new(),
-            yields => format!(" (+{yields} yielded)"),
-        }
-    );
-    if let Some(policy) = job.yield_policy {
-        println!(
-            "  yield:            {} -> exit {}",
-            policy.signal, policy.exit_code
-        );
-    }
-    for dependency in &job.dependencies {
-        let outcome = match (&dependency.resolution, &dependency.parent_outcome) {
-            (Some(resolution), Some(parent_outcome)) => {
-                if dependency.parent_state == *parent_outcome {
-                    format!("{resolution}; parent {parent_outcome}")
-                } else {
-                    format!(
-                        "{resolution}; observed {parent_outcome}, now {}",
-                        dependency.parent_state
-                    )
-                }
-            }
-            _ => format!("waiting; parent {}", dependency.parent_state),
-        };
-        println!(
-            "  depends on:       job {} ({}, {outcome})",
-            dependency.parent, dependency.condition
-        );
-    }
-    if let Some(limit) = job.time_limit_ms {
-        println!(
-            "  time limit:       {} per attempt",
-            humantime::format_duration(Duration::from_millis(limit))
-        );
-    }
-    for attempt in &job.attempts {
-        let outcome = match (attempt.exit_code, attempt.term_signal) {
-            (Some(code), _) => format!(" exit {code}"),
-            (None, Some(signal)) => format!(" signal {signal}"),
-            _ => String::new(),
-        };
-        println!(
-            "  attempt {:<3} {}{}{}",
-            attempt.number,
-            attempt.state,
-            outcome,
-            match &attempt.message {
-                Some(message) => format!(" — {message}"),
-                None => String::new(),
-            }
-        );
-        if let Some(reason) = &attempt.yield_reason {
-            println!("    yield requested: {reason}");
-        }
-        if let Some(resources) = &attempt.resources {
-            for line in describe_usage(resources) {
-                println!("    {line}");
-            }
-        }
-        println!("    logs: {}", attempt.log_dir);
-    }
-}
-
-/// Attempts that count toward `maxAttempts`; yielded attempts do not.
-fn counted_attempts(job: &JobView) -> i64 {
-    job.attempt_count - job.yield_count
-}
-
-fn see(paths: &Paths, job: Option<JobId>, json: bool) -> Result<()> {
+fn see(
+    paths: &Paths,
+    job: Option<JobId>,
+    tail: Option<usize>,
+    all: bool,
+    stderr_only: bool,
+    full_command: bool,
+    json: bool,
+) -> Result<()> {
     let reply = send(paths, Op::See { job }, None)?;
     let Reply::Job { mut job } = reply else {
         bail!(client::unexpected("job"))
@@ -1712,15 +1759,137 @@ fn see(paths: &Paths, job: Option<JobId>, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&job)?);
         return Ok(());
     }
-    print_job_detail(&job);
-    if !job.attempts.is_empty() {
-        println!();
-        logs(paths, job.id, None, false, false)?;
+    print!("{}", cli_view::render_job_detail(&job, full_command, now_ms()));
+    if job.attempts.is_empty() {
+        return Ok(());
+    }
+    let reply = send(
+        paths,
+        Op::Logs {
+            job: job.id,
+            attempt: None,
+        },
+        None,
+    )?;
+    let Reply::LogPaths(view) = reply else {
+        bail!(client::unexpected("log paths"))
+    };
+
+    let stdout_lines = tail.unwrap_or(SEE_STDOUT_TAIL_DEFAULT);
+    let stderr_lines = tail.unwrap_or(SEE_STDERR_TAIL_DEFAULT);
+    let mut printed_any = false;
+    let out = std::io::stdout();
+
+    if !stderr_only {
+        printed_any |= print_log_section(
+            PathBuf::from(&view.stdout).as_path(),
+            "stdout",
+            if all { None } else { Some(stdout_lines) },
+            None,
+            SEE_MAX_BYTES,
+            Some(&format!("mlq logs {}", job.id)),
+            &out,
+        )?;
+    }
+    printed_any |= print_log_section(
+        PathBuf::from(&view.stderr).as_path(),
+        "stderr",
+        if all { None } else { Some(stderr_lines) },
+        None,
+        SEE_MAX_BYTES,
+        Some(&format!("mlq logs {} --stderr", job.id)),
+        &out,
+    )?;
+
+    if !printed_any {
+        if tail == Some(0) {
+            // User explicitly asked for 0 lines.
+        } else if stderr_only {
+            println!("\n(no stderr)");
+        } else {
+            println!("\n(no output)");
+        }
     }
     Ok(())
 }
 
-fn logs(paths: &Paths, job: JobId, attempt: Option<i64>, stderr: bool, follow: bool) -> Result<()> {
+fn print_log_section(
+    path: &std::path::Path,
+    stream: &str,
+    tail: Option<usize>,
+    head: Option<usize>,
+    max_bytes: usize,
+    full_hint: Option<&str>,
+    stdout: &std::io::Stdout,
+) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() == 0 {
+        return Ok(false);
+    }
+    let mut lock = stdout.lock();
+    if let Some(lines) = tail {
+        let slice = cli_view::tail_file_lines(path, lines, max_bytes)?;
+        if slice.bytes.is_empty() {
+            return Ok(false);
+        }
+        writeln!(lock)?;
+        writeln!(lock, "{}", slice.header(stream, full_hint))?;
+        lock.write_all(&slice.bytes)?;
+        if !slice.bytes.ends_with(b"\n") {
+            writeln!(lock)?;
+        }
+        lock.flush()?;
+        return Ok(true);
+    }
+    if let Some(lines) = head {
+        let slice = cli_view::head_file_lines(path, lines, max_bytes)?;
+        if slice.bytes.is_empty() {
+            return Ok(false);
+        }
+        let noun = if slice.shown_lines == 1 { "line" } else { "lines" };
+        writeln!(lock)?;
+        if slice.byte_capped {
+            writeln!(
+                lock,
+                "--- {stream} (first {} of {}) ---",
+                crate::resources::format_bytes(slice.bytes.len() as u64),
+                crate::resources::format_bytes(slice.total_bytes)
+            )?;
+        } else if slice.truncated {
+            writeln!(lock, "--- {stream} (first {} {noun}) ---", slice.shown_lines)?;
+        } else {
+            writeln!(lock, "--- {stream} ({} {noun}) ---", slice.shown_lines)?;
+        }
+        lock.write_all(&slice.bytes)?;
+        if !slice.bytes.ends_with(b"\n") {
+            writeln!(lock)?;
+        }
+        lock.flush()?;
+        return Ok(true);
+    }
+    writeln!(lock)?;
+    writeln!(lock, "--- {stream} ---")?;
+    let mut file = std::fs::File::open(path)?;
+    let mut offset = 0u64;
+    copy_log_snapshot(&mut file, &mut offset, &mut lock)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn logs(
+    paths: &Paths,
+    job: JobId,
+    attempt: Option<i64>,
+    stderr: bool,
+    both: bool,
+    tail: Option<usize>,
+    head: Option<usize>,
+    path_only: bool,
+    follow: bool,
+) -> Result<()> {
     let fetch = |attempt| -> Result<LogPathsView> {
         let reply = send(paths, Op::Logs { job, attempt }, None)?;
         let Reply::LogPaths(view) = reply else {
@@ -1729,13 +1898,78 @@ fn logs(paths: &Paths, job: JobId, attempt: Option<i64>, stderr: bool, follow: b
         Ok(view)
     };
     let view = fetch(attempt)?;
+
+    if path_only {
+        if both {
+            println!("stdout: {}", view.stdout);
+            println!("stderr: {}", view.stderr);
+        } else if stderr {
+            println!("{}", view.stderr);
+        } else {
+            println!("{}", view.stdout);
+        }
+        return Ok(());
+    }
+
+    let stdout = std::io::stdout();
+    if both {
+        let attempt_flag = attempt
+            .map(|n| format!(" --attempt {n}"))
+            .unwrap_or_default();
+        let mut printed = false;
+        printed |= print_log_section(
+            PathBuf::from(&view.stdout).as_path(),
+            "stdout",
+            tail,
+            head,
+            LOGS_BOUNDED_MAX_BYTES,
+            Some(&format!("mlq logs {job}{attempt_flag}")),
+            &stdout,
+        )?;
+        printed |= print_log_section(
+            PathBuf::from(&view.stderr).as_path(),
+            "stderr",
+            tail,
+            head,
+            LOGS_BOUNDED_MAX_BYTES,
+            Some(&format!("mlq logs {job}{attempt_flag} --stderr")),
+            &stdout,
+        )?;
+        if !printed && tail != Some(0) && head != Some(0) {
+            eprintln!("(no output)");
+        }
+        return Ok(());
+    }
+
     let path = PathBuf::from(if stderr { &view.stderr } else { &view.stdout });
+
+    if let Some(lines) = head {
+        if path.exists() {
+            let slice = cli_view::head_file_lines(&path, lines, LOGS_BOUNDED_MAX_BYTES)?;
+            let mut lock = stdout.lock();
+            lock.write_all(&slice.bytes)?;
+            lock.flush()?;
+        }
+        return Ok(());
+    }
 
     // Client and daemon share the machine and user; logs are read straight
     // from the attempt directory.
     let mut offset: u64 = 0;
+    if let Some(lines) = tail {
+        if path.exists() {
+            let slice = cli_view::tail_file_lines(&path, lines, LOGS_BOUNDED_MAX_BYTES)?;
+            let mut lock = stdout.lock();
+            lock.write_all(&slice.bytes)?;
+            lock.flush()?;
+            offset = slice.end_offset;
+        }
+        if !follow {
+            return Ok(());
+        }
+    }
+
     let mut recovery_notice_shown = false;
-    let stdout = std::io::stdout();
     loop {
         if path.exists() {
             let mut file = std::fs::File::open(&path)?;
@@ -2053,29 +2287,6 @@ fn refuse_legacy_python_update() -> Result<()> {
     Ok(())
 }
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let cut: String = text.chars().take(max.saturating_sub(1)).collect();
-        format!("{cut}…")
-    }
-}
-
-fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.is_empty() || arg.contains(|c: char| c.is_whitespace() || "'\"$`\\".contains(c))
-            {
-                format!("{arg:?}")
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaxParallel {
     Auto,
@@ -2137,85 +2348,10 @@ fn parse_cpus_or_none(text: &str) -> Result<u32, String> {
     if text == "none" { Ok(0) } else { parse_cpus_arg(text) }
 }
 
-fn describe_declared(declared: &Declared) -> String {
-    let mut parts = Vec::new();
-    if let Some(memory) = declared.memory_bytes {
-        parts.push(format!("--memory {}", crate::resources::format_bytes(memory)));
-    }
-    if let Some(vram) = declared.vram_bytes {
-        parts.push(format!("--vram {}", crate::resources::format_bytes(vram)));
-    }
-    if let Some(cpus) = declared.cpu_millis {
-        parts.push(format!("--cpus {}", crate::resources::format_cpus(cpus)));
-    }
-    match declared.stall_timeout_ms {
-        Some(crate::resources::STALL_NEVER) => parts.push("--stall-timeout never".to_string()),
-        Some(ms) => parts.push(format!(
-            "--stall-timeout {}",
-            humantime::format_duration(Duration::from_millis(ms))
-        )),
-        None => {}
-    }
-    if parts.is_empty() {
-        "undeclared".to_string()
-    } else {
-        parts.join(" ")
-    }
-}
-
-fn describe_forecast(forecast: &crate::resources::Forecast) -> String {
-    let basis = |basis: crate::resources::Basis| match basis {
-        crate::resources::Basis::Declared => "declared",
-        crate::resources::Basis::Learned => "learned",
-        crate::resources::Basis::LearnedFromSimilar => "similar commands",
-        crate::resources::Basis::Default => "default",
-    };
-    let mut text = format!(
-        "memory {} ({}), {} CPUs ({})",
-        crate::resources::format_bytes(forecast.memory_bytes),
-        basis(forecast.memory_basis),
-        crate::resources::format_cpus(forecast.cpu_millis),
-        basis(forecast.cpu_basis)
-    );
-    if forecast.vram_bytes > 0 {
-        text.push_str(&format!(", VRAM {}", crate::resources::format_bytes(forecast.vram_bytes)));
-    }
-    text
-}
-
-fn describe_usage(resources: &crate::protocol::AttemptResourcesView) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut grant = Vec::new();
-    if let Some(cpus) = &resources.cpus {
-        grant.push(format!("cpus {cpus}"));
-    }
-    if let Some(scope) = &resources.scope {
-        grant.push(scope.clone());
-    }
-    if !grant.is_empty() {
-        lines.push(format!("granted {}", grant.join(", ")));
-    }
-    if let Some(usage) = &resources.usage {
-        lines.push(format!(
-            "peak resident {}, anon {}, cpu peak {}{}",
-            crate::resources::format_bytes(usage.resident_peak),
-            crate::resources::format_bytes(usage.anon_peak),
-            crate::resources::format_cpus(usage.cpu_peak_millis),
-            if usage.oom_kills > 0 {
-                format!(", {} OOM kills", usage.oom_kills)
-            } else {
-                String::new()
-            }
-        ));
-    }
-    lines.extend(resources.warnings.iter().map(|w| format!("warning: {w}")));
-    lines
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::YieldRequestView;
+    use crate::protocol::{StatusView, YieldRequestView};
 
     #[test]
     fn submit_rejects_a_retry_delay_that_overflows_milliseconds() {
@@ -2302,14 +2438,24 @@ mod tests {
             worktree: "/repos/cb-bc2/.worktrees/deep".into(),
             subdirectory: "tests/gpu".into(),
         });
-        let mut output = String::new();
-        write_status_job(&mut output, &job);
-        assert!(output.contains("deep-tests"));
-        assert!(output.contains("cb-bc2 · worktree deep · tests/gpu"));
+        let view = StatusView {
+            controller: None,
+            jobs: vec![job.clone()],
+            active_leases: 1,
+            effective_limit: Some(1),
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let output = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
+        assert!(output.contains("deep-tests"), "{output}");
+        assert!(output.contains("cb-bc2 · worktree deep · tests/gpu"), "{output}");
+
         job.context = None;
-        let mut unknown = String::new();
-        write_status_job(&mut unknown, &job);
-        assert!(unknown.contains("cwd /tmp"));
+        let unknown_view = StatusView { jobs: vec![job], ..view };
+        let unknown = cli_view::render_status(&unknown_view, &StatusOptions::default(), 1_000);
+        assert!(unknown.contains("cwd /tmp"), "{unknown}");
     }
 
     fn status_job(id: JobId, state: &str, finished_at: Option<i64>) -> JobView {
@@ -2335,7 +2481,10 @@ mod tests {
             attempt_count: finished_at.is_some() as i64,
             created_at: id,
             updated_at: finished_at.unwrap_or(id),
+            started_at: None,
             finished_at,
+            exit_code: None,
+            term_signal: None,
             dependencies: vec![],
             attempts: vec![],
             cancel_requested: None,
@@ -2480,10 +2629,19 @@ mod tests {
             hold: false,
             delivered: false,
         });
-        let mut output = String::new();
-        write_status_job(&mut output, &job);
-        assert!(output.contains(" 1/1 "), "{output}");
-        assert!(output.contains("yield_requested"), "{output}");
+        let view = StatusView {
+            controller: None,
+            jobs: vec![job],
+            active_leases: 1,
+            effective_limit: None,
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let output = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
+        assert!(output.contains("try 1/1"), "{output}");
+        assert!(output.contains("yielding"), "{output}");
     }
 
     #[test]
@@ -2509,13 +2667,20 @@ mod tests {
     }
 
     #[test]
-    fn set_priority_accepts_negative_value() {
+    fn set_priority_accepts_negative_value_and_job_ranges() {
         let cli = Cli::try_parse_from(["mlq", "set-priority", "7", "-2"]).unwrap();
-        let Command::SetPriority { job, priority, .. } = cli.command else {
+        let Command::SetPriority { jobs, priority, .. } = cli.command else {
             panic!("expected set-priority command")
         };
-        assert_eq!(job, 7);
+        assert_eq!(jobs.0, vec![7]);
         assert_eq!(priority, -2);
+
+        let batch = Cli::try_parse_from(["mlq", "set-priority", "10-12,15", "3"]).unwrap();
+        let Command::SetPriority { jobs, priority, .. } = batch.command else {
+            panic!("expected set-priority command")
+        };
+        assert_eq!(jobs.0, vec![10, 11, 12, 15]);
+        assert_eq!(priority, 3);
     }
 
     #[test]
@@ -2537,7 +2702,7 @@ mod tests {
     fn set_time_limit_parses_a_duration_or_clear() {
         let cli = Cli::try_parse_from(["mlq", "set-time-limit", "4", "1h 30m"]).unwrap();
         let Command::SetTimeLimit {
-            job,
+            jobs,
             time_limit,
             clear,
             ..
@@ -2545,20 +2710,23 @@ mod tests {
         else {
             panic!("expected set-time-limit command")
         };
-        assert_eq!(job, 4);
+        assert_eq!(jobs.0, vec![4]);
         assert_eq!(time_limit, Some(Duration::from_secs(90 * 60)));
         assert!(!clear);
 
         let cli = Cli::try_parse_from(["mlq", "set-time-limit", "4", "--clear"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::SetTimeLimit {
-                job: 4,
-                time_limit: None,
-                clear: true,
-                ..
-            }
-        ));
+        let Command::SetTimeLimit {
+            jobs,
+            time_limit,
+            clear,
+            ..
+        } = cli.command
+        else {
+            panic!("expected set-time-limit command")
+        };
+        assert_eq!(jobs.0, vec![4]);
+        assert_eq!(time_limit, None);
+        assert!(clear);
         assert!(Cli::try_parse_from(["mlq", "set-time-limit", "4"]).is_err());
         assert!(Cli::try_parse_from(["mlq", "set-time-limit", "4", "90m", "--clear"]).is_err());
     }
@@ -2589,21 +2757,29 @@ mod tests {
     }
 
     #[test]
-    fn see_accepts_optional_job_id() {
+    fn see_accepts_optional_job_id_and_tail_flags() {
         assert!(matches!(
             Cli::try_parse_from(["mlq", "see"]).unwrap().command,
             Command::See {
                 job: None,
-                json: false
+                tail: None,
+                all: false,
+                stderr: false,
+                full_command: false,
+                json: false,
             }
         ));
         assert!(matches!(
-            Cli::try_parse_from(["mlq", "see", "12", "--json"])
+            Cli::try_parse_from(["mlq", "see", "12", "-n", "25", "--json"])
                 .unwrap()
                 .command,
             Command::See {
                 job: Some(12),
-                json: true
+                tail: Some(25),
+                all: false,
+                stderr: false,
+                full_command: false,
+                json: true,
             }
         ));
     }
@@ -2634,8 +2810,8 @@ mod tests {
             controlled: false,
             paused: true,
         };
-        let shown = render_status(&view, false);
-        assert!(shown.contains("paused: new runs will not start"), "{shown}");
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
+        assert!(shown.contains("PAUSED"), "{shown}");
     }
 
     #[test]
@@ -2650,38 +2826,73 @@ mod tests {
             admission_blocked: false,
             paused: false,
         };
-        let shown = render_status(&view, false);
-        assert!(shown.contains("active leases: 4 (effective limit: none (controlled))"), "{shown}");
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
+        assert!(shown.contains("queue: 4 run (controlled)"), "{shown}");
+        assert!(!shown.contains("limit "), "{shown}");
     }
 
-    /// Headroom read 896M with 18.2G available: the charges above resident
-    /// explain it, job by job, largest first.
+    /// Per-job memory resident/charge appears inline on the running row instead
+    /// of a wide comma-separated header line.
     #[test]
-    fn status_shows_memory_held_for_each_jobs_growth() {
+    fn status_shows_inline_ram_growth_cpu_and_gpu_metrics() {
         let gib = 1u64 << 30;
-        let charge = |job, charge, resident| crate::protocol::MemoryCharge { job, charge, resident };
         let view = StatusView {
             controller: Some(crate::protocol::ControllerView {
-                memory_charges: vec![charge(23100, 3 * gib, 2 * gib), charge(23101, 8 * gib, 2 * gib), charge(23102, gib, gib)],
+                mem_available: 24 * gib,
+                memory_reserve: 7 * gib,
+                memory_headroom: 11 * gib as i64,
+                cpu_budget_millis: 22_000,
+                cpu_charged_millis: 8_000,
+                cpu_granted_millis: 8_000,
+                cpu_grant_cap_millis: 48_000,
+                vram_free: Some(29 * gib),
+                vram_total: Some(32 * gib),
+                gpu_util_pct: Some(64),
+                gpu_power_w: Some(210),
+                live_jobs: vec![
+                    crate::protocol::LiveJobMetrics {
+                        job: 23101,
+                        resident: 2 * gib,
+                        memory_charge: 8 * gib,
+                        cpu_millis: 1_500,
+                        cpu_granted_millis: 4_000,
+                        vram_used: Some(3 * gib),
+                        vram_charge: 3 * gib,
+                        ramping: false,
+                    },
+                    crate::protocol::LiveJobMetrics {
+                        job: 23102,
+                        resident: gib,
+                        memory_charge: gib,
+                        cpu_millis: 4_000,
+                        cpu_granted_millis: 4_000,
+                        vram_used: Some(0),
+                        vram_charge: 0,
+                        ramping: true,
+                    },
+                ],
                 ..Default::default()
             }),
-            jobs: vec![],
-            active_leases: 0,
+            jobs: vec![
+                status_job(23101, "running", None),
+                status_job(23102, "running", None),
+            ],
+            active_leases: 2,
             effective_limit: None,
             reservation: None,
             admission_blocked: false,
-            controlled: false,
+            controlled: true,
             paused: false,
         };
-        let shown = render_status(&view, false);
-        assert!(
-            shown.contains("held for growth: 23101 +6.0G (8.0G charged, 2.0G resident), 23100 +1.0G (3.0G charged, 2.0G resident)\n"),
-            "{shown}"
-        );
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 60_000);
+        assert!(shown.contains("VRAM 29.0G/32.0G free | util 64% | 210W"), "{shown}");
+        assert!(shown.contains("2.0G/8.0G"), "{shown}");
+        assert!(shown.contains("1.50/4"), "{shown}");
+        assert!(shown.contains("3.0G"), "{shown}");
+        assert!(shown.contains("ramping"), "{shown}");
+        assert!(!shown.contains("held for growth:"), "{shown}");
     }
 
-    /// A job the drained card cannot hold waited behind exceeds_host with
-    /// no word of why waiting would not help.
     #[test]
     fn status_warns_of_a_job_the_drained_card_cannot_hold() {
         let gib = 1u64 << 30;
@@ -2699,15 +2910,15 @@ mod tests {
             controlled: false,
             paused: false,
         };
-        let shown = render_status(&view, false);
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
         assert!(
-            shown.contains(
-                "warning: job 23088 can never run with current desktop VRAM use (confirmed peak 22.0G, \
-                 the card gives 21.0G once our jobs end)\n"
-            ),
+            shown.contains("warn:  job 23088 never fits VRAM (peak 22.0G, card drains to 21.0G)\n"),
             "{shown}"
         );
-        assert!(shown.contains("job 23090 can never run with current desktop VRAM use (charged 24.0G,"), "{shown}");
+        assert!(
+            shown.contains("warn:  job 23090 never fits VRAM (charged 24.0G, card drains to 21.0G)\n"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -2725,9 +2936,9 @@ mod tests {
             controlled: false,
             paused: false,
         };
-        let shown = render_status(&view, false);
+        let shown = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
         assert!(
-            shown.contains("job 23035 is thrashing at its memory cap (memory full 91%): raise --memory"),
+            shown.contains("warn:  job 23035 thrashing at memory cap (91% full): raise --memory"),
             "{shown}"
         );
     }
@@ -2739,17 +2950,8 @@ mod tests {
         high_first.priority = 1;
         let mut high_second = status_job(3, "queued", None);
         high_second.priority = 1;
-        let view = StatusView {
-            controller: None,
-            jobs: vec![low, high_second, high_first],
-            active_leases: 0,
-            effective_limit: None,
-            reservation: None,
-            admission_blocked: false,
-            controlled: false,
-            paused: false,
-        };
-        let (_, queued, _, _) = status_sections(&view);
+        let jobs = [low, high_second, high_first];
+        let (_, queued, _, _) = cli_view::partition_status_jobs(&jobs, None, None);
         assert_eq!(
             queued.iter().map(|job| job.id).collect::<Vec<_>>(),
             vec![2, 3, 1]
@@ -2779,16 +2981,22 @@ mod tests {
     fn status_marks_cancel_requested_on_live_jobs() {
         let mut job = status_job(42, "running", None);
         job.cancel_requested = Some(true);
-        let mut out = String::new();
-        write_status_job(&mut out, &job);
-        assert!(
-            out.contains("cancel_requested") && !out.trim_end().ends_with('-'),
-            "got: {out}"
-        );
+        let view = StatusView {
+            controller: None,
+            jobs: vec![job],
+            active_leases: 1,
+            effective_limit: None,
+            reservation: None,
+            admission_blocked: false,
+            controlled: false,
+            paused: false,
+        };
+        let out = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
+        assert!(out.contains("cancelling"), "got: {out}");
     }
 
     #[test]
-    fn status_prioritizes_live_work_and_limits_queue_and_finished_sections() {
+    fn status_prioritizes_live_work_collapses_held_and_shows_counts_and_recent() {
         let mut jobs = vec![
             status_job(2, "starting", None),
             status_job(1, "needs_attention", None),
@@ -2811,58 +3019,54 @@ mod tests {
             paused: false,
         };
 
-        let (live, queued, held, finished) = status_sections(&view);
+        let (live, queued, held, finished) = cli_view::partition_status_jobs(&view.jobs, None, None);
         assert_eq!(
             live.iter().map(|job| job.id).collect::<Vec<_>>(),
             vec![3, 2, 1]
         );
-        assert_eq!(
-            queued.iter().map(|job| job.id).collect::<Vec<_>>(),
-            (100..110).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            held.iter().map(|job| job.id).collect::<Vec<_>>(),
-            (50..60).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            finished.iter().map(|job| job.id).collect::<Vec<_>>(),
-            vec![205, 210, 203, 208, 201, 206, 211, 204, 209, 202]
-        );
+        assert_eq!(queued.len(), 12);
+        assert_eq!(held.len(), 12);
+        assert_eq!(finished.len(), 12);
 
-        // Default status is the live queue only.
-        let queue_only = render_status(&view, false);
-        assert!(!queue_only.contains("Finished Runs"), "{queue_only}");
-        assert!(!queue_only.contains("succeeded-205"), "{queue_only}");
-        assert!(queue_only.contains("active leases:"), "{queue_only}");
-        assert_eq!(queue_only.matches("JOB    NAME").count(), 2, "{queue_only}");
-        let held_header = queue_only.find("Held Jobs").unwrap();
-        assert!(queue_only.find("running-3").unwrap() < queue_only.find("queued-100").unwrap());
-        assert!(queue_only.find("queued-109").unwrap() < held_header);
-        assert!(held_header < queue_only.find("held-50").unwrap());
-        assert!(!queue_only.contains("queued-110"));
-        assert!(!queue_only.contains("queued-111"));
-        assert!(!queue_only.contains("held-60"));
-        assert!(!queue_only.contains("held-61"));
+        // Default status shows exact counts, truncates queued to 8 with trailer,
+        // collapses 12 held jobs into 1 line, and includes last 5 recent runs.
+        let default = cli_view::render_status(&view, &StatusOptions::default(), 1_000);
+        assert!(default.contains("queue: 3 run (limit 1), 12 queued, 12 held"), "{default}");
+        assert!(default.contains("QUEUED (12, showing 8)"), "{default}");
+        assert!(default.contains("+4 more queued"), "{default}");
+        assert!(default.contains("HELD: 12 jobs (50-61;"), "{default}");
+        assert!(!default.contains("held-61"), "{default}");
+        assert!(default.contains("RECENT (last 5"), "{default}");
+        assert!(default.contains("succeeded-205"), "{default}");
+        assert!(default.find("running-3").unwrap() < default.find("queued-100").unwrap());
+
+        // --held expands held jobs.
+        let with_held = cli_view::render_status(
+            &view,
+            &StatusOptions {
+                show_held: true,
+                ..Default::default()
+            },
+            1_000,
+        );
+        assert!(with_held.contains("HELD (12, showing 8)"), "{with_held}");
+        assert!(with_held.contains("held-50"), "{with_held}");
+        assert!(with_held.contains("+4 more held"), "{with_held}");
 
         // -f is finished-only: no live queue rows or admission header.
-        let finished_only = render_status(&view, true);
-        assert!(
-            finished_only.starts_with("Finished Runs\n"),
-            "{finished_only}"
+        let finished_only = cli_view::render_status(
+            &view,
+            &StatusOptions {
+                finished_only: true,
+                ..Default::default()
+            },
+            1_000,
         );
-        assert!(!finished_only.contains("active leases:"), "{finished_only}");
+        assert!(finished_only.starts_with("FINISHED (12)"), "{finished_only}");
+        assert!(!finished_only.contains("queue:"), "{finished_only}");
         assert!(!finished_only.contains("running-3"), "{finished_only}");
         assert!(!finished_only.contains("queued-100"), "{finished_only}");
-        assert!(!finished_only.contains("Held Jobs"), "{finished_only}");
         assert!(finished_only.contains("succeeded-205"), "{finished_only}");
-        assert!(finished_only.contains("succeeded-202"), "{finished_only}");
-        assert!(!finished_only.contains("succeeded-200"));
-        assert!(!finished_only.contains("succeeded-207"));
-        assert_eq!(
-            finished_only.matches("JOB    NAME").count(),
-            1,
-            "{finished_only}"
-        );
     }
 
     #[test]
@@ -2877,7 +3081,14 @@ mod tests {
             controlled: false,
             paused: false,
         };
-        assert_eq!(render_status(&empty, true).trim(), "no finished runs");
+        let fin_opts = StatusOptions {
+            finished_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            cli_view::render_status(&empty, &fin_opts, 1_000).trim(),
+            "no finished runs"
+        );
 
         let live_only = StatusView {
             controller: None,
@@ -2889,7 +3100,10 @@ mod tests {
             controlled: false,
             paused: false,
         };
-        assert_eq!(render_status(&live_only, true).trim(), "no finished runs");
+        assert_eq!(
+            cli_view::render_status(&live_only, &fin_opts, 1_000).trim(),
+            "no finished runs"
+        );
 
         let history = StatusView {
             controller: None,
@@ -2901,12 +3115,54 @@ mod tests {
             controlled: false,
             paused: false,
         };
-        let shown = render_status(&history, true);
-        assert!(shown.contains("Finished Runs"), "{shown}");
+        let shown = cli_view::render_status(&history, &fin_opts, 1_000);
+        assert!(shown.contains("FINISHED (1)"), "{shown}");
         assert!(shown.contains("succeeded-9"), "{shown}");
-        let hidden = render_status(&history, false);
-        assert!(hidden.contains("no jobs"), "{hidden}");
-        assert!(!hidden.contains("Finished Runs"), "{hidden}");
+
+        let default = cli_view::render_status(&history, &StatusOptions::default(), 1_000);
+        assert!(default.contains("queue: idle"), "{default}");
+        assert!(default.contains("RECENT (last 1"), "{default}");
+
+        let no_recent = cli_view::render_status(
+            &history,
+            &StatusOptions {
+                recent: 0,
+                ..Default::default()
+            },
+            1_000,
+        );
+        assert!(no_recent.contains("queue: idle"), "{no_recent}");
+        assert!(!no_recent.contains("RECENT"), "{no_recent}");
+    }
+
+    #[test]
+    fn show_truncates_long_inline_commands_unless_full_command_is_requested() {
+        let mut job = status_job(77, "failed", Some(20_000));
+        job.started_at = Some(5_000);
+        job.exit_code = Some(1);
+        job.args = vec!["python".into(), "-c".into(), "x = 1\n".repeat(200)];
+
+        let compact = cli_view::render_job_detail(&job, false, 30_000);
+        assert!(compact.contains("--full-command"), "{compact}");
+        assert!(compact.contains("ran 15s"), "{compact}");
+        assert!(compact.len() < 800, "compact show should stay short: {}", compact.len());
+
+        let full = cli_view::render_job_detail(&job, true, 30_000);
+        assert!(!full.contains("--full-command"), "{full}");
+        assert!(full.len() > 1_000, "{full}");
+    }
+
+    #[test]
+    fn submit_message_reports_auto_without_lying_max_1() {
+        let mut job = status_job(12, "queued", None);
+        job.name = "train".into();
+        job.resources = Some(crate::protocol::JobResourcesView {
+            max_parallel_auto: true,
+            ..Default::default()
+        });
+        let msg = format_submit_message(&job);
+        assert_eq!(msg, "job 12 queued [train]");
+        assert!(!msg.contains("max=1"), "{msg}");
     }
 
     #[test]

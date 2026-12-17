@@ -50,6 +50,8 @@ pub struct Request {
 pub enum Op {
     Submit(SubmitParams),
     Status,
+    /// Filtered query across active and historical jobs.
+    List(ListParams),
     /// Turns the connection into a stream of `Status` snapshots (see
     /// ARCHITECTURE.md); the reply payload is identical to `Status`.
     Subscribe,
@@ -162,6 +164,7 @@ impl Op {
         match self {
             Op::Submit(_) => "submit",
             Op::Status => "status",
+            Op::List(_) => "list",
             Op::Subscribe => "subscribe",
             Op::SubscribeJob { .. } => "subscribe_job",
             Op::FollowTtsSnapshot => "follow_tts_snapshot",
@@ -224,7 +227,7 @@ impl Op {
         let Self::Submit(params) = self else {
             return None;
         };
-        if params.time_limit_ms.is_some() || params.yield_policy.is_some() {
+        if params.time_limit_ms.is_some() || params.yield_policy.is_some() || params.hold {
             return None;
         }
         let after_success: Vec<_> = params
@@ -313,6 +316,32 @@ pub struct SubmitParams {
     /// Optional resource declarations. Omitted when empty.
     #[serde(default, skip_serializing_if = "Declared::is_empty")]
     pub resources: Declared,
+    /// Submit directly into held state so the scheduler skips it until released.
+    /// Omitted when false so older request hashes are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListParams {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<JobId>,
+    /// Match jobs active/finished within the last `since_ms` milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default)]
+    pub limit: u32,
+    /// Omit `args` from returned `JobView`s so large listings stay well under
+    /// the frame limit when the caller only renders summary rows or IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 impl SubmitParams {
@@ -357,6 +386,7 @@ pub struct ErrorBody {
 pub enum Reply {
     Submitted { job: JobView },
     Job { job: JobView },
+    Jobs { jobs: Vec<JobView>, total: u64 },
     Status(StatusView),
     FollowTtsSnapshot(FollowTtsSnapshotView),
     JobUpdate(JobUpdateView),
@@ -406,8 +436,17 @@ pub struct JobView {
     pub attempt_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// When the latest attempt started executing (command spawn, or running timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// Latest attempt's exit code, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Latest attempt's terminating signal, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_signal: Option<i32>,
     /// Included by `show`; compact status responses rely on `eligibility`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<DependencyView>,
@@ -457,6 +496,9 @@ pub struct AttemptResourcesView {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::process::artifacts::Usage>,
+    /// Peak VRAM attributed to the attempt, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_peak: Option<u64>,
     /// Warnings from comparing usage with declarations and grants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -482,6 +524,14 @@ pub struct ControllerView {
     pub cpu_grant_cap_millis: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total: Option<u64>,
+    /// GPU compute utilization percentage (0..=100), averaged across cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<u32>,
+    /// Total GPU power draw in watts, rounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_power_w: Option<u32>,
     pub window: u32,
     pub ramping: u32,
     /// Why the last pass started nothing, if a gate closed.
@@ -495,10 +545,33 @@ pub struct ControllerView {
     /// room held for its growth, which the headroom already subtracts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_charges: Vec<MemoryCharge>,
+    /// Live per-job telemetry from the last controlled pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_jobs: Vec<LiveJobMetrics>,
     /// Queued jobs whose VRAM need exceeds what the card gives once every
     /// job of ours ends: they wait on the desktop, not on the queue.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vram_never_fits: Vec<crate::controller::VramShort>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveJobMetrics {
+    pub job: JobId,
+    pub resident: u64,
+    pub memory_charge: u64,
+    pub cpu_millis: u32,
+    pub cpu_granted_millis: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub vram_charge: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ramping: bool,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +666,8 @@ pub struct AttemptView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -804,6 +879,7 @@ mod tests {
                 time_limit_ms: None,
                 dependencies: vec![],
                 yield_policy: None,
+                hold: false,
             })
         };
         assert_eq!(mk(1, 0).request_hash(), mk(1, 0).request_hash());
@@ -1109,6 +1185,7 @@ mod tests {
             term_signal: None,
             message: None,
             created_at: 0,
+            started_at: None,
             finished_at: None,
             yield_requested_at: None,
             yield_reason: None,
