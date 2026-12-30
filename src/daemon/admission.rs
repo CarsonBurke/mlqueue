@@ -710,11 +710,14 @@ pub fn scope_spec(
     }
 }
 
-/// The runner's latest reading of an attempt.
+/// The runner's latest reading of an attempt: the live file's, or the
+/// attempt directory's if that is newer (a runner that predates the live
+/// file, or cannot write it).
 pub fn usage(paths: &Paths, attempt: AttemptId) -> Option<Usage> {
-    artifacts::read_artifact(&paths.attempt_dir(attempt).join(USAGE_FILE))
-        .ok()
-        .flatten()
+    [paths.live_usage(attempt), paths.attempt_dir(attempt).join(USAGE_FILE)]
+        .iter()
+        .filter_map(|path| artifacts::read_artifact::<Usage>(path).ok().flatten())
+        .max_by_key(|usage| usage.sampled_at)
 }
 
 /// How an attempt ended, as far as learning from it goes.

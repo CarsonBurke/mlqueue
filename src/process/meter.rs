@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::domain::{AttemptId, now_ms};
@@ -74,6 +74,10 @@ pub struct Meter {
     attempt_id: AttemptId,
     contended: bool,
     next_contention_check: Instant,
+    live_usage: Option<PathBuf>,
+    /// How many escaped cgroups, and how many the attempt has to itself, the
+    /// attempt directory's copy lists. Both lists only grow.
+    escapes_recorded: (usize, usize),
 }
 
 impl Meter {
@@ -106,7 +110,15 @@ impl Meter {
             attempt_id: 0,
             contended: false,
             next_contention_check: now,
+            live_usage: None,
+            escapes_recorded: (0, 0),
         }
+    }
+
+    /// Publish measurements to `path` rather than the attempt directory.
+    pub fn with_live_usage(mut self, path: Option<PathBuf>) -> Self {
+        self.live_usage = path;
+        self
     }
 
     pub fn with_leader(mut self, pid: i32) -> Self {
@@ -154,8 +166,27 @@ impl Meter {
                 );
             }
         }
-        if let Err(err) = artifacts::write_telemetry(dir, USAGE_FILE, &self.usage) {
-            log(&format!("writing {USAGE_FILE}: {err}"));
+        self.publish(dir, log);
+    }
+
+    /// Publish the latest measurements. A second's worth is worthless after a
+    /// restart, so they go to the runtime directory. The attempt directory
+    /// gets a copy when the escaped cgroups change: orphan cleanup must find
+    /// those even if the runtime directory is gone. It also stands in for the
+    /// live file while that cannot be written.
+    fn publish(&mut self, dir: &Path, log: &dyn Fn(&str)) {
+        let live = self.live_usage.as_deref().is_some_and(|path| {
+            path.parent().zip(path.file_name().and_then(|name| name.to_str())).is_some_and(
+                |(parent, name)| artifacts::write_telemetry(parent, name, &self.usage).is_ok(),
+            )
+        });
+        let escapes = (self.usage.escaped.len(), self.usage.escaped_own.len());
+        if live && escapes == self.escapes_recorded {
+            return;
+        }
+        match artifacts::write_telemetry(dir, USAGE_FILE, &self.usage) {
+            Ok(()) => self.escapes_recorded = escapes,
+            Err(err) => log(&format!("writing {USAGE_FILE}: {err}")),
         }
     }
 
@@ -634,6 +665,37 @@ mod tests {
         let mut off = Meter::new("/nonexistent.scope".into(), 1000, 0, 0);
         std::thread::sleep(Duration::from_millis(10));
         assert_eq!(off.stalled(), None);
+    }
+
+    /// A second's measurements must not reach the disk: across the running
+    /// attempts they were most of what mlqueue wrote.
+    #[test]
+    fn live_usage_stays_out_of_the_attempt_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let live = runtime.path().join("7.json");
+        let durable = dir.path().join(USAGE_FILE);
+        let read = |path: &Path| artifacts::read_artifact::<Usage>(path).unwrap();
+        let log = |message: &str| panic!("{message}");
+        let mut meter = Meter::new("/nonexistent.scope".into(), 1000, 0, 0)
+            .with_live_usage(Some(live.clone()));
+        meter.tick(dir.path(), &log);
+        assert_eq!(read(&live), Some(meter.usage.clone()));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // An escape is recorded durably, once.
+        meter.usage.escaped_own.push("/own.scope".into());
+        meter.publish(dir.path(), &log);
+        assert_eq!(read(&durable).unwrap().escaped_own, ["/own.scope"]);
+        meter.usage.resident = 9;
+        meter.publish(dir.path(), &log);
+        assert_eq!(read(&live).unwrap().resident, 9);
+        assert_eq!(read(&durable).unwrap().resident, 0);
+
+        // Without a runtime directory (a logout removes it), it stands in.
+        drop(runtime);
+        meter.publish(dir.path(), &log);
+        assert_eq!(read(&durable).unwrap().resident, 9);
     }
 
     #[test]

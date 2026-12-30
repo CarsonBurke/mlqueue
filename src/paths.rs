@@ -91,10 +91,20 @@ impl Paths {
         self.attempts_dir().join(attempt.to_string())
     }
 
-    /// Create the runtime, state, and attempts directories with mode 0700 and
+    /// Live measurements of running attempts, rewritten every second: kept in
+    /// the runtime directory (tmpfs) so they never reach the disk.
+    pub fn live_usage_dir(&self) -> PathBuf {
+        self.runtime_dir.join("usage")
+    }
+
+    pub fn live_usage(&self, attempt: AttemptId) -> PathBuf {
+        self.live_usage_dir().join(format!("{attempt}.json"))
+    }
+
+    /// Create the runtime, live usage, state, and attempts directories with mode 0700 and
     /// verify pre-existing ones are private.
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [&self.runtime_dir, &self.state_dir, &self.attempts_dir()] {
+        for dir in [&self.runtime_dir, &self.live_usage_dir(), &self.state_dir, &self.attempts_dir()] {
             ensure_private_dir(dir)?;
         }
         Ok(())
