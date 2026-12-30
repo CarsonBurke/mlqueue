@@ -4347,7 +4347,7 @@ mod tests {
         };
         retry_in(1_000);
         assert!(near(wait(&coordinator, false), Duration::from_secs(1)));
-        retry_in(1);
+        retry_in(20);
         assert!(near(wait(&coordinator, false), poll));
         // A deadline that came due while the pass ran is not skipped as past.
         let started_at = now_ms();
