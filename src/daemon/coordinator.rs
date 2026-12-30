@@ -179,6 +179,9 @@ pub struct Coordinator {
     /// Wakes the thread when a supervised attempt may have changed. `None`
     /// polls them (tests, or no kernel support).
     watch: Option<Watcher>,
+    /// The pass could not settle an attempt, or publish to its runner what is
+    /// committed: tried again at the poll interval.
+    unsettled: bool,
     /// A watched attempt changed since the last pass.
     woken: bool,
     /// Passes run, for `daemon status`: how busy the daemon keeps itself.
@@ -237,6 +240,7 @@ impl Coordinator {
             reconciled: None,
             published_version: None,
             watch: None,
+            unsettled: false,
             woken: false,
             passes: 0,
             queue: None,
@@ -380,6 +384,7 @@ impl Coordinator {
         let woken = std::mem::take(&mut self.woken);
         let look = woken || self.reconciled != Some(version) || Instant::now() >= self.reconcile_at;
         if look {
+            self.unsettled = false;
             match self.reconcile_all() {
                 Ok(()) => self.reconciled = Some(version),
                 Err(err) => {
@@ -388,6 +393,10 @@ impl Coordinator {
                     failed = true;
                 }
             }
+        }
+        if self.unsettled {
+            self.reconciled = None;
+            failed = true;
         }
         // Dependencies move only with committed state or a retry delay.
         let mut resolved = true;
@@ -436,6 +445,15 @@ impl Coordinator {
             return poll;
         }
         let mut next = self.reconcile_at.min(now + IDLE_TICK_BACKSTOP);
+        // Contention is published to the stall detectors once it has lasted.
+        let settle = i64::try_from(self.config.isolation.stall_contention_ms).unwrap_or(i64::MAX);
+        let wall = now_ms();
+        for since in self.contended_since.values() {
+            let left = since.saturating_add(settle).saturating_sub(wall);
+            if left > 0 {
+                next = next.min(now + Duration::from_millis(left as u64).min(IDLE_TICK_BACKSTOP));
+            }
+        }
         if self.sampling() {
             next = next.min(now + CONTROLLER_POLL);
         }
@@ -878,13 +896,16 @@ impl Coordinator {
                 time_limit_ms,
                 updated_at,
             } => {
-                publish_time_limit(&self.paths, attempt_id, &token, time_limit_ms, updated_at);
+                self.unsettled |=
+                    !publish_time_limit(&self.paths, attempt_id, &token, time_limit_ms, updated_at);
             }
             Publish::Yield {
                 attempt_id,
                 token,
                 requested_at,
-            } => publish_yield(&self.paths, attempt_id, &token, requested_at),
+            } => {
+                self.unsettled |= !publish_yield(&self.paths, attempt_id, &token, requested_at);
+            }
         }
     }
 
@@ -908,6 +929,7 @@ impl Coordinator {
             }
             if let Err(err) = self.reconcile_attempt(&attempt) {
                 tracing::error!("reconciling attempt {}: {err:#}", attempt.id);
+                self.unsettled = true;
             }
         }
         Ok(())
@@ -960,7 +982,7 @@ impl Coordinator {
                         && cancel.requested_at == attempt.cancel_requested_at
             )
         {
-            let _ = artifacts::write_artifact(
+            let published = artifacts::write_artifact(
                 &dir,
                 CANCEL_FILE,
                 &CancelFile {
@@ -970,6 +992,7 @@ impl Coordinator {
                 },
                 false,
             );
+            self.unsettled |= published.is_err();
         }
 
         // Likewise for a committed yield request. Only a supervising runner
@@ -983,7 +1006,7 @@ impl Coordinator {
                         && request.requested_at == requested_at
             )
         {
-            publish_yield(&self.paths, attempt.id, &attempt.launch_token, requested_at);
+            self.unsettled |= !publish_yield(&self.paths, attempt.id, &attempt.launch_token, requested_at);
         }
 
         // A crash between the limit commit and its publication, or a daemon
@@ -1031,7 +1054,7 @@ impl Coordinator {
         let Some(set_at) = set_at else {
             return;
         };
-        publish_time_limit(
+        self.unsettled |= !publish_time_limit(
             &self.paths,
             attempt.id,
             &attempt.launch_token,
@@ -1148,10 +1171,11 @@ impl Coordinator {
         ) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            // Committed but unpublished: the authorized reconcile branch
+            // Committed but unsettled: the authorized reconcile branch
             // republishes on the next tick.
             Err(err) => {
                 tracing::warn!("publishing start for attempt {}: {err}", attempt.id);
+                self.unsettled = true;
                 Ok(())
             }
         }
@@ -1196,7 +1220,10 @@ impl Coordinator {
             ) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => tracing::warn!("republishing start for attempt {}: {err}", attempt.id),
+                Err(err) => {
+                    tracing::warn!("republishing start for attempt {}: {err}", attempt.id);
+                    self.unsettled = true;
+                }
             }
         }
 
@@ -2718,13 +2745,14 @@ impl Coordinator {
 // transaction without borrowing the whole coordinator)
 // ---------------------------------------------------------------------------
 
+/// Whether the runner can now see the limit.
 fn publish_time_limit(
     paths: &Paths,
     attempt_id: AttemptId,
     token: &str,
     time_limit_ms: Option<u64>,
     updated_at: i64,
-) {
+) -> bool {
     let dir = paths.attempt_dir(attempt_id);
     if let Err(err) = fs::DirBuilder::new()
         .recursive(true)
@@ -2733,7 +2761,7 @@ fn publish_time_limit(
     {
         tracing::warn!("creating {} for time limit: {err}", dir.display());
     }
-    if let Err(err) = artifacts::write_artifact(
+    let published = artifacts::write_artifact(
         &dir,
         LIMIT_FILE,
         &LimitFile {
@@ -2742,10 +2770,11 @@ fn publish_time_limit(
             updated_at: Some(updated_at),
         },
         false,
-    ) {
-        // Reconcile republishes the committed job limit on a later tick.
-        tracing::warn!("publishing time limit for attempt {attempt_id}: {err}");
-    }
+    );
+    // Reconcile republishes the committed job limit on a later tick.
+    published
+        .inspect_err(|err| tracing::warn!("publishing time limit for attempt {attempt_id}: {err}"))
+        .is_ok()
 }
 
 /// True when a live runner will already observe `desired`, either from an
@@ -2772,9 +2801,10 @@ fn published_time_limit_is_current(
     }
 }
 
-fn publish_yield(paths: &Paths, attempt_id: AttemptId, token: &str, requested_at: i64) {
+/// Whether the runner can now see the request.
+fn publish_yield(paths: &Paths, attempt_id: AttemptId, token: &str, requested_at: i64) -> bool {
     let dir = paths.attempt_dir(attempt_id);
-    if let Err(err) = artifacts::write_artifact(
+    let published = artifacts::write_artifact(
         &dir,
         YIELD_FILE,
         &YieldFile {
@@ -2782,10 +2812,11 @@ fn publish_yield(paths: &Paths, attempt_id: AttemptId, token: &str, requested_at
             requested_at,
         },
         false,
-    ) {
-        // Reconcile republishes the committed request on a later tick.
-        tracing::warn!("publishing yield for attempt {attempt_id}: {err}");
-    }
+    );
+    // Reconcile republishes the committed request on a later tick.
+    published
+        .inspect_err(|err| tracing::warn!("publishing yield for attempt {attempt_id}: {err}"))
+        .is_ok()
 }
 
 fn api_not_found(job: JobId) -> ApiError {

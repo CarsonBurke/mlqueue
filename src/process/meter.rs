@@ -259,6 +259,15 @@ impl Meter {
             }
         }
         self.escaped = escaped;
+        self.close_unread();
+    }
+
+    /// Close the files of escaped cgroups no longer read: each holds several
+    /// descriptors, and a sweep may open a scope per trial. What a gone cgroup
+    /// last read stays in `escaped_readings`.
+    fn close_unread(&mut self) {
+        let (escaped, shared) = (&self.escaped, &self.escaped_shared);
+        self.escaped_files.retain(|path, _| escaped.contains_key(path) && !shared.contains(path));
     }
 
     fn sample(&mut self) {
@@ -462,6 +471,15 @@ fn contends(contention: &Contention, attempt: AttemptId, now: i64) -> bool {
         && contention.attempts.contains(&attempt)
 }
 
+/// What the supervision loop and a running [`dump_stacks`] tell each other.
+#[derive(Default)]
+pub struct DumpProgress {
+    /// The dump fell back to SIGABRT, so the command ends because of it.
+    pub aborted: std::sync::atomic::AtomicBool,
+    /// The command has ended: there is nothing left to dump or signal.
+    pub ended: std::sync::atomic::AtomicBool,
+}
+
 pub struct DumpPlan {
     stderr: std::path::PathBuf,
     tool: Option<String>,
@@ -478,15 +496,19 @@ pub struct DumpPlan {
 /// loop.
 pub fn dump_stacks(
     plan: DumpPlan,
-    aborted: &std::sync::atomic::AtomicBool,
+    progress: &DumpProgress,
     log: &dyn Fn(&str),
 ) -> String {
     use std::io::Write;
+    use std::sync::atomic::Ordering::SeqCst;
     let started = Instant::now();
     let mut dumped = 0;
     if let Some(tool) = plan.tool.as_deref() {
         let mut stderr = fs::OpenOptions::new().create(true).append(true).open(&plan.stderr).ok();
         for &pid in plan.pids.iter().take(DUMP_MAX_PIDS) {
+            if progress.ended.load(SeqCst) {
+                break;
+            }
             if started.elapsed() >= DUMP_BUDGET {
                 log(&format!("stack dump budget of {DUMP_BUDGET:?} spent; skipping the rest"));
                 break;
@@ -510,13 +532,18 @@ pub fn dump_stacks(
     if dumped > 0 {
         return format!("stacks of {dumped} processes dumped to stderr.log");
     }
+    // A dump of a command that has just ended fails too, and its PIDs may be
+    // someone else's by now.
+    if progress.ended.load(SeqCst) {
+        return "the command ended before its stacks were dumped".to_string();
+    }
     let mut targets: Vec<i32> = plan.pids.iter().copied().filter(|&pid| is_python(pid)).collect();
     if targets.is_empty() {
         targets.push(plan.leader);
     }
     log(&format!("no stack dump attached; SIGABRT to {targets:?} with cores disabled"));
     let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+    progress.aborted.store(true, SeqCst);
     for &pid in &targets {
         unsafe {
             libc::prlimit(pid, libc::RLIMIT_CORE, &no_core, std::ptr::null_mut());
@@ -641,6 +668,38 @@ mod tests {
         assert!(pmon_busy(text, &BTreeSet::from([4242])));
         assert!(!pmon_busy(text, &BTreeSet::from([5151, 23371])), "0 and - are idle");
         assert!(!pmon_busy(text, &BTreeSet::from([9])), "someone else's GPU use");
+    }
+
+    #[test]
+    fn a_dump_never_aborts_a_command_that_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bystander = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = bystander.id() as i32;
+        let plan = || DumpPlan {
+            stderr: dir.path().join(STDERR_LOG_FILE),
+            tool: Some("false".into()),
+            pids: vec![pid],
+            leader: pid,
+        };
+        let progress = DumpProgress::default();
+        progress.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        dump_stacks(plan(), &progress, &|_| {});
+        assert!(!progress.aborted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(bystander.try_wait().unwrap().is_none());
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+    }
+
+    #[test]
+    fn files_of_a_gone_escaped_cgroup_are_closed() {
+        let mut meter = Meter::new("/nonexistent".into(), 1000, 0, 0);
+        for path in ["/kept", "/gone", "/shared"] {
+            meter.escaped_files.insert(path.into(), Files::new(path.into()));
+        }
+        meter.escaped = BTreeMap::from([("/kept".into(), vec![1]), ("/shared".into(), vec![2])]);
+        meter.escaped_shared.insert("/shared".into());
+        meter.close_unread();
+        assert_eq!(meter.escaped_files.keys().collect::<Vec<_>>(), ["/kept"]);
     }
 
     #[test]

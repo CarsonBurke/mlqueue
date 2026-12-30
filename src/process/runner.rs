@@ -273,7 +273,6 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     // is recorded as too late.
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut exited_at = Instant::now();
-    let mut reap_at = Instant::now();
     let mut term_sent = false;
     let mut cancelled_before_exit = false;
     let mut cancel_too_late = false;
@@ -285,8 +284,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     // The stack dump runs beside the loop, which keeps honouring cancels
     // and limits meanwhile; SIGTERM follows once it is done or overdue.
     let mut dumping: Option<(std::thread::JoinHandle<String>, Instant)> = None;
-    // Whether the dump fell back to SIGABRT: then the stall killed it.
-    let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dump_progress = std::sync::Arc::new(meter::DumpProgress::default());
     let mut yield_sent = false;
     let mut yield_record_failed = false;
     let mut empty_scans = 0u32;
@@ -314,10 +312,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         // deadline. If the first empty scan lands at the deadline, wait for
         // the confirming scan instead of misreporting already-finished work.
         if let Some(meter) = &mut meter {
-            if exit_status.is_some() || Instant::now() >= reap_at {
-                reap_adopted(child_pid);
-                reap_at = Instant::now() + WAKE_BACKSTOP;
-            }
+            reap_adopted(child_pid);
             meter.tick(dir, &log);
             if !term_sent
                 && stalled.is_none()
@@ -333,10 +328,10 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 stalled = Some(reason);
                 let plan = meter.dump_plan(dir, child_pid);
                 let log_dir = dir.to_path_buf();
-                let aborted = aborted.clone();
+                let progress = dump_progress.clone();
                 dumping = Some((
                     std::thread::spawn(move || {
-                        meter::dump_stacks(plan, &aborted, &|message| log_line(&log_dir, message))
+                        meter::dump_stacks(plan, &progress, &|message| log_line(&log_dir, message))
                     }),
                     Instant::now() + STALL_DUMP_WAIT,
                 ));
@@ -560,27 +555,38 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         // publishes a request, or the next deadline or measurement is due.
         // Only what announces nothing is polled for: the rest of the group
         // draining, a dump finishing, a yield record that must be retried.
-        if exit_status.is_some() {
-            wake.pause(if exited_at.elapsed() < DRAIN_PROMPT { poll } else { poll.max(DRAIN_POLL) });
+        let now = Instant::now();
+        // Not judged by the clock: one that came due since the pass looked is
+        // still ahead.
+        let limit_at = time_limit
+            .filter(|_| !deadline_expired)
+            .and_then(|limit| command_started.checked_add(limit));
+        let due = [limit_at, kill_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(WAKE_BACKSTOP, |at| at.saturating_duration_since(now));
+        if group_empty {
+            // The confirming scan is worth something only a while after.
+            std::thread::sleep(poll);
+        } else if exit_status.is_some() {
+            wake.pause(due.min(if exited_at.elapsed() < DRAIN_PROMPT { poll } else { poll.max(DRAIN_POLL) }));
         } else if dumping.is_some() || (yield_record_failed && !yield_sent && !term_sent) {
-            wake.wait(poll);
+            wake.wait(due.min(poll));
         } else {
-            let now = Instant::now();
-            let limit_at = time_limit
-                .and_then(|limit| command_started.checked_add(limit))
-                .filter(|&at| at > now);
-            let next = [limit_at, kill_at, meter.as_ref().map(Meter::next_sample)]
-                .into_iter()
-                .flatten()
-                .min()
-                .map_or(WAKE_BACKSTOP, |at| at.saturating_duration_since(now));
-            wake.wait(next.min(WAKE_BACKSTOP));
+            let sample = meter.as_ref().map(|meter| meter.next_sample().saturating_duration_since(now));
+            wake.wait(due.min(sample.unwrap_or(WAKE_BACKSTOP)));
         }
     }
 
-    // The dump itself can end the command (SIGABRT): its account belongs in
-    // the result all the same. Bounded by the dump's own timeouts.
-    if let Some((handle, _)) = dumping.take()
+    // Whether the dump ended the command (SIGABRT), read before telling it
+    // that the command has: one that ended by itself was not killed for the
+    // stall. The dump's account of a kill belongs in the result, and is only
+    // the SIGABRT's settling time away.
+    let aborted = dump_progress.aborted.load(std::sync::atomic::Ordering::SeqCst);
+    dump_progress.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    if aborted
+        && let Some((handle, _)) = dumping.take()
         && let Some(reason) = &mut stalled
     {
         reason.push_str("; ");
@@ -613,7 +619,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         )
     } else if let Some(reason) = stalled
         // Exited on its own before any stall signal: not killed for it.
-        .filter(|_| term_sent || aborted.load(std::sync::atomic::Ordering::SeqCst)) {
+        .filter(|_| term_sent || aborted) {
         // Whatever it exited with: a job that traps SIGTERM to checkpoint
         // and exits 0 did not succeed.
         (ResultOutcome::Stalled, status.code(), status.signal(), Some(reason))
