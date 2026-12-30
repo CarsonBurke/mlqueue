@@ -1,11 +1,26 @@
 //! VRAM readings from the NVIDIA driver's own library, which `nvidia-smi` is
-//! a front end to. A probe in process costs a fraction of a millisecond;
-//! starting `nvidia-smi` twice every two seconds cost some 1.6% of a core.
+//! a front end to. A probe costs a fraction of a millisecond; starting
+//! `nvidia-smi` twice every two seconds cost some 1.6% of a core.
+//!
+//! The library runs in a helper process, `mlqd __nvml`, which answers one
+//! reading per line it is sent and ends with its input. A call into a wedged
+//! driver may never return and cannot always be killed; there it holds up
+//! neither the daemon, its lock nor its restart.
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::process::notify::wait_readable;
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulonglong, c_void};
 
 /// Why the library cannot answer.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[error("{0}")]
 pub struct Error(String);
 
@@ -44,7 +59,7 @@ const MEMORY_V2: c_uint = std::mem::size_of::<Memory>() as c_uint | 2 << 24;
 const NOT_AVAILABLE: c_ulonglong = c_ulonglong::MAX;
 
 /// What one device reports.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub free: u64,
     pub total: u64,
@@ -54,8 +69,66 @@ pub struct Card {
     pub processes: Vec<(i32, u64)>,
 }
 
-/// The initialised library. Its functions may be called from any thread.
-pub struct Nvml {
+/// The helper process, from the daemon's side.
+pub struct Helper {
+    child: Child,
+    requests: ChildStdin,
+    replies: BufReader<ChildStdout>,
+}
+
+impl Helper {
+    pub fn spawn() -> io::Result<Self> {
+        // This very binary, even once another has been installed over it.
+        Self::over(Command::new("/proc/self/exe").arg0("mlqd").arg("__nvml"))
+    }
+
+    fn over(command: &mut Command) -> io::Result<Self> {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let requests = child.stdin.take().expect("stdin is piped");
+        let replies = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        Ok(Self { child, requests, replies })
+    }
+
+    /// Read every device. After an error the helper is of no more use.
+    pub fn cards(&mut self, timeout: Duration) -> io::Result<Vec<Card>> {
+        self.requests.write_all(b"\n")?;
+        if wait_readable([Some(self.replies.get_ref().as_raw_fd())], timeout) == [false] {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the driver does not answer"));
+        }
+        let mut reply = String::new();
+        if self.replies.read_line(&mut reply)? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the NVML helper ended"));
+        }
+        serde_json::from_str::<Result<Vec<Card>, Error>>(&reply)?.map_err(io::Error::other)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        // Not waited for: it may be stuck in the driver, and the daemon
+        // ignores SIGCHLD.
+        let _ = self.child.kill();
+    }
+}
+
+/// Entry point for `mlqd __nvml`.
+pub fn helper_main() -> i32 {
+    let nvml = Nvml::load();
+    let mut stdout = io::stdout().lock();
+    for request in io::stdin().lock().lines() {
+        let cards = nvml.as_ref().map_err(Clone::clone).and_then(Nvml::cards);
+        let answered = request
+            .and_then(|_| Ok(serde_json::to_string(&cards)? + "\n"))
+            .and_then(|reply| stdout.write_all(reply.as_bytes()));
+        if answered.is_err() || cards.is_err() {
+            return 1;
+        }
+    }
+    0
+}
+
+/// The initialised library.
+struct Nvml {
     library: *mut c_void,
     shutdown: unsafe extern "C" fn() -> c_int,
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
@@ -68,7 +141,7 @@ pub struct Nvml {
 }
 
 impl Nvml {
-    pub fn load() -> Result<Self, Error> {
+    fn load() -> Result<Self, Error> {
         let library = unsafe {
             libc::dlopen(
                 c"libnvidia-ml.so.1".as_ptr(),
@@ -118,9 +191,7 @@ impl Nvml {
         Ok(nvml)
     }
 
-    /// Read every device. An error may be the driver's or a device's state
-    /// (an upgrade, a lost card): load the library again before retrying.
-    pub fn cards(&self) -> Result<Vec<Card>, Error> {
+    fn cards(&self) -> Result<Vec<Card>, Error> {
         let mut count = 0;
         self.check("nvmlDeviceGetCount_v2", unsafe { (self.count)(&mut count) })?;
         (0..count).map(|index| self.card(index)).collect()
@@ -203,28 +274,58 @@ impl Drop for Nvml {
 mod tests {
     use super::*;
 
+    fn helper(script: &str) -> Helper {
+        Helper::over(Command::new("sh").args(["-c", script])).unwrap()
+    }
+
+    #[test]
+    fn a_helper_that_hangs_ends_or_fails_is_an_error_in_bounded_time() {
+        let soon = Duration::from_millis(50);
+        let kind = |mut helper: Helper, timeout| helper.cards(timeout).unwrap_err().kind();
+        assert_eq!(kind(helper("sleep 60"), soon), io::ErrorKind::TimedOut);
+        let long = Duration::from_secs(10);
+        assert_eq!(kind(helper("read _"), long), io::ErrorKind::UnexpectedEof);
+        let refused = helper(r#"read _; echo '{"Err":"GPU is lost"}'"#).cards(long).unwrap_err();
+        assert_eq!(refused.to_string(), "GPU is lost");
+        let card = Card { free: 1, total: 2, util_pct: None, power_mw: Some(3), processes: vec![(4, 5)] };
+        let reply = serde_json::to_string(&Ok::<_, Error>([&card])).unwrap();
+        let mut answers = helper(&format!("while read _; do echo '{reply}'; done"));
+        for _ in 0..2 {
+            assert_eq!(answers.cards(long).unwrap(), std::slice::from_ref(&card));
+        }
+    }
+
     /// Against `nvidia-smi`, on a host that has a card.
     #[test]
     fn a_reading_agrees_with_nvidia_smi() {
         let Ok(nvml) = Nvml::load() else {
             return;
         };
-        let cards = nvml.cards().unwrap();
-        let smi = std::process::Command::new("nvidia-smi")
-            .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-            .output()
-            .unwrap();
-        let totals: Vec<u64> = String::from_utf8_lossy(&smi.stdout)
-            .lines()
-            .map(|line| line.trim().parse().unwrap())
-            .collect();
-        assert_eq!(
-            cards
+        let smi = |query: &str| -> Vec<Vec<u64>> {
+            let out = Command::new("nvidia-smi")
+                .args([query, "--format=csv,noheader,nounits"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|line| line.split(',').filter_map(|field| field.trim().parse().ok()).collect())
+                .collect()
+        };
+        // The card is in use meanwhile: a pair of readings must match once.
+        let agrees = (0..20).any(|_| {
+            let cards = nvml.cards().unwrap();
+            let mib = |bytes: u64| (bytes + (1 << 19)) >> 20;
+            let memory: Vec<_> = cards.iter().map(|card| vec![mib(card.free), mib(card.total)]).collect();
+            let mut processes: Vec<_> = cards
                 .iter()
-                .map(|card| card.total >> 20)
-                .collect::<Vec<_>>(),
-            totals
-        );
-        assert!(cards.iter().all(|card| card.free <= card.total));
+                .flat_map(|card| &card.processes)
+                .map(|&(pid, used)| vec![pid as u64, mib(used)])
+                .collect();
+            let mut theirs = smi("--query-compute-apps=pid,used_memory");
+            processes.sort();
+            theirs.sort();
+            memory == smi("--query-gpu=memory.free,memory.total") && processes == theirs
+        });
+        assert!(agrees, "{:?}", nvml.cards());
     }
 }

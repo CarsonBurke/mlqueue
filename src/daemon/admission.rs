@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rusqlite::Connection;
 
-use super::nvml::{self, Nvml};
+use super::nvml;
 use crate::config::{AdmissionMode, Config};
 use crate::controller::{self, Blocker, Demand, Host, Running, ScopePressure, Window};
 use crate::db::{self, HistoryKey, JobRow};
@@ -1038,29 +1038,33 @@ const DRIVER_RETRY: Duration = Duration::from_secs(60);
 /// The driver's library in place of `nvidia-smi`, while it answers.
 #[derive(Default)]
 struct Driver {
-    nvml: Option<Nvml>,
+    helper: Option<nvml::Helper>,
     retry_at: Option<Instant>,
 }
 
 impl Driver {
     fn read(&mut self, now: Instant) -> Option<VramReading> {
-        if self.nvml.is_none() && self.retry_at.is_some_and(|at| now < at) {
+        if self.retry_at.is_some_and(|at| now < at) {
             return None;
         }
-        let cards = match self.nvml.take() {
-            Some(nvml) => Ok(nvml),
-            None => Nvml::load(),
+        let cards = match self.helper.take() {
+            Some(helper) => Ok(helper),
+            None => nvml::Helper::spawn(),
         }
-        .and_then(|nvml| {
-            let cards = nvml.cards()?;
-            self.nvml = Some(nvml);
+        .and_then(|mut helper| {
+            let cards = helper.cards(VRAM_PROBE_TIMEOUT)?;
+            self.helper = Some(helper);
             Ok(cards)
         });
         match cards {
-            Ok(cards) => reading_of(&cards),
+            Ok(cards) => {
+                self.retry_at = None;
+                reading_of(&cards)
+            }
             Err(err) => {
+                // Said once, not at every retry of a host without the library.
                 if self.retry_at.is_none() {
-                    tracing::info!("running nvidia-smi for VRAM readings: {err}");
+                    tracing::warn!("running nvidia-smi for VRAM readings instead of NVML: {err}");
                 }
                 self.retry_at = Some(now + DRIVER_RETRY);
                 None

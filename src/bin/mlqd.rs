@@ -22,6 +22,9 @@ enum Command {
         #[arg(long)]
         attempt_dir: PathBuf,
     },
+    /// Internal VRAM reader; spawned by the daemon, never run by hand.
+    #[command(name = "__nvml", hide = true)]
+    Nvml,
 }
 
 fn main() {
@@ -30,6 +33,7 @@ fn main() {
         Some(Command::Runner { attempt_dir }) => {
             std::process::exit(mlqueue::process::runner::runner_main(&attempt_dir));
         }
+        Some(Command::Nvml) => std::process::exit(mlqueue::daemon::nvml::helper_main()),
         None => {
             tracing_subscriber::fmt()
                 .with_env_filter(
