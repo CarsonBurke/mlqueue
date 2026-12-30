@@ -1,6 +1,6 @@
 [package]
 name = "mlqueue"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "A shared queue for local ML jobs with durable scheduling and per-job concurrency limits"
 license = "MIT"

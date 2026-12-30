@@ -354,8 +354,8 @@ pub struct ProcEntry {
     pub cgroup: String,
 }
 
-/// Every process on the host. About 1-3 ms for a desktop's thousand
-/// processes; the runner calls it about once a second.
+/// Every process on the host: several milliseconds for a desktop's thousand
+/// processes. A runner asks [`may_have_escaped`] first.
 pub fn process_table() -> Vec<ProcEntry> {
     let Ok(dir) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -374,6 +374,74 @@ pub fn process_table() -> Vec<ProcEntry> {
         })
     })
     .collect()
+}
+
+/// The children of a process, or `None` if the kernel does not list them
+/// (`CONFIG_PROC_CHILDREN`). A process that is gone has none. A child that
+/// exits during the read can hide a sibling from it.
+fn children(pid: i32) -> Option<Vec<i32>> {
+    let mut children = Vec::new();
+    // The list is kept per thread: a child belongs to the one that forked it.
+    for thread in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        match fs::read_to_string(thread.path().join("children")) {
+            Ok(text) => children.extend(text.split_whitespace().filter_map(|pid| pid.parse::<i32>().ok())),
+            // The thread is gone, or the kernel lacks the file.
+            Err(_) if thread.path().join("stat").exists() => return None,
+            Err(_) => {}
+        }
+    }
+    Some(children)
+}
+
+/// Whether [`escaped_cgroups`] could find anything for this runner's
+/// attempt. It walks only the runner's descendants and the attempt's scope,
+/// so its cost follows the job's size rather than the host's: a runner whose
+/// job stays put never needs [`process_table`]. As the job's subreaper the
+/// runner keeps every orphan the job leaves, so whatever the job forked is
+/// below it. When in doubt, the answer is yes.
+pub fn may_have_escaped(runner: i32, leader: Option<i32>, attempt_cgroup: &str) -> bool {
+    any_outside(runner, leader, attempt_cgroup, procs(attempt_cgroup))
+}
+
+/// Whether a descendant of `runner` or of the `members` is outside the
+/// attempt's cgroup.
+fn any_outside(
+    runner: i32,
+    leader: Option<i32>,
+    attempt_cgroup: &str,
+    members: Vec<i32>,
+) -> bool {
+    let runner_cgroup = process_cgroup(runner);
+    let mut stack = members;
+    let mut seen = HashSet::new();
+    loop {
+        while let Some(pid) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if process_cgroup(pid)
+                .is_some_and(|cgroup| cgroup != "/" && !within(&cgroup, attempt_cgroup))
+            {
+                return true;
+            }
+            let Some(children) = children(pid) else {
+                return true;
+            };
+            stack.extend(children);
+        }
+        // Until the runner has no child left to visit: a parent exiting
+        // during the walk hands it the children not yet seen.
+        let Some(children) = children(runner) else {
+            return true;
+        };
+        stack.extend(children.into_iter().filter(|pid| {
+            // The runner's helpers (py-spy, nvidia-smi) run in its own cgroup.
+            !seen.contains(pid) && (Some(*pid) == leader || process_cgroup(*pid) != runner_cgroup)
+        }));
+        if stack.is_empty() {
+            return false;
+        }
+    }
 }
 
 fn within(cgroup: &str, root: &str) -> bool {
@@ -973,6 +1041,63 @@ mod tests {
             escaped_cgroups(&table, attempt, &[11]),
             BTreeMap::from([("/user.slice/agents.slice/run-y.scope".to_string(), vec![11, 12])])
         );
+    }
+
+    #[test]
+    fn an_escape_is_noticed_from_the_runners_descendants() {
+        use std::process::{Command, Stdio};
+        // A runner stand-in whose leader has a child of its own. Everything
+        // runs in this test's cgroup.
+        let mut runner = Command::new("sh")
+            .args(["-c", "sh -c 'sleep 60 & wait' & wait"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = runner.id() as i32;
+        let only_child = |pid| {
+            for _ in 0..500 {
+                if let [child] = children(pid).expect("the kernel lists children")[..] {
+                    return child;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{pid} has no child");
+        };
+        let leader = only_child(pid);
+        let worker = only_child(leader);
+        let own = process_cgroup(pid).unwrap();
+
+        let stayed = any_outside(pid, Some(leader), &own, Vec::new());
+        let left = any_outside(pid, Some(leader), "/no/such.scope", Vec::new());
+        // Without a leader to know it by, a child in the runner's cgroup is a
+        // helper.
+        let helper = any_outside(pid, None, "/no/such.scope", Vec::new());
+        for pid in [worker, leader] {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        runner.wait().unwrap();
+        assert!(!stayed);
+        assert_eq!(left, own != "/");
+        assert!(!helper);
+        assert_eq!(children(pid), Some(Vec::new()), "a process that is gone");
+    }
+
+    #[test]
+    fn children_of_every_thread_are_listed() {
+        let (send, pid) = std::sync::mpsc::channel();
+        let (done, finish) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+            send.send(child.id() as i32).unwrap();
+            let _ = finish.recv();
+            child.kill().unwrap();
+            child.wait().unwrap();
+        });
+        let pid = pid.recv().unwrap();
+        let listed = children(std::process::id() as i32).unwrap().contains(&pid);
+        done.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(listed);
     }
 
     #[test]

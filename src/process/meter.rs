@@ -14,8 +14,7 @@ use crate::process::artifacts::{
 use crate::process::cgroup::{self, Reading};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(1000);
-/// Walking `/proc` costs a few milliseconds; nested scopes live for seconds
-/// at least.
+/// Nested scopes live for seconds at least.
 const SCAN_EVERY: Duration = Duration::from_millis(2000);
 /// How stale the attempt directory's copy of the measurements may get: what
 /// a reboot costs an attempt's recorded peaks.
@@ -200,6 +199,12 @@ impl Meter {
     }
 
     fn scan(&mut self, log: &dyn Fn(&str)) {
+        let runner = std::process::id() as i32;
+        if self.escaped.is_empty()
+            && !cgroup::may_have_escaped(runner, self.leader, &self.cgroup)
+        {
+            return;
+        }
         let table = cgroup::process_table();
         let alive =
             |pid: &i32| crate::process::identity::proc_stat(*pid).is_some_and(|stat| !stat.zombie);
@@ -211,7 +216,6 @@ impl Meter {
         roots.extend(self.escaped.values().flatten().copied().filter(alive));
         // Adopted orphans the scan never saw: the runner's children outside
         // its own cgroup (its helpers, py-spy and nvidia-smi, run inside it).
-        let runner = std::process::id() as i32;
         let runner_cgroup = cgroup::process_cgroup(runner);
         roots.extend(
             table
