@@ -597,7 +597,9 @@ longer window.
 
 The runner samples the scope each second into
 `$XDG_RUNTIME_DIR/mlqueue/usage/<attempt>.json`, on tmpfs so that a reading
-good for one second never reaches the disk: resident memory
+good for one second never reaches the disk (the attempt directory's
+`usage.json` is a copy at most a minute old, for an attempt lost to a
+reboot): resident memory
 (`memory.current` less page cache), peaks, CPU, MemoryHigh and max events,
 and OOM kills. The final usage goes into `result.json`, and the daemon stores
 it with the attempt. Peaks become history only when the run means something:
@@ -822,7 +824,7 @@ $XDG_STATE_HOME/mlqueue/attempts/<id>/
   yield_sent.json       # written once, before the yield signal is sent
   limit.json            # live time-limit override; absent means command.json still applies
   timeout.json          # written once, when timeout termination starts
-  usage.json            # only after an escape, or without a runtime directory
+  usage.json            # measurements, refreshed once a minute and on an escape
   result.json
 $XDG_CONFIG_HOME/mlqueue/config.toml
 ```

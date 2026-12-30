@@ -31,9 +31,9 @@ pub const TIMEOUT_FILE: &str = "timeout.json";
 pub const RESULT_FILE: &str = "result.json";
 /// The runner's measurement of the attempt's cgroup, beside its other
 /// artifacts. The one refreshed every second goes to
-/// [`CommandFile::live_usage`] instead; this copy is written when the set of
-/// cgroups the attempt escaped into changes, which cleanup depends on, and
-/// whenever the live file cannot be. Not fsynced: no cgroup outlives a
+/// [`CommandFile::live_usage`] instead; this copy is written once a minute, when
+/// the set of cgroups the attempt escaped into changes, which cleanup depends
+/// on, and whenever the live file cannot be. Not fsynced: no cgroup outlives a
 /// reboot, and the final figures are in `result.json`.
 pub const USAGE_FILE: &str = "usage.json";
 pub const RUNNER_LOCK_FILE: &str = "runner.lock";

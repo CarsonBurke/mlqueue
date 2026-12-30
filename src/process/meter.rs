@@ -17,6 +17,9 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(1000);
 /// Walking `/proc` costs a few milliseconds; nested scopes live for seconds
 /// at least.
 const SCAN_EVERY: Duration = Duration::from_millis(2000);
+/// How stale the attempt directory's copy of the measurements may get: what
+/// a reboot costs an attempt's recorded peaks.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 /// Below this an attempt's scope counts as idle: 1% of one CPU. A hung
 /// Python process (a deadlocked DataLoader, a NCCL wait) sits near zero; a
 /// GPU-bound one spins a core launching kernels.
@@ -78,6 +81,7 @@ pub struct Meter {
     /// How many escaped cgroups, and how many the attempt has to itself, the
     /// attempt directory's copy lists. Both lists only grow.
     escapes_recorded: (usize, usize),
+    next_checkpoint: Instant,
 }
 
 impl Meter {
@@ -112,6 +116,7 @@ impl Meter {
             next_contention_check: now,
             live_usage: None,
             escapes_recorded: (0, 0),
+            next_checkpoint: now + CHECKPOINT_EVERY,
         }
     }
 
@@ -169,11 +174,11 @@ impl Meter {
         self.publish(dir, log);
     }
 
-    /// Publish the latest measurements. A second's worth is worthless after a
-    /// restart, so they go to the runtime directory. The attempt directory
-    /// gets a copy when the escaped cgroups change: orphan cleanup must find
-    /// those even if the runtime directory is gone. It also stands in for the
-    /// live file while that cannot be written.
+    /// Publish the latest measurements to the runtime directory, and now and
+    /// then to the attempt directory, whose copy is all that is left of an
+    /// attempt lost to a reboot. That copy is also written when the escaped
+    /// cgroups change, since orphan cleanup must find them, and while the
+    /// live file cannot be.
     fn publish(&mut self, dir: &Path, log: &dyn Fn(&str)) {
         let live = self.live_usage.as_deref().is_some_and(|path| {
             path.parent().zip(path.file_name().and_then(|name| name.to_str())).is_some_and(
@@ -181,11 +186,15 @@ impl Meter {
             )
         });
         let escapes = (self.usage.escaped.len(), self.usage.escaped_own.len());
-        if live && escapes == self.escapes_recorded {
+        let now = Instant::now();
+        if live && escapes == self.escapes_recorded && now < self.next_checkpoint {
             return;
         }
         match artifacts::write_telemetry(dir, USAGE_FILE, &self.usage) {
-            Ok(()) => self.escapes_recorded = escapes,
+            Ok(()) => {
+                self.escapes_recorded = escapes;
+                self.next_checkpoint = now + CHECKPOINT_EVERY;
+            }
             Err(err) => log(&format!("writing {USAGE_FILE}: {err}")),
         }
     }
@@ -692,10 +701,18 @@ mod tests {
         assert_eq!(read(&live).unwrap().resident, 9);
         assert_eq!(read(&durable).unwrap().resident, 0);
 
+        // A reboot must not cost more than the last minute.
+        meter.next_checkpoint = Instant::now();
+        meter.publish(dir.path(), &log);
+        assert_eq!(read(&durable).unwrap().resident, 9);
+        meter.usage.resident = 10;
+        meter.publish(dir.path(), &log);
+        assert_eq!(read(&durable).unwrap().resident, 9);
+
         // Without a runtime directory (a logout removes it), it stands in.
         drop(runtime);
         meter.publish(dir.path(), &log);
-        assert_eq!(read(&durable).unwrap().resident, 9);
+        assert_eq!(read(&durable).unwrap().resident, 10);
     }
 
     #[test]
