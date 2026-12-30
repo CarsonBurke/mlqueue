@@ -251,6 +251,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             scope.settled_oom_score_adj,
         )
         .with_stall(command.stall.clone(), command.attempt_id)
+        .with_live_usage(command.live_usage.clone())
         .with_leader(child_pid)
     });
     let log = |message: &str| log_line(dir, message);
@@ -925,6 +926,7 @@ mod tests {
             scope: None,
             ramp_ms: 0,
             stall: None,
+            live_usage: None,
         }
     }
 

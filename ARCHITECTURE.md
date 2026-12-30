@@ -534,7 +534,9 @@ but only when other leases were active.
 
 A lease is released only when the process group is empty, the scope is
 empty, and so is every scope the attempt's descendants escaped into with no
-other process in it (`usage.json` `escapedOwn`). The runner is a subreaper:
+other process in it (`escapedOwn`, which the runner also writes to the
+attempt directory's `usage.json` whenever that set grows, so cleanup survives
+the loss of the runtime directory). The runner is a subreaper:
 descendants orphaned by a parent's exit are reparented to it, stay found,
 and are reaped. Leftovers of an exited command get SIGTERM after 2 s, then
 `cgroup.kill` one grace period later. Cancel and timeout signal every member
@@ -593,7 +595,11 @@ longer window.
 
 ### Measurement
 
-The runner samples the scope each second into `usage.json`: resident memory
+The runner samples the scope each second into
+`$XDG_RUNTIME_DIR/mlqueue/usage/<attempt>.json`, on tmpfs so that a reading
+good for one second never reaches the disk (the attempt directory's
+`usage.json` is a copy at most a minute old, for an attempt lost to a
+reboot): resident memory
 (`memory.current` less page cache), peaks, CPU, MemoryHigh and max events,
 and OOM kills. The final usage goes into `result.json`, and the daemon stores
 it with the attempt. Peaks become history only when the run means something:
@@ -610,7 +616,7 @@ warns on:
 measure jobs: MemAvailable and MemTotal, the card's free and total VRAM, its
 utilization and power, and per running job its resident memory, its current
 CPU rate against its grant, and the VRAM attributed to it. It only reads
-(`/proc/meminfo`, the probe's shared reading, each `usage.json`), so it never
+(`/proc/meminfo`, the probe's shared reading, each attempt's live usage), so it never
 moves admission state. Passes refresh it at most once a second, before any
 early return, so it stays current while paused or blocked; a `status` older
 than two seconds refreshes it, since a quiet queue may not pass for five. The
@@ -804,6 +810,7 @@ XDG conventions (overridable in tests):
 
 ```text
 $XDG_RUNTIME_DIR/mlqueue/mlqd.sock
+$XDG_RUNTIME_DIR/mlqueue/usage/<id>.json     # live measurements of a running attempt
 $XDG_STATE_HOME/mlqueue/mlqueue.db
 $XDG_STATE_HOME/mlqueue/daemon.lock          # stable singleton (not under runtime)
 $XDG_STATE_HOME/mlqueue/updates/             # staged daemon updates
@@ -817,6 +824,7 @@ $XDG_STATE_HOME/mlqueue/attempts/<id>/
   yield_sent.json       # written once, before the yield signal is sent
   limit.json            # live time-limit override; absent means command.json still applies
   timeout.json          # written once, when timeout termination starts
+  usage.json            # measurements, refreshed once a minute and on an escape
   result.json
 $XDG_CONFIG_HOME/mlqueue/config.toml
 ```

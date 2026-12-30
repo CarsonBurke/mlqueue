@@ -175,6 +175,7 @@ impl Coordinator {
         // recovery decision depends on them.
         identity::boot_id().context("reading boot id")?;
         db::backfill_job_context(&conn)?;
+        sweep_live_usage(&conn, &paths)?;
         let published_revision = db::latest_event_id(&conn)?;
         // Receivers are handed out by `revisions()`; the initial one is
         // dropped because a daemon with no subscribers is the normal case.
@@ -1162,7 +1163,7 @@ impl Coordinator {
         let live = if group_alive {
             Vec::new()
         } else {
-            live_containment(dir, &attempt.launch_token)
+            live_containment(&self.paths, attempt.id, &attempt.launch_token)
         };
         if !live.is_empty() {
             // The group drained but members that left it remain in the
@@ -1598,6 +1599,7 @@ impl Coordinator {
         self.orphan_term_sent.remove(&attempt.id);
         self.orphan_leftovers.remove(&attempt.id);
         self.time_limits_published.remove(&attempt.id);
+        let _ = fs::remove_file(self.paths.live_usage(attempt.id));
         if let Some(adm) = &mut self.admission {
             adm.history_changed();
             // Failed inside its ramp: proves nothing about safe concurrency.
@@ -2502,6 +2504,7 @@ impl Coordinator {
                         time_limit_ms: job.time_limit_ms.map(|value| value as u64),
                         yield_policy: job.yield_policy,
                         stall: scope.as_ref().and_then(|_| self.stall_spec(&job)),
+                        live_usage: scope.as_ref().map(|_| self.paths.live_usage(attempt.id)),
                         scope,
                         ramp_ms: self.config.admission.ramp_ms,
                     },
@@ -3137,7 +3140,7 @@ fn apply_mutation(
                 ));
             }
             if let Some(scope) =
-                live_containment(&paths.attempt_dir(attempt_row.id), &attempt_row.launch_token)
+                live_containment(paths, attempt_row.id, &attempt_row.launch_token)
                     .first()
             {
                 return Err(ApiError::new(
@@ -3584,6 +3587,21 @@ fn find_executable(name: &str) -> Option<String> {
         .map(|found| found.display().to_string())
 }
 
+/// Remove live measurements of attempts that ended without this daemon
+/// finalizing them (an operator resolved them, or the database is new).
+fn sweep_live_usage(conn: &Connection, paths: &Paths) -> Result<()> {
+    let live: HashSet<std::ffi::OsString> = db::non_terminal_attempts(conn)?
+        .iter()
+        .filter_map(|attempt| Some(paths.live_usage(attempt.id).file_name()?.to_os_string()))
+        .collect();
+    for entry in fs::read_dir(paths.live_usage_dir()).into_iter().flatten().flatten() {
+        if !live.contains(&entry.file_name()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 /// The attempt's scope cgroup from its exec handshake. Only an mlq scope is
 /// accepted: the daemon signals and `cgroup.kill`s what this returns.
 fn attempt_scope(dir: &std::path::Path, token: &str) -> Option<String> {
@@ -3595,9 +3613,10 @@ fn attempt_scope(dir: &std::path::Path, token: &str) -> Option<String> {
 
 /// The attempt's populated containment: its own scope, and the scopes its
 /// runner saw descendants escape into with no other process in them.
-fn live_containment(dir: &std::path::Path, token: &str) -> Vec<String> {
-    let mut cgroups: Vec<String> = attempt_scope(dir, token).into_iter().collect();
-    if let Ok(Some(usage)) = artifacts::read_artifact::<artifacts::Usage>(&dir.join(artifacts::USAGE_FILE)) {
+fn live_containment(paths: &Paths, attempt: AttemptId, token: &str) -> Vec<String> {
+    let mut cgroups: Vec<String> =
+        attempt_scope(&paths.attempt_dir(attempt), token).into_iter().collect();
+    if let Some(usage) = admission::usage(paths, attempt) {
         cgroups.extend(usage.escaped_own.into_iter().filter(|cgroup| {
             cgroup.starts_with('/') && cgroup.ends_with(".scope") && !has_parent_component(cgroup)
         }));
@@ -3664,6 +3683,7 @@ mod tests {
             scope: None,
             ramp_ms: 0,
             stall: None,
+            live_usage: None,
             attempt_id: 1,
             job_id: 1,
             token: "token".into(),
@@ -4327,7 +4347,7 @@ mod tests {
         };
         retry_in(1_000);
         assert!(near(wait(&coordinator, false), Duration::from_secs(1)));
-        retry_in(1);
+        retry_in(20);
         assert!(near(wait(&coordinator, false), poll));
         // A deadline that came due while the pass ran is not skipped as past.
         let started_at = now_ms();

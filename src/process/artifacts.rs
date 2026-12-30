@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -29,9 +29,12 @@ pub const LIMIT_FILE: &str = "limit.json";
 /// Written once, when a supervisor commits to timeout termination.
 pub const TIMEOUT_FILE: &str = "timeout.json";
 pub const RESULT_FILE: &str = "result.json";
-/// The runner's latest measurement of the attempt's cgroup, rewritten in
-/// place about once a second. Not fsynced: it is telemetry, and the final
-/// figures are in `result.json`.
+/// The runner's measurement of the attempt's cgroup, beside its other
+/// artifacts. The one refreshed every second goes to
+/// [`CommandFile::live_usage`] instead; this copy is written once a minute, when
+/// the set of cgroups the attempt escaped into changes, which cleanup depends
+/// on, and whenever the live file cannot be. Not fsynced: no cgroup outlives a
+/// reboot, and the final figures are in `result.json`.
 pub const USAGE_FILE: &str = "usage.json";
 pub const RUNNER_LOCK_FILE: &str = "runner.lock";
 pub const RUNNER_LOG_FILE: &str = "runner.log";
@@ -70,6 +73,10 @@ pub struct CommandFile {
     /// Stall detection, when the attempt runs in a scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall: Option<StallSpec>,
+    /// Where to publish live measurements ([`crate::paths::Paths::live_usage`]).
+    /// Absent on artifacts that predate it: then they go to [`USAGE_FILE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_usage: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
