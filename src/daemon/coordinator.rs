@@ -4379,6 +4379,10 @@ mod tests {
         time("status", 200, &mut || {
             views::status_view(&coordinator.conn, &paths, false, None, false).unwrap();
         });
+        let latest = db::latest_job_id(&coordinator.conn).unwrap().unwrap();
+        time("show", 200, &mut || {
+            coordinator.handle_read(&Op::Show { job: latest }).map_err(|err| err.message).unwrap();
+        });
     }
 
     /// An oversized page loses rows, then the one left loses its

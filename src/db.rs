@@ -294,6 +294,14 @@ const MIGRATIONS: &[&str] = &[
     "#,
 ];
 
+/// Indexes on data every schema already holds. Created at open rather than
+/// by a migration: an older daemon maintains an index it doesn't know, so
+/// adding one here leaves a rollback possible.
+const INDEXES: &str = "\
+    CREATE INDEX IF NOT EXISTS jobs_parent
+        ON jobs(CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER))
+     WHERE CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) IS NOT NULL;";
+
 /// `Connection::query_row` through the statement cache. The daemon polls the
 /// same handful of single-row lookups many times a second.
 fn query_row_cached<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> rusqlite::Result<T>
@@ -349,6 +357,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         ))
         .with_context(|| format!("applying migration {version}"))?;
     }
+    conn.execute_batch(INDEXES).context("creating indexes")?;
     Ok(())
 }
 
@@ -747,7 +756,12 @@ fn list_filter_sql(params: &crate::protocol::ListParams) -> (String, Vec<rusqlit
         values.extend(std::iter::repeat_n(Value::Text(escape_like(cwd)), 4));
     }
     if let Some(parent) = params.parent {
-        sql.push_str(" AND CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?");
+        // A subquery, so the walk of job history tests ids against the few
+        // children instead of reading every job's environment.
+        sql.push_str(
+            " AND id IN (SELECT id FROM jobs INDEXED BY jobs_parent \
+               WHERE CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?)",
+        );
         values.push(Value::Integer(parent));
     }
     (sql, values)
@@ -1119,12 +1133,17 @@ pub struct LiveChild {
     pub queued: bool,
 }
 
+/// Every `show` and mutation reply runs this. The expression must stay the
+/// one `jobs_parent` indexes: without the index it reads every job ever
+/// submitted, environment included.
+const CHILDREN_OF: &str = "\
+    SELECT id FROM jobs INDEXED BY jobs_parent
+     WHERE CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?1
+     ORDER BY id";
+
 /// The children of `parent`, oldest first.
 pub fn children_of(conn: &Connection, parent: JobId) -> Result<Vec<JobId>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id FROM jobs WHERE CAST(json_extract(env, '$.MLQ_PARENT_JOB') AS INTEGER) = ?1 \
-         ORDER BY id",
-    )?;
+    let mut stmt = conn.prepare_cached(CHILDREN_OF)?;
     let rows = stmt.query_map([parent], |row| row.get::<_, JobId>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -2367,7 +2386,7 @@ mod tests {
             .join("\n")
     }
 
-    /// These run on every pass or status refresh. Without statistics SQLite's
+    /// These run on every pass, status refresh, `show` or mutation. Without statistics SQLite's
     /// plan does not depend on row counts, so an empty database shows the plan
     /// a long job history gets.
     #[test]
@@ -2381,6 +2400,53 @@ mod tests {
         let status = query_plan(&conn, &status_jobs_sql());
         assert!(!status.contains("SCAN jobs"), "{status}");
         assert!(status.contains("jobs_finished"), "{status}");
+        let children = query_plan(&conn, CHILDREN_OF);
+        assert!(children.starts_with("SEARCH jobs USING"), "{children}");
+        assert!(children.contains("INDEX jobs_parent (<expr>=?)"), "{children}");
+        assert!(!children.contains("TEMP B-TREE"), "{children}");
+    }
+
+    /// The work a query does must not grow with finished jobs that have
+    /// nothing to do with it, whatever its plan says.
+    #[test]
+    fn finding_children_costs_the_same_however_long_the_history() {
+        let conn = open_in_memory().unwrap();
+        let parent = insert_job(&conn, &submit_params("parent", 1), 1000).unwrap();
+        let mut child = submit_params("child", 1);
+        child.env.insert(PARENT_ENV.into(), parent.to_string());
+        let child = insert_job(&conn, &child, 1000).unwrap();
+        let steps = || {
+            let mut stmt = conn.prepare(CHILDREN_OF).unwrap();
+            let found: Vec<JobId> = stmt
+                .query_map([parent], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(found, vec![child]);
+            stmt.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let before = steps();
+        for _ in 0..500 {
+            let id = insert_job(&conn, &submit_params("history", 1), 1000).unwrap();
+            update_job_state(&conn, id, JobState::Succeeded, None, 2000).unwrap();
+        }
+        assert_eq!(steps(), before);
+        assert_eq!(children_of(&conn, parent).unwrap(), vec![child]);
+    }
+
+    /// A database from before the index gains it at open. The version stays,
+    /// so the daemon being replaced can open the database again.
+    #[test]
+    fn the_parent_index_is_added_to_a_current_database_without_a_schema_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mlqueue.db");
+        let conn = open(&path).unwrap();
+        conn.execute_batch("DROP INDEX jobs_parent").unwrap();
+        drop(conn);
+        let conn = open(&path).unwrap();
+        assert!(children_of(&conn, 1).unwrap().is_empty());
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
     }
 
     /// Each `list` half walks `jobs_finished` in its own order, so a page
@@ -2436,6 +2502,47 @@ mod tests {
         assert_eq!(list(one, &[JobState::Succeeded, JobState::Queued]), (vec![queued], 2));
         let named = crate::protocol::ListParams { name_contains: Some("TRAIN".into()), ..all };
         assert_eq!(list(named, &[]), (vec![queued, old_running, finished_long_ago], 3));
+    }
+
+    #[test]
+    fn list_by_parent_combines_with_the_other_filters_and_skips_history() {
+        let conn = open_in_memory().unwrap();
+        let job = |name: &str, parent: Option<JobId>, finished: Option<i64>| {
+            let mut params = submit_params(name, 1);
+            params.env.extend(parent.map(|id| (PARENT_ENV.to_string(), id.to_string())));
+            let id = insert_job(&conn, &params, 1_000).unwrap();
+            if let Some(at) = finished {
+                update_job_state(&conn, id, JobState::Succeeded, None, at).unwrap();
+            }
+            id
+        };
+        let parent = job("driver", None, None);
+        let other = job("driver", None, None);
+        let queued = job("train", Some(parent), None);
+        let recent = job("eval", Some(parent), Some(90_000));
+        let old = job("train", Some(parent), Some(10_000));
+        job("train", Some(other), None);
+        let list = |params: crate::protocol::ListParams, states: &[JobState]| {
+            let (rows, total) = list_jobs(&conn, &params, states, 100_000).unwrap();
+            (rows.iter().map(|row| row.id).collect::<Vec<_>>(), total)
+        };
+        let children = crate::protocol::ListParams { parent: Some(parent), ..Default::default() };
+        assert_eq!(list(children.clone(), &[]), (vec![queued, recent, old], 3));
+        assert_eq!(list(children.clone(), &[JobState::Succeeded]), (vec![recent, old], 2));
+        let narrowed = crate::protocol::ListParams {
+            name_contains: Some("train".into()),
+            since_ms: Some(30_000),
+            ..children.clone()
+        };
+        assert_eq!(list(narrowed.clone(), &[]), (vec![queued], 1));
+        assert_eq!(list(narrowed, &[JobState::Succeeded]), (vec![], 0));
+
+        let (filter, _) = list_filter_sql(&children);
+        let (count, page) = list_half_sql(true, 0, false, &filter);
+        for sql in [count, page] {
+            let plan = query_plan(&conn, &sql);
+            assert!(plan.contains("SEARCH jobs USING INDEX jobs_parent (<expr>=?)"), "{plan}");
+        }
     }
 
     #[test]

@@ -720,14 +720,14 @@ bounds the page. `ListParams` refuses unknown fields, so a filter a newer
 client adds fails on this daemon instead of silently widening a match that
 may feed `cancel`.
 
-Each half walks `jobs_finished` in its own order and stops at the limit,
-then reads full rows only for the page; with state filters and no cutoff the
-count walks the covering `jobs_state` index. Name and context filters scan
-rows (tens of milliseconds over 40k jobs), which only an explicit `--match`
-or `--repo` asks for. Job views of one reply share one read of the
-reservation and pause flag. A page that would exceed the frame limit is
-halved until it fits, and a single oversized job loses its `args`; `total`
-still shows the omission.
+Each half walks `jobs_finished` in its own order and stops at the limit, then
+reads full rows only for the page; with state filters and no cutoff the count
+walks the covering `jobs_state` index. A parent filter seeks `jobs_parent`.
+Name and context filters scan rows (tens of milliseconds over 40k jobs), which
+only an explicit `--match` or `--repo` asks for. Job views of one reply share
+one read of the reservation and pause flag. A page that would exceed the frame
+limit is halved until it fits, and a single oversized job loses its `args`;
+`total` still shows the omission.
 
 `submit` takes `hold`, inserting the job held in the same transaction, so no
 pass can start it first. Omitted when false, it leaves existing request
@@ -854,6 +854,12 @@ attempts in state `yielded`, so it cannot drift from the history.
 Migration v10 indexes `jobs(finished_at, id)`: `status` and every subscription
 refresh read unfinished jobs plus the newest finished ones, which would
 otherwise scan the whole job history.
+
+`jobs_parent` indexes the parent recorded in each child's environment. Every
+`show` and mutation reply lists a job's children, which would otherwise read
+every job's environment. The daemon creates this index at open, not in a
+migration, so the schema version stays the same and an older daemon can still
+open the database (it maintains the index without using it).
 
 
 Job IDs are `AUTOINCREMENT` rowids. Scheduling uses a separate durable
