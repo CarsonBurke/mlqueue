@@ -3,7 +3,9 @@
 
 mod admission;
 mod coordinator;
+mod queue;
 mod views;
+mod watcher;
 
 use std::fs;
 use std::io::Write;
@@ -98,8 +100,8 @@ async fn serve(paths: Paths, config: Config, conn: rusqlite::Connection) -> Resu
     // changes without polling; the sender lives on the coordinator thread and
     // its drop is what ends the streams at shutdown.
     let revisions = coordinator.revisions();
-    // The coordinator paces its own reconcile/schedule passes: on an interval
-    // while work is supervised, and only on demand while the queue is quiet.
+    // The coordinator paces its own reconcile/schedule passes: when an attempt
+    // or a request wakes it, and on a timer only for what announces nothing.
     let runtime = tokio::runtime::Handle::current();
     let coordinator_thread = std::thread::Builder::new()
         .name("coordinator".into())

@@ -5,14 +5,78 @@
 //! interprets the readings is pure and lives in `crate::controller`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// Kernel files of one directory, kept open: they are read every second for
+/// as long as an attempt runs, and looking one up costs several times what
+/// reading it does.
+#[derive(Debug)]
+pub struct Files {
+    dir: PathBuf,
+    open: Vec<(&'static str, File)>,
+    buf: Vec<u8>,
+}
+
+impl Files {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir, open: Vec::new(), buf: Vec::new() }
+    }
+
+    /// What `name` says now, or `None` if it is not there. A file whose
+    /// cgroup is gone fails to read, so one made in its place is found.
+    pub fn read(&mut self, name: &'static str) -> Option<&str> {
+        if let Some(at) = self.open.iter().position(|(open, _)| *open == name) {
+            if read_whole(&self.open[at].1, &mut self.buf).is_ok() {
+                return self.text();
+            }
+            self.open.swap_remove(at);
+        }
+        let file = File::open(self.dir.join(name)).ok()?;
+        read_whole(&file, &mut self.buf).ok()?;
+        self.open.push((name, file));
+        self.text()
+    }
+
+    pub fn number(&mut self, name: &'static str) -> Option<u64> {
+        self.read(name)?.trim().parse().ok()
+    }
+
+    fn text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.buf).ok()
+    }
+}
+
+/// Read a file from its start. The files read this way are one record each,
+/// which the kernel returns whole if it fits: a read that leaves room is the
+/// last.
+fn read_whole(file: &File, buf: &mut Vec<u8>) -> io::Result<()> {
+    let mut len = 0;
+    loop {
+        if buf.len() < len + 4096 {
+            buf.resize(len + 8192, 0);
+        }
+        match file.read_at(&mut buf[len..], len as u64) {
+            Ok(n) => {
+                len += n;
+                if len < buf.len() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    buf.truncate(len);
+    Ok(())
+}
 
 /// The ten-second PSI averages of one cgroup (or the host), in hundredths of
 /// a percent so the policy stays in integers.
@@ -67,20 +131,13 @@ fn psi_some_total(text: &str) -> Option<u64> {
         .ok()
 }
 
-/// PSI of a cgroup directory (or `/proc/pressure` for the host). Missing
-/// files read as zero pressure: a cgroup that does not exist stalls nobody.
-pub fn pressure(dir: &Path, host: bool) -> Pressure {
-    let read = |name: &str| {
-        let path = if host {
-            dir.join(name)
-        } else {
-            dir.join(format!("{name}.pressure"))
-        };
-        fs::read_to_string(path).map(|text| parse_psi(&text)).unwrap_or((0, 0))
-    };
-    let (memory_some, memory_full) = read("memory");
-    let (cpu_some, _) = read("cpu");
-    let (_, io_full) = read("io");
+/// PSI of a cgroup. Missing files read as zero pressure: a cgroup that does
+/// not exist stalls nobody.
+pub fn pressure(files: &mut Files) -> Pressure {
+    let mut read = |name| files.read(name).map_or((0, 0), parse_psi);
+    let (memory_some, memory_full) = read("memory.pressure");
+    let (cpu_some, _) = read("cpu.pressure");
+    let (_, io_full) = read("io.pressure");
     Pressure {
         memory_some,
         memory_full,
@@ -108,6 +165,11 @@ pub struct LimitReading {
 }
 
 impl LimitReading {
+    /// Room under memory.max for another job.
+    pub fn room(&self) -> Option<u64> {
+        Some(self.max?.saturating_sub(self.resident))
+    }
+
     /// The reading against memory.max and the memory.high derived from it
     /// alone: where the job's own declaration stands, whatever lower
     /// memory.high the daemon set for now.
@@ -120,30 +182,28 @@ impl LimitReading {
     }
 }
 
-pub fn limit_reading(dir: &Path) -> Option<LimitReading> {
-    let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
-    let current = read("memory.current")?.trim().parse().ok()?;
-    let resident = resident(current, &read("memory.stat").unwrap_or_default());
-    let limit = ["memory.high", "memory.max"]
-        .into_iter()
-        .filter_map(|name| read(name)?.trim().parse::<u64>().ok())
-        .min();
-    let events = read("memory.events").unwrap_or_default();
-    let event = |name: &str| keyed(&events).filter(|(key, _)| *key == name).map(|(_, value)| value).sum::<u64>();
-    let max = read("memory.max").and_then(|text| text.trim().parse::<u64>().ok());
-    let (_, memory_full) = read("memory.pressure").map_or((0, 0), |text| parse_psi(&text));
+pub fn limit_reading(files: &mut Files) -> Option<LimitReading> {
+    let current = files.number("memory.current")?;
+    let resident = resident(current, files.read("memory.stat").unwrap_or_default());
+    let high = files.number("memory.high");
+    let max = files.number("memory.max");
+    let (mut high_events, mut max_events) = (0, 0);
+    for (key, value) in keyed(files.read("memory.events").unwrap_or_default()) {
+        match key {
+            "high" => high_events = value,
+            "max" => max_events = value,
+            _ => {}
+        }
+    }
+    let (_, memory_full) = files.read("memory.pressure").map_or((0, 0), parse_psi);
     Some(LimitReading {
         resident,
-        limit,
-        limit_events: event("high") + event("max"),
+        limit: [high, max].into_iter().flatten().min(),
+        limit_events: high_events + max_events,
         max,
-        max_events: event("max"),
+        max_events,
         memory_full,
     })
-}
-
-pub fn host_pressure() -> Pressure {
-    pressure(Path::new("/proc/pressure"), true)
 }
 
 /// `/proc/meminfo` fields in bytes: (MemTotal, MemAvailable).
@@ -289,59 +349,38 @@ pub fn resident(current: u64, stat: &str) -> u64 {
     current.saturating_sub(file.saturating_sub(shmem))
 }
 
-/// Room under a slice's MemoryMax for another job. Page cache counts toward
-/// memory.current but is reclaimed when a job needs the memory, so counting
-/// it would read a slice that streamed a dataset as full forever.
-pub fn slice_room(max: u64, current: u64, stat: &str) -> u64 {
-    max.saturating_sub(resident(current, stat))
-}
-
-pub fn read(cgroup: &str) -> Option<Reading> {
-    let dir = absolute(cgroup);
-    let number = |name: &str| -> Option<u64> {
-        fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok()
-    };
-    let current = number("memory.current")?;
-    let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
-    let anon = keyed(&stat)
+pub fn read(files: &mut Files) -> Option<Reading> {
+    let current = files.number("memory.current")?;
+    let stat = files.read("memory.stat")?;
+    let anon = keyed(stat)
         .find(|(key, _)| *key == "anon")
         .map_or(0, |(_, value)| value);
     let mut reading = Reading {
-        resident: resident(current, &stat),
+        resident: resident(current, stat),
         anon,
-        memory_peak: number("memory.peak").unwrap_or(current),
         ..Reading::default()
     };
-    if let Ok(cpu) = fs::read_to_string(dir.join("cpu.stat")) {
-        for (key, value) in keyed(&cpu) {
-            match key {
-                "usage_usec" => reading.cpu_usage_usec = value,
-                "throttled_usec" => reading.cpu_throttled_usec = value,
-                _ => {}
-            }
+    reading.memory_peak = files.number("memory.peak").unwrap_or(current);
+    for (key, value) in keyed(files.read("cpu.stat").unwrap_or_default()) {
+        match key {
+            "usage_usec" => reading.cpu_usage_usec = value,
+            "throttled_usec" => reading.cpu_throttled_usec = value,
+            _ => {}
         }
     }
-    reading.cpu_wait_usec = fs::read_to_string(dir.join("cpu.pressure"))
-        .ok()
-        .and_then(|text| psi_some_total(&text));
-    if let Ok(events) = fs::read_to_string(dir.join("memory.events")) {
-        for (key, value) in keyed(&events) {
-            match key {
-                "high" => reading.high_events = value,
-                "max" => reading.max_events = value,
-                "oom_kill" => reading.oom_kills = value,
-                _ => {}
-            }
+    reading.cpu_wait_usec = files.read("cpu.pressure").and_then(psi_some_total);
+    for (key, value) in keyed(files.read("memory.events").unwrap_or_default()) {
+        match key {
+            "high" => reading.high_events = value,
+            "max" => reading.max_events = value,
+            "oom_kill" => reading.oom_kills = value,
+            _ => {}
         }
     }
-    if let Ok(events) = fs::read_to_string(dir.join("memory.events.local")) {
-        reading.own_limit_ooms = keyed(&events)
-            .find(|(key, _)| *key == "oom")
-            .map_or(0, |(_, value)| value);
-    }
-    if let Ok(io) = fs::read_to_string(dir.join("io.stat")) {
-        reading.io_bytes = io_stat_bytes(&io);
-    }
+    reading.own_limit_ooms = keyed(files.read("memory.events.local").unwrap_or_default())
+        .find(|(key, _)| *key == "oom")
+        .map_or(0, |(_, value)| value);
+    reading.io_bytes = files.read("io.stat").map_or(0, io_stat_bytes);
     Some(reading)
 }
 
@@ -911,13 +950,38 @@ mod tests {
     }
 
     #[test]
+    fn open_files_follow_their_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.max");
+        let mut files = Files::new(dir.path().to_path_buf());
+        assert_eq!(files.number("memory.max"), None);
+        for text in ["1\n".to_string(), "x".repeat(20_000), "22\n".to_string()] {
+            fs::write(&path, &text).unwrap();
+            assert_eq!(files.read("memory.max"), Some(text.as_str()));
+        }
+        assert_eq!(files.number("memory.max"), Some(22));
+        assert_eq!(files.number("memory.current"), None);
+        assert_eq!(files.open.len(), 1);
+
+        // A real cgroup file, and one that exists only for a live process.
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut proc = Files::new(format!("/proc/{}", child.id()).into());
+        assert!(proc.read("cgroup").unwrap().starts_with("0::/"));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(proc.read("cgroup"), None, "gone, though still open");
+        assert!(proc.open.is_empty());
+    }
+
+    #[test]
     fn slice_room_does_not_count_reclaimable_page_cache() {
         // rt3: 44 GiB slice, 43 GiB current of which 30 GiB is file cache
         // (1 GiB of it shmem): 30 GiB of room, not 1.
         let g = 1u64 << 30;
         let stat = format!("anon {}\nfile {}\nshmem {}\n", 12 * g, 30 * g, g);
-        assert_eq!(slice_room(44 * g, 43 * g, &stat), 30 * g);
-        assert_eq!(slice_room(44 * g, 50 * g, "anon 0\n"), 0);
+        let room = |current, stat| LimitReading { max: Some(44 * g), resident: resident(current, stat), ..Default::default() }.room();
+        assert_eq!(room(43 * g, stat.as_str()), Some(30 * g));
+        assert_eq!(room(50 * g, "anon 0\n"), Some(0));
     }
 
     #[test]

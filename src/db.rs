@@ -2,8 +2,7 @@
 //! transactional queries the coordinator composes. Every state transition and
 //! its event are committed together by the caller.
 
-use std::collections::{BTreeMap, HashMap};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -1617,15 +1616,7 @@ pub fn eligible_candidates_with(
     let mut stmt = conn.prepare_cached(
         "SELECT j.id, j.ready_seq, \
          CASE WHEN ?2 AND j.max_parallel_auto THEN 4294967295 ELSE j.max_parallel_runs END, \
-         j.priority, EXISTS (SELECT 1 FROM jobs p \
-           WHERE p.id = CAST(json_extract(j.env, '$.MLQ_PARENT_JOB') AS INTEGER) \
-             AND p.state IN ('starting','running')) \
-         AND NOT EXISTS (SELECT 1 FROM jobs s \
-           WHERE s.state IN ('queued','starting','running') AND s.id <> j.id \
-             AND json_extract(s.env, '$.MLQ_PARENT_JOB') = json_extract(j.env, '$.MLQ_PARENT_JOB') \
-             AND (s.state <> 'queued' OR (s.id < j.id AND s.ready_seq IS NOT NULL \
-               AND (s.retry_not_before IS NULL OR s.retry_not_before <= ?1)))) \
-         FROM jobs j
+         j.priority FROM jobs j
          WHERE j.state = 'queued'
            AND j.ready_seq IS NOT NULL
            AND (j.retry_not_before IS NULL OR j.retry_not_before <= ?1)
@@ -1637,10 +1628,45 @@ pub fn eligible_candidates_with(
             ready_seq: row.get(1)?,
             limit: row.get(2)?,
             priority: row.get(3)?,
-            urgent: row.get(4)?,
+            urgent: false,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut eligible = rows.collect::<rusqlite::Result<Vec<Candidate>>>()?;
+    mark_urgent(conn, &mut eligible)?;
+    Ok(eligible)
+}
+
+/// A candidate is urgent if a starting or running parent waits on it, and on
+/// no sibling first: none is starting or running, nor eligible and older.
+/// Read once for all candidates, through the index on the parent: asking per
+/// candidate parsed every queued environment once per queued job.
+fn mark_urgent(conn: &Connection, eligible: &mut [Candidate]) -> Result<()> {
+    let children = live_children(conn)?;
+    if children.is_empty() {
+        return Ok(());
+    }
+    let parent_of: HashMap<JobId, JobId> = children.iter().map(|child| (child.job, child.parent)).collect();
+    let mut first: HashMap<JobId, JobId> = HashMap::new();
+    for candidate in eligible.iter() {
+        if let Some(&parent) = parent_of.get(&candidate.job_id) {
+            let first = first.entry(parent).or_insert(candidate.job_id);
+            *first = (*first).min(candidate.job_id);
+        }
+    }
+    let served: HashSet<JobId> =
+        children.iter().filter(|child| !child.queued).map(|child| child.parent).collect();
+    let mut active = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND state IN ('starting','running'))",
+    )?;
+    for candidate in eligible {
+        let Some(&parent) = parent_of.get(&candidate.job_id) else {
+            continue;
+        };
+        candidate.urgent = first.get(&parent) == Some(&candidate.job_id)
+            && !served.contains(&parent)
+            && active.query_row([parent], |row| row.get::<_, bool>(0))?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2177,6 +2203,27 @@ pub fn insert_operation(
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
+
+/// Moves whenever the database changes: with the rows a connection wrote,
+/// and the commits of any other. What was read under one version still holds
+/// under the same version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    own: u64,
+    foreign: i64,
+}
+
+impl Version {
+    pub fn now(conn: &Connection) -> Result<Self> {
+        let foreign = query_row_cached(conn, "PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(Self { own: conn.total_changes(), foreign })
+    }
+
+    /// Brought up to date with what `conn` itself wrote, without a query.
+    pub fn with_own_writes(self, conn: &Connection) -> Self {
+        Self { own: conn.total_changes(), ..self }
+    }
+}
 
 pub fn latest_event_id(conn: &Connection) -> Result<i64> {
     Ok(query_row_cached(

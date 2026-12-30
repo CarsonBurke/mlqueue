@@ -8,6 +8,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -25,6 +26,7 @@ use crate::process::artifacts::OomKind;
 use crate::process::cgroup::{self, ScopeSpec};
 use crate::process::identity;
 use crate::process::meter::{self, Meter};
+use crate::process::notify::{self, DirWatch};
 
 /// Entry point for `mlqd __runner --attempt-dir DIR`. Returns the process
 /// exit code; failures before `command.json` is readable cannot publish a
@@ -68,7 +70,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         .open(dir.join(RUNNER_LOCK_FILE))?;
     let rc = unsafe {
         libc::flock(
-            std::os::unix::io::AsRawFd::as_raw_fd(&lock),
+            lock.as_raw_fd(),
             libc::LOCK_EX | libc::LOCK_NB,
         )
     };
@@ -79,6 +81,9 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     let command: CommandFile = artifacts::read_artifact(&dir.join(COMMAND_FILE))?
         .ok_or_else(|| anyhow::anyhow!("missing {COMMAND_FILE}"))?;
     let poll = Duration::from_millis(command.poll_ms.max(10));
+
+    // Before anything is awaited: what is published from here on wakes it.
+    let mut wake = Wake::new(dir, poll);
 
     // Publish verified runner identity for the daemon to attach.
     let self_pid = std::process::id() as i32;
@@ -137,7 +142,8 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 );
             }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             log_line(dir, "timed out waiting for launch authorization");
             return publish_result(
                 dir,
@@ -151,7 +157,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 )),
             );
         }
-        std::thread::sleep(poll);
+        wake.wait(deadline - now);
     }
 
     // Launch the command in its own process group. std::process reports
@@ -209,7 +215,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     let command_started_at = now_ms();
     let command_started = Instant::now();
     // Adopt a limit published while this runner was waiting for authorization.
-    // Later edits are read each poll until timeout termination begins.
+    // Later edits are read each pass until timeout termination begins.
     let mut live_limit = observed_time_limit(dir, &command);
     if live_limit.ms != command.time_limit_ms {
         log_time_limit(dir, live_limit.ms);
@@ -254,6 +260,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         .with_live_usage(command.live_usage.clone())
         .with_leader(child_pid)
     });
+    wake.watch_exit(child_pid);
     let log = |message: &str| log_line(dir, message);
     // Members that left the process group (setsid, daemonized helpers) are
     // still the attempt's while they sit in its scope.
@@ -265,6 +272,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     // terminal result `cancelled`; a cancel that arrives after natural exit
     // is recorded as too late.
     let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut exited_at = Instant::now();
     let mut term_sent = false;
     let mut cancelled_before_exit = false;
     let mut cancel_too_late = false;
@@ -276,15 +284,18 @@ fn run(dir: &Path) -> anyhow::Result<()> {
     // The stack dump runs beside the loop, which keeps honouring cancels
     // and limits meanwhile; SIGTERM follows once it is done or overdue.
     let mut dumping: Option<(std::thread::JoinHandle<String>, Instant)> = None;
-    // Whether the dump fell back to SIGABRT: then the stall killed it.
-    let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dump_progress = std::sync::Arc::new(meter::DumpProgress::default());
     let mut yield_sent = false;
     let mut yield_record_failed = false;
     let mut empty_scans = 0u32;
+    // The daemon's requests, as last read.
+    let mut cancel = None;
+    let mut yield_request = None;
+    let mut observed = live_limit;
     let grace = Duration::from_millis(command.cancel_grace_ms);
     loop {
         // Observe a natural exit before processing cancellation, so a command
-        // that already finished in the last poll window wins the race and a
+        // that already finished since the last pass wins the race and a
         // simultaneous cancel is recorded as too late rather than rewriting a
         // genuine completion.
         if exit_status.is_none()
@@ -295,6 +306,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             // we scan for surviving members.
             log_line(dir, &format!("command leader exited: {status}"));
             exit_status = Some(status);
+            exited_at = Instant::now();
         }
         // Prove group completion before considering control requests or the
         // deadline. If the first empty scan lands at the deadline, wait for
@@ -316,10 +328,10 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 stalled = Some(reason);
                 let plan = meter.dump_plan(dir, child_pid);
                 let log_dir = dir.to_path_buf();
-                let aborted = aborted.clone();
+                let progress = dump_progress.clone();
                 dumping = Some((
                     std::thread::spawn(move || {
-                        meter::dump_stacks(plan, &aborted, &|message| log_line(&log_dir, message))
+                        meter::dump_stacks(plan, &progress, &|message| log_line(&log_dir, message))
                     }),
                     Instant::now() + STALL_DUMP_WAIT,
                 ));
@@ -381,12 +393,17 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         } else {
             empty_scans = 0;
         }
-        let cancel = read_cancel(dir, &command.token);
+        if wake.requested() {
+            cancel = read_cancel(dir, &command.token);
+            yield_request = read_yield(dir, &command.token);
+            // A later limit is recorded below, unless timeout termination has
+            // begun.
+            observed = observed_time_limit(dir, &command);
+        }
         // Once SIGTERM has been chosen because the deadline passed, the bound
         // that fired stays in force. A later extension cannot revive a process
         // group that has already been signaled.
         if !timed_out {
-            let observed = observed_time_limit(dir, &command);
             if observed.ms != live_limit.ms {
                 log_time_limit(dir, observed.ms);
             }
@@ -448,7 +465,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 kill_at = Some(Instant::now() + grace);
             }
         }
-        if let Some(cancel) = cancel {
+        if let Some(cancel) = &cancel {
             if !timed_out {
                 if exit_status.is_none() {
                     cancelled_before_exit = true;
@@ -481,12 +498,12 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             && !yield_sent
             && !term_sent
             && exit_status.is_none()
-            && read_yield(dir, &command.token).is_some()
+            && yield_request.is_some()
         {
             // The record must exist before the signal: if this runner dies
             // afterwards, it is what tells the daemon the command may have
             // checkpointed and exited on request, so the job is held rather
-            // than lost. Without it, retry on the next poll.
+            // than lost. Without it, retry on the next pass.
             let record = YieldSentFile {
                 token: command.token.clone(),
                 sent_at: now_ms(),
@@ -503,7 +520,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
                 }
             };
             // Re-check right before signalling: a leader that exited since
-            // the top of this poll must not have its own exit code read as
+            // the top of this pass must not have its own exit code read as
             // an answer to a signal it never received. The window between
             // this peek and kill() is the only one left.
             if recorded && peek_exit(child_pid)?.is_none() {
@@ -534,7 +551,46 @@ fn run(dir: &Path) -> anyhow::Result<()> {
             kill_sent = true;
             kill_at = None;
         }
-        std::thread::sleep(poll);
+        // Sleep until something happens: the leader exits, the daemon
+        // publishes a request, or the next deadline or measurement is due.
+        // Only what announces nothing is polled for: the rest of the group
+        // draining, a dump finishing, a yield record that must be retried.
+        let now = Instant::now();
+        // Not judged by the clock: one that came due since the pass looked is
+        // still ahead.
+        let limit_at = time_limit
+            .filter(|_| !deadline_expired)
+            .and_then(|limit| command_started.checked_add(limit));
+        let due = [limit_at, kill_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(WAKE_BACKSTOP, |at| at.saturating_duration_since(now));
+        if group_empty {
+            // The confirming scan is worth something only a while after.
+            std::thread::sleep(poll);
+        } else if exit_status.is_some() {
+            wake.pause(due.min(if exited_at.elapsed() < DRAIN_PROMPT { poll } else { poll.max(DRAIN_POLL) }));
+        } else if dumping.is_some() || (yield_record_failed && !yield_sent && !term_sent) {
+            wake.wait(due.min(poll));
+        } else {
+            let sample = meter.as_ref().map(|meter| meter.next_sample().saturating_duration_since(now));
+            wake.wait(due.min(sample.unwrap_or(WAKE_BACKSTOP)));
+        }
+    }
+
+    // Whether the dump ended the command (SIGABRT), read before telling it
+    // that the command has: one that ended by itself was not killed for the
+    // stall. The dump's account of a kill belongs in the result, and is only
+    // the SIGABRT's settling time away.
+    let aborted = dump_progress.aborted.load(std::sync::atomic::Ordering::SeqCst);
+    dump_progress.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    if aborted
+        && let Some((handle, _)) = dumping.take()
+        && let Some(reason) = &mut stalled
+    {
+        reason.push_str("; ");
+        reason.push_str(&handle.join().unwrap_or_else(|_| "stack dump panicked".to_string()));
     }
 
     // Only now reap the zombie leader; the group is provably empty.
@@ -563,7 +619,7 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         )
     } else if let Some(reason) = stalled
         // Exited on its own before any stall signal: not killed for it.
-        .filter(|_| term_sent || aborted.load(std::sync::atomic::Ordering::SeqCst)) {
+        .filter(|_| term_sent || aborted) {
         // Whatever it exited with: a job that traps SIGTERM to checkpoint
         // and exits 0 did not succeed.
         (ResultOutcome::Stalled, status.code(), status.signal(), Some(reason))
@@ -623,6 +679,86 @@ fn run(dir: &Path) -> anyhow::Result<()> {
         oom,
     };
     write_result(dir, &result)
+}
+
+/// The longest a runner sleeps with nothing due: what bounds the harm of a
+/// wakeup that never came.
+const WAKE_BACKSTOP: Duration = Duration::from_secs(5);
+/// Once the leader exits, the rest of its group is usually gone at once and
+/// is looked for at the poll interval; members that outlive it by this long
+/// may stay for hours, and each look scans `/proc`.
+const DRAIN_PROMPT: Duration = Duration::from_secs(5);
+const DRAIN_POLL: Duration = Duration::from_secs(1);
+
+/// What wakes the runner before its next deadline: an artifact published in
+/// its attempt directory, or its command's leader exiting. Without either
+/// notification it polls.
+struct Wake {
+    poll: Duration,
+    requests: Option<DirWatch>,
+    exit: Option<OwnedFd>,
+    /// Something may have been published since [`Self::requested`] last said
+    /// so, or it has been long enough to look regardless.
+    pending: bool,
+    look_at: Instant,
+    /// The leader's pidfd reported its exit, which it would do forever. Until
+    /// `waitid` agrees (a debugger attached to it comes first) it is polled.
+    exited: bool,
+}
+
+impl Wake {
+    fn new(dir: &Path, poll: Duration) -> Self {
+        let requests = DirWatch::new()
+            .and_then(|watch| watch.add(dir).map(|_| watch))
+            .inspect_err(|err| log_line(dir, &format!("watching for requests: {err}; polling")))
+            .ok();
+        Self { poll, requests, exit: None, pending: true, look_at: Instant::now(), exited: false }
+    }
+
+    /// Also wake when `leader` exits. Its PID is pinned: only this runner
+    /// reaps it, after the supervision loop.
+    fn watch_exit(&mut self, leader: i32) {
+        self.exit = notify::pidfd(leader).ok();
+        if self.exit.is_none() {
+            self.requests = None;
+        }
+    }
+
+    /// Whether the daemon's requests must be read again.
+    fn requested(&mut self) -> bool {
+        let now = Instant::now();
+        let look = std::mem::take(&mut self.pending) || self.requests.is_none() || now >= self.look_at;
+        if look {
+            self.look_at = now + WAKE_BACKSTOP;
+        }
+        look
+    }
+
+    /// Sleep until woken, `longest` at most.
+    fn wait(&mut self, longest: Duration) {
+        self.pause(if self.exited { longest.min(self.poll) } else { longest });
+    }
+
+    /// [`Self::wait`] once the leader is known to have exited.
+    fn pause(&mut self, longest: Duration) {
+        let Some(requests) = &self.requests else {
+            std::thread::sleep(longest.min(self.poll));
+            return;
+        };
+        let exit = self.exit.as_ref().map(OwnedFd::as_raw_fd);
+        let [published, exited] = notify::wait_readable([Some(requests.as_raw_fd()), exit], longest);
+        if exited {
+            self.exited = true;
+            self.exit = None;
+        }
+        // What was published is read by the next pass, after this drain.
+        if published {
+            self.pending = true;
+            if requests.drain(|_| {}).is_err() {
+                self.requests = None;
+            }
+        }
+    }
 }
 
 /// How long SIGTERM waits on a stall's stack dump.

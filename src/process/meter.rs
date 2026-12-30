@@ -11,7 +11,7 @@ use crate::domain::{AttemptId, now_ms};
 use crate::process::artifacts::{
     self, Contention, OomKind, STDERR_LOG_FILE, STDOUT_LOG_FILE, StallSpec, USAGE_FILE, Usage,
 };
-use crate::process::cgroup::{self, Reading};
+use crate::process::cgroup::{self, Files, Reading};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(1000);
 /// Nested scopes live for seconds at least.
@@ -43,6 +43,9 @@ const IO_WINDOW: Duration = Duration::from_secs(30);
 
 pub struct Meter {
     cgroup: String,
+    /// Of the attempt's scope, and of each cgroup it escaped into.
+    files: Files,
+    escaped_files: BTreeMap<String, Files>,
     started: Instant,
     granted_millis: u32,
     ramp: Duration,
@@ -87,6 +90,8 @@ impl Meter {
     pub fn new(cgroup: String, granted_millis: u32, ramp_ms: u64, settled_oom_score_adj: i32) -> Self {
         let now = Instant::now();
         Self {
+            files: Files::new(cgroup::absolute(&cgroup)),
+            escaped_files: BTreeMap::new(),
             cgroup,
             started: now,
             granted_millis,
@@ -138,6 +143,11 @@ impl Meter {
 
     pub fn cgroup(&self) -> &str {
         &self.cgroup
+    }
+
+    /// When [`Self::tick`] next has something to do.
+    pub fn next_sample(&self) -> Instant {
+        self.next_sample
     }
 
     /// Sample if one is due, and lower the OOM priority once past the ramp.
@@ -249,13 +259,22 @@ impl Meter {
             }
         }
         self.escaped = escaped;
+        self.close_unread();
+    }
+
+    /// Close the files of escaped cgroups no longer read: each holds several
+    /// descriptors, and a sweep may open a scope per trial. What a gone cgroup
+    /// last read stays in `escaped_readings`.
+    fn close_unread(&mut self) {
+        let (escaped, shared) = (&self.escaped, &self.escaped_shared);
+        self.escaped_files.retain(|path, _| escaped.contains_key(path) && !shared.contains(path));
     }
 
     fn sample(&mut self) {
         // The attempt's own scope may be gone already: emptied because the
         // command moved itself into a scope of its own, and collected. What
         // escaped is still measured.
-        let Some(mut reading) = cgroup::read(&self.cgroup).or_else(|| {
+        let Some(mut reading) = cgroup::read(&mut self.files).or_else(|| {
             (!self.escaped.is_empty() || !self.escaped_readings.is_empty())
                 .then(Reading::default)
         }) else {
@@ -265,7 +284,11 @@ impl Meter {
             if self.escaped_shared.contains(path) {
                 continue;
             }
-            if let Some(escaped) = cgroup::read(path) {
+            let files = self
+                .escaped_files
+                .entry(path.clone())
+                .or_insert_with(|| Files::new(cgroup::absolute(path)));
+            if let Some(escaped) = cgroup::read(files) {
                 self.escaped_readings.insert(path.clone(), escaped);
             }
         }
@@ -291,26 +314,20 @@ impl Meter {
             }
         }
         self.last_cpu = Some((now, reading.cpu_usage_usec));
-        if self.stall.is_some() {
-            let io = reading.io_bytes
-                + self.pids().into_iter().filter_map(process_io).sum::<u64>();
-            match self.io_seen {
-                // Judged several times within the stall window, however short.
-                Some((since, seen))
-                    if now.duration_since(since)
-                        >= IO_WINDOW.min(Duration::from_millis(
-                            self.stall.as_ref().map_or(u64::MAX, |spec| spec.after_ms / 4),
-                        )) =>
-                {
-                    let window = now.duration_since(since).as_secs().max(1);
+        if let Some(spec) = &self.stall {
+            // Judged several times within the stall window, however short.
+            let window = IO_WINDOW.min(Duration::from_millis(spec.after_ms / 4));
+            let since = self.io_seen.map(|(since, _)| now.duration_since(since));
+            if since.is_none_or(|since| since >= window) {
+                let io = reading.io_bytes
+                    + self.pids().into_iter().filter_map(process_io).sum::<u64>();
+                if let (Some(since), Some((_, seen))) = (since, self.io_seen) {
                     // A process exiting lowers the sum: that is activity too.
-                    if io < seen || io - seen >= IO_ACTIVE_BYTES_PER_SEC * window {
+                    if io < seen || io - seen >= IO_ACTIVE_BYTES_PER_SEC * since.as_secs().max(1) {
                         self.last_active = now;
                     }
-                    self.io_seen = Some((now, io));
                 }
-                Some(_) => {}
-                None => self.io_seen = Some((now, io)),
+                self.io_seen = Some((now, io));
             }
         }
         let u = &mut self.usage;
@@ -454,6 +471,15 @@ fn contends(contention: &Contention, attempt: AttemptId, now: i64) -> bool {
         && contention.attempts.contains(&attempt)
 }
 
+/// What the supervision loop and a running [`dump_stacks`] tell each other.
+#[derive(Default)]
+pub struct DumpProgress {
+    /// The dump fell back to SIGABRT, so the command ends because of it.
+    pub aborted: std::sync::atomic::AtomicBool,
+    /// The command has ended: there is nothing left to dump or signal.
+    pub ended: std::sync::atomic::AtomicBool,
+}
+
 pub struct DumpPlan {
     stderr: std::path::PathBuf,
     tool: Option<String>,
@@ -470,15 +496,19 @@ pub struct DumpPlan {
 /// loop.
 pub fn dump_stacks(
     plan: DumpPlan,
-    aborted: &std::sync::atomic::AtomicBool,
+    progress: &DumpProgress,
     log: &dyn Fn(&str),
 ) -> String {
     use std::io::Write;
+    use std::sync::atomic::Ordering::SeqCst;
     let started = Instant::now();
     let mut dumped = 0;
     if let Some(tool) = plan.tool.as_deref() {
         let mut stderr = fs::OpenOptions::new().create(true).append(true).open(&plan.stderr).ok();
         for &pid in plan.pids.iter().take(DUMP_MAX_PIDS) {
+            if progress.ended.load(SeqCst) {
+                break;
+            }
             if started.elapsed() >= DUMP_BUDGET {
                 log(&format!("stack dump budget of {DUMP_BUDGET:?} spent; skipping the rest"));
                 break;
@@ -502,13 +532,18 @@ pub fn dump_stacks(
     if dumped > 0 {
         return format!("stacks of {dumped} processes dumped to stderr.log");
     }
+    // A dump of a command that has just ended fails too, and its PIDs may be
+    // someone else's by now.
+    if progress.ended.load(SeqCst) {
+        return "the command ended before its stacks were dumped".to_string();
+    }
     let mut targets: Vec<i32> = plan.pids.iter().copied().filter(|&pid| is_python(pid)).collect();
     if targets.is_empty() {
         targets.push(plan.leader);
     }
     log(&format!("no stack dump attached; SIGABRT to {targets:?} with cores disabled"));
     let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+    progress.aborted.store(true, SeqCst);
     for &pid in &targets {
         unsafe {
             libc::prlimit(pid, libc::RLIMIT_CORE, &no_core, std::ptr::null_mut());
@@ -633,6 +668,38 @@ mod tests {
         assert!(pmon_busy(text, &BTreeSet::from([4242])));
         assert!(!pmon_busy(text, &BTreeSet::from([5151, 23371])), "0 and - are idle");
         assert!(!pmon_busy(text, &BTreeSet::from([9])), "someone else's GPU use");
+    }
+
+    #[test]
+    fn a_dump_never_aborts_a_command_that_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bystander = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = bystander.id() as i32;
+        let plan = || DumpPlan {
+            stderr: dir.path().join(STDERR_LOG_FILE),
+            tool: Some("false".into()),
+            pids: vec![pid],
+            leader: pid,
+        };
+        let progress = DumpProgress::default();
+        progress.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        dump_stacks(plan(), &progress, &|_| {});
+        assert!(!progress.aborted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(bystander.try_wait().unwrap().is_none());
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+    }
+
+    #[test]
+    fn files_of_a_gone_escaped_cgroup_are_closed() {
+        let mut meter = Meter::new("/nonexistent".into(), 1000, 0, 0);
+        for path in ["/kept", "/gone", "/shared"] {
+            meter.escaped_files.insert(path.into(), Files::new(path.into()));
+        }
+        meter.escaped = BTreeMap::from([("/kept".into(), vec![1]), ("/shared".into(), vec![2])]);
+        meter.escaped_shared.insert("/shared".into());
+        meter.close_unread();
+        assert_eq!(meter.escaped_files.keys().collect::<Vec<_>>(), ["/kept"]);
     }
 
     #[test]

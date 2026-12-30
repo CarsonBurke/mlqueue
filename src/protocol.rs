@@ -821,6 +821,9 @@ pub struct DaemonStatusView {
     pub admission_blocked: bool,
     #[serde(default)]
     pub paused: bool,
+    /// Reconcile/schedule passes since the daemon started.
+    #[serde(default)]
+    pub passes: u64,
 }
 
 fn frame_len(bytes_len: usize, max: u32) -> io::Result<u32> {

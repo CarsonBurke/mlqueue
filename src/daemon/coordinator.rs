@@ -8,6 +8,7 @@ use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -35,7 +36,9 @@ use crate::protocol::{
 use crate::scheduler::{self, Fit, ReservationSnapshot};
 
 use super::admission::{self, Admission};
+use super::queue::Queue;
 use super::views;
+use super::watcher::{Coverage, Watcher};
 use crate::controller::{self, Blocker, ResourceFit};
 use crate::process::cgroup;
 
@@ -47,14 +50,15 @@ pub enum Msg {
     Shutdown,
 }
 
-/// Longest sleep between passes while nothing is supervised. Idle passes are
-/// provably no-ops apart from retry delays, which are wall-clock deadlines
-/// that a monotonic sleep can overshoot across suspend or clock steps; this
-/// bounds that error.
+/// Longest sleep between passes, and between looks at every supervised
+/// attempt. Retry delays are wall-clock deadlines that a monotonic sleep can
+/// overshoot across suspend or clock steps, and a wakeup that never came
+/// must not strand an attempt; this bounds both.
 const IDLE_TICK_BACKSTOP: Duration = Duration::from_secs(5);
 
-/// How often a pass re-reads the host while measured state holds work back.
-/// PSI avg10 and MemAvailable move on this scale.
+/// How often a pass re-reads the host while measured state decides something:
+/// it holds work back, or sets what running attempts may use. PSI avg10 and
+/// MemAvailable move on this scale, and nothing announces a change.
 const CONTROLLER_POLL: Duration = Duration::from_secs(1);
 /// Passes refresh telemetry at most this often; the runners' usage files
 /// change once a second.
@@ -93,6 +97,9 @@ impl From<rusqlite::Error> for ApiError {
     }
 }
 
+/// The runners' latest measurements, as one pass read them.
+type UsageByAttempt = HashMap<AttemptId, artifacts::Usage>;
+
 type ApiResult<T> = Result<T, ApiError>;
 
 /// What the runner measured of a finished attempt.
@@ -126,6 +133,15 @@ enum Publish {
     },
 }
 
+/// What ended the coordinator's wait.
+enum Next {
+    /// A request, or `None` once every sender is gone.
+    Message(Option<Msg>),
+    /// A supervised attempt may have changed.
+    Changed(std::io::Result<()>),
+    Deadline,
+}
+
 pub struct Coordinator {
     conn: Connection,
     config: Config,
@@ -152,12 +168,32 @@ pub struct Coordinator {
     /// Only this process writes `limit.json`, so a pair that matches the job's
     /// committed limit needs no artifact reads on later passes.
     time_limits_published: HashMap<AttemptId, (Option<u64>, Option<i64>)>,
-    /// When the next reconcile/schedule pass is due.
+    /// When the next pass is due.
     next_tick: Instant,
+    /// When supervised attempts are looked at even if nothing changed.
+    reconcile_at: Instant,
+    /// The database as of the last pass, and at the start of the last
+    /// reconcile.
+    version: db::Version,
+    reconciled: Option<db::Version>,
+    /// Wakes the thread when a supervised attempt may have changed. `None`
+    /// polls them (tests, or no kernel support).
+    watch: Option<Watcher>,
+    /// The pass could not settle an attempt, or publish to its runner what is
+    /// committed: tried again at the poll interval.
+    unsettled: bool,
+    /// A watched attempt changed since the last pass.
+    woken: bool,
+    /// Passes run, for `daemon status`: how busy the daemon keeps itself.
+    passes: u64,
+    /// Committed state as of the last pass.
+    queue: Option<Arc<Queue>>,
     /// Latest committed event id, republished after every handled message so
     /// streaming subscribers can refetch a snapshot instead of polling.
     revisions: watch::Sender<i64>,
     published_revision: i64,
+    /// The database when `published_revision` was read.
+    published_version: Option<db::Version>,
     /// Mirrors `admission_blocked` at the last publication: the flag is
     /// derived in memory, so it is the one snapshot field the event log does
     /// not already cover.
@@ -177,6 +213,7 @@ impl Coordinator {
         db::backfill_job_context(&conn)?;
         sweep_live_usage(&conn, &paths)?;
         let published_revision = db::latest_event_id(&conn)?;
+        let version = db::Version::now(&conn)?;
         // Receivers are handed out by `revisions()`; the initial one is
         // dropped because a daemon with no subscribers is the normal case.
         let (revisions, _) = watch::channel(published_revision);
@@ -198,6 +235,15 @@ impl Coordinator {
             contention_published: None,
             time_limits_published: HashMap::new(),
             next_tick: Instant::now(),
+            reconcile_at: Instant::now(),
+            version,
+            reconciled: None,
+            published_version: None,
+            watch: None,
+            unsettled: false,
+            woken: false,
+            passes: 0,
+            queue: None,
             revisions,
             published_revision,
             published_admission_blocked: false,
@@ -219,6 +265,12 @@ impl Coordinator {
         // adopt live runners, finalize durable results, respawn unlaunched
         // prepared attempts, orphan/quarantine the rest, restore the
         // reservation before ordinary admission.
+        {
+            let _context = runtime.enter();
+            self.watch = Watcher::new()
+                .inspect_err(|err| tracing::warn!("watching attempts: {err}; polling them instead"))
+                .ok();
+        }
         self.tick();
         self.publish_revision();
         loop {
@@ -226,13 +278,33 @@ impl Coordinator {
             // stream of requests cannot postpone supervision.
             let msg = if Instant::now() < self.next_tick {
                 let deadline = tokio::time::Instant::from_std(self.next_tick);
+                let watch = &mut self.watch;
                 // The timer must be created inside the runtime's context.
-                let next =
-                    runtime.block_on(async { tokio::time::timeout_at(deadline, rx.recv()).await });
+                let next = runtime.block_on(async {
+                    let changed = async {
+                        match watch {
+                            Some(watch) => watch.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        msg = rx.recv() => Next::Message(msg),
+                        changed = changed => Next::Changed(changed),
+                        () = tokio::time::sleep_until(deadline) => Next::Deadline,
+                    }
+                });
                 match next {
-                    Ok(Some(msg)) => Some(msg),
-                    Ok(None) => break,
-                    Err(_elapsed) => None,
+                    Next::Message(Some(msg)) => Some(msg),
+                    Next::Message(None) => break,
+                    Next::Changed(changed) => {
+                        if let Err(err) = changed {
+                            tracing::error!("watching attempts: {err}; polling them instead");
+                            self.watch = None;
+                        }
+                        self.woken = true;
+                        None
+                    }
+                    Next::Deadline => None,
                 }
             } else {
                 None
@@ -272,8 +344,14 @@ impl Coordinator {
             .admission
             .as_ref()
             .map(|a| (a.gate.as_ref().map(|(gate, _)| *gate), a.waits.clone()));
-        match db::latest_event_id(&self.conn) {
+        let version = self.version();
+        let latest = match self.published_version == Some(version) {
+            true => Ok(self.published_revision),
+            false => db::latest_event_id(&self.conn),
+        };
+        match latest {
             Ok(revision) => {
+                self.published_version = Some(version);
                 if revision != self.published_revision
                     || blocked != self.published_admission_blocked
                     || waits != self.published_waits
@@ -288,78 +366,184 @@ impl Coordinator {
         }
     }
 
+    /// Look at the supervised attempts, resolve dependencies, schedule. Each
+    /// step is skipped while nothing it reads can have changed.
     fn tick(&mut self) {
+        self.passes += 1;
         let started_at = now_ms();
-        let revision_before = db::latest_event_id(&self.conn).ok();
         let mut failed = false;
-        if let Err(err) = self.reconcile_all() {
-            tracing::error!("reconcile failed: {err:#}");
+        match db::Version::now(&self.conn) {
+            Ok(version) => self.version = version,
+            Err(err) => {
+                tracing::error!("reading the database version: {err:#}");
+                (self.reconciled, self.queue) = (None, None);
+                failed = true;
+            }
+        }
+        let version = self.version;
+        let woken = std::mem::take(&mut self.woken);
+        let look = woken || self.reconciled != Some(version) || Instant::now() >= self.reconcile_at;
+        if look {
+            self.unsettled = false;
+            match self.reconcile_all() {
+                Ok(()) => self.reconciled = Some(version),
+                Err(err) => {
+                    tracing::error!("reconcile failed: {err:#}");
+                    self.reconciled = None;
+                    failed = true;
+                }
+            }
+        }
+        if self.unsettled {
+            self.reconciled = None;
             failed = true;
         }
-        if let Err(err) = self.advance_dependency_graph() {
+        // Dependencies move only with committed state or a retry delay.
+        let mut resolved = true;
+        if self.current_queue(started_at).is_none()
+            && let Err(err) = self.advance_dependency_graph(started_at)
+        {
             tracing::error!("dependency reconciliation failed: {err:#}");
-            failed = true;
+            resolved = false;
         }
-        if let Err(err) = self.schedule() {
+        if let Err(err) = self.schedule(started_at) {
             tracing::error!("scheduling pass failed: {err:#}");
             failed = true;
         }
+        if !resolved {
+            self.queue = None;
+            failed = true;
+        }
         self.publish_contention();
-        // Every committed change appends an event. A pass that committed one
-        // may have enabled more work (a failed launch requeues its job and
-        // releases dependents), so only a pass that changed nothing proves
-        // the queue quiet.
-        let changed = db::latest_event_id(&self.conn).ok() != revision_before;
+        // A pass that changed the queue may have enabled more work (a failed
+        // launch requeues its job and releases dependents), so only one that
+        // changed nothing proves the queue quiet.
+        let changed = self.version() != version;
+        if look || changed {
+            self.plan_supervision();
+        }
         self.next_tick = self.plan_next_tick(failed || changed, started_at);
     }
 
-    /// Poll at the configured interval while anything is supervised, or when
-    /// `poll_again` says this pass failed or changed state. Otherwise a pass
-    /// can only find work after a request, which runs its own pass, or once a
-    /// retry delay elapses, so sleep until then, bounded by
-    /// [`IDLE_TICK_BACKSTOP`]. Deadlines are counted from `pass_started_at`,
-    /// so one that came due while the pass ran is still awaited.
+    /// The database now, provided no other process writes to it during a
+    /// pass: this thread is its only writer.
+    fn version(&self) -> db::Version {
+        self.version.with_own_writes(&self.conn)
+    }
+
+    /// The next pass is due at the poll interval when `poll_again` says this
+    /// one failed or changed state, or while an attempt can change without
+    /// waking the thread. Otherwise it is due when something time alone
+    /// moves needs a look: the measured host, a retry delay, a launch's grace
+    /// period, and at the latest [`IDLE_TICK_BACKSTOP`]. Deadlines are counted
+    /// from `pass_started_at`, so one that came due while the pass ran is
+    /// still awaited.
     fn plan_next_tick(&self, poll_again: bool, pass_started_at: i64) -> Instant {
         let now = Instant::now();
-        let poll = now + Duration::from_millis(self.config.tick_interval_ms.max(20));
+        let poll = now + self.poll_interval();
         if poll_again {
             return poll;
         }
-        // Measured state changes without a request: a gate that held work
-        // back must be re-read.
-        if self
-            .admission
-            .as_ref()
-            .is_some_and(|a| a.gate.is_some() || !a.waits.is_empty())
-        {
-            return (now + CONTROLLER_POLL).max(poll);
-        }
-        let idle_wait = db::has_non_terminal_attempts(&self.conn).and_then(|supervising| {
-            if supervising {
-                return Ok(None);
+        let mut next = self.reconcile_at.min(now + IDLE_TICK_BACKSTOP);
+        // Contention is published to the stall detectors once it has lasted.
+        let settle = i64::try_from(self.config.isolation.stall_contention_ms).unwrap_or(i64::MAX);
+        let wall = now_ms();
+        for since in self.contended_since.values() {
+            let left = since.saturating_add(settle).saturating_sub(wall);
+            if left > 0 {
+                next = next.min(now + Duration::from_millis(left as u64).min(IDLE_TICK_BACKSTOP));
             }
-            let wall_now = now_ms();
-            Ok(Some(
-                match db::next_retry_at(&self.conn, pass_started_at)? {
-                    Some(at) => Duration::from_millis(at.saturating_sub(wall_now).max(0) as u64)
-                        .min(IDLE_TICK_BACKSTOP),
-                    None => IDLE_TICK_BACKSTOP,
-                },
-            ))
-        });
-        match idle_wait {
-            Ok(Some(wait)) => (now + wait).max(poll),
-            Ok(None) => poll,
+        }
+        if self.sampling() {
+            next = next.min(now + CONTROLLER_POLL);
+        }
+        let retry_at = match self.current_queue(pass_started_at) {
+            Some(queue) => Ok(queue.until),
+            None => db::next_retry_at(&self.conn, pass_started_at),
+        };
+        match retry_at {
+            Ok(Some(at)) => {
+                let wait = Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64);
+                next = next.min(now + wait.min(IDLE_TICK_BACKSTOP));
+            }
+            Ok(None) => {}
             Err(err) => {
                 tracing::error!("planning the next pass: {err:#}");
-                poll
+                return poll;
             }
         }
+        next.max(poll)
     }
 
-    fn advance_dependency_graph(&mut self) -> Result<()> {
+    /// Whether measurements that nothing announces decide something now: they
+    /// hold queued work back, or running attempts are charged, limited and
+    /// learned from by them.
+    fn sampling(&self) -> bool {
+        self.admission.as_ref().is_some_and(|adm| {
+            let measured = admission::controlled(&self.config) || self.config.admission.vram_probe.is_some();
+            adm.gate.is_some()
+                || !adm.waits.is_empty()
+                || (measured && self.queue.as_ref().is_none_or(|queue| !queue.leases.is_empty()))
+        })
+    }
+
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(self.config.tick_interval_ms.max(20))
+    }
+
+    /// Watch the live attempts, and decide when to look at them regardless.
+    fn plan_supervision(&mut self) {
+        let now = Instant::now();
+        let poll = now + self.poll_interval();
+        let attempts = match db::non_terminal_attempts(&self.conn) {
+            Ok(attempts) => attempts,
+            Err(err) => {
+                tracing::error!("planning supervision: {err:#}");
+                self.reconcile_at = poll;
+                return;
+            }
+        };
+        let coverage = match &mut self.watch {
+            Some(watch) => watch.sync(&self.paths, &attempts),
+            None if attempts.is_empty() => Coverage::Complete,
+            None => Coverage::Partial,
+        };
+        if coverage != Coverage::Complete {
+            self.reconcile_at = poll;
+            return;
+        }
+        // A runner that dies before it is known is noticed by its absence.
+        let grace = Duration::from_millis(self.config.runner_identity_grace_ms + 1);
+        self.reconcile_at = attempts
+            .iter()
+            .filter(|attempt| attempt.state == AttemptState::Prepared)
+            .map(|attempt| self.spawned.get(&attempt.id).map_or(poll, |&at| (at + grace).max(poll)))
+            .fold(now + IDLE_TICK_BACKSTOP, Instant::min);
+    }
+
+    /// The last read of committed state, if it still holds at `now`.
+    fn current_queue(&self, now: i64) -> Option<Arc<Queue>> {
+        let queue = self.queue.as_ref()?;
+        queue.holds(self.version(), now).then(|| Arc::clone(queue))
+    }
+
+    fn load_queue(&self, now: i64) -> Result<Queue> {
+        Queue::load(&self.conn, self.version(), now, admission::controlled(&self.config))
+    }
+
+    /// Committed state for a pass that has resolved dependencies.
+    fn queue(&mut self, now: i64) -> Result<Arc<Queue>> {
+        if let Some(queue) = self.current_queue(now) {
+            return Ok(queue);
+        }
+        let queue = Arc::new(self.load_queue(now)?);
+        self.queue = Some(Arc::clone(&queue));
+        Ok(queue)
+    }
+
+    fn advance_dependency_graph(&mut self, now: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
-        db::advance_dependency_graph(&tx, now_ms())?;
+        db::advance_dependency_graph(&tx, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -414,7 +598,7 @@ impl Coordinator {
             // reply built here, so streaming never queries the database from a
             // connection task.
             Op::Status | Op::Subscribe => {
-                self.refresh_telemetry(TELEMETRY_STATUS_MAX_AGE_MS)?;
+                self.refresh_telemetry(TELEMETRY_STATUS_MAX_AGE_MS, None)?;
                 Ok(Reply::Status(views::status_view(
                 &self.conn,
                 &self.paths,
@@ -582,6 +766,7 @@ impl Coordinator {
                 queued_jobs: db::count_jobs_in_state(&self.conn, JobState::Queued)?,
                 admission_blocked: self.admission_blocked.is_some(),
                 paused: db::is_paused(&self.conn)?,
+                passes: self.passes,
             })),
             Op::RecoverList => {
                 let attempts = db::non_terminal_attempts(&self.conn)?
@@ -711,13 +896,16 @@ impl Coordinator {
                 time_limit_ms,
                 updated_at,
             } => {
-                publish_time_limit(&self.paths, attempt_id, &token, time_limit_ms, updated_at);
+                self.unsettled |=
+                    !publish_time_limit(&self.paths, attempt_id, &token, time_limit_ms, updated_at);
             }
             Publish::Yield {
                 attempt_id,
                 token,
                 requested_at,
-            } => publish_yield(&self.paths, attempt_id, &token, requested_at),
+            } => {
+                self.unsettled |= !publish_yield(&self.paths, attempt_id, &token, requested_at);
+            }
         }
     }
 
@@ -741,6 +929,7 @@ impl Coordinator {
             }
             if let Err(err) = self.reconcile_attempt(&attempt) {
                 tracing::error!("reconciling attempt {}: {err:#}", attempt.id);
+                self.unsettled = true;
             }
         }
         Ok(())
@@ -793,7 +982,7 @@ impl Coordinator {
                         && cancel.requested_at == attempt.cancel_requested_at
             )
         {
-            let _ = artifacts::write_artifact(
+            let published = artifacts::write_artifact(
                 &dir,
                 CANCEL_FILE,
                 &CancelFile {
@@ -803,6 +992,7 @@ impl Coordinator {
                 },
                 false,
             );
+            self.unsettled |= published.is_err();
         }
 
         // Likewise for a committed yield request. Only a supervising runner
@@ -816,7 +1006,7 @@ impl Coordinator {
                         && request.requested_at == requested_at
             )
         {
-            publish_yield(&self.paths, attempt.id, &attempt.launch_token, requested_at);
+            self.unsettled |= !publish_yield(&self.paths, attempt.id, &attempt.launch_token, requested_at);
         }
 
         // A crash between the limit commit and its publication, or a daemon
@@ -864,7 +1054,7 @@ impl Coordinator {
         let Some(set_at) = set_at else {
             return;
         };
-        publish_time_limit(
+        self.unsettled |= !publish_time_limit(
             &self.paths,
             attempt.id,
             &attempt.launch_token,
@@ -981,10 +1171,11 @@ impl Coordinator {
         ) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            // Committed but unpublished: the authorized reconcile branch
+            // Committed but unsettled: the authorized reconcile branch
             // republishes on the next tick.
             Err(err) => {
                 tracing::warn!("publishing start for attempt {}: {err}", attempt.id);
+                self.unsettled = true;
                 Ok(())
             }
         }
@@ -1029,7 +1220,10 @@ impl Coordinator {
             ) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => tracing::warn!("republishing start for attempt {}: {err}", attempt.id),
+                Err(err) => {
+                    tracing::warn!("republishing start for attempt {}: {err}", attempt.id);
+                    self.unsettled = true;
+                }
             }
         }
 
@@ -1619,43 +1813,44 @@ impl Coordinator {
     // Scheduling
     // -----------------------------------------------------------------------
 
-    /// Refresh the admission's telemetry if it is older than `max_age_ms`.
-    fn refresh_telemetry(&mut self, max_age_ms: i64) -> Result<()> {
+    /// Refresh the admission's telemetry if it is older than `max_age_ms`,
+    /// from `usage` if this pass has read it.
+    fn refresh_telemetry(&mut self, max_age_ms: i64, read: Option<(&Queue, &UsageByAttempt)>) -> Result<()> {
         let now = now_ms();
-        let Some(adm) = self.admission.as_mut() else {
+        let Some(adm) = self.admission.as_ref() else {
             return Ok(());
         };
         if adm.telemetry.as_ref().is_some_and(|t| (0..max_age_ms).contains(&now.saturating_sub(t.at))) {
             return Ok(());
         }
-        let mut leases = Vec::new();
-        for (attempt, lease) in db::active_leases(&self.conn)? {
-            let started = db::attempt_row(&self.conn, attempt)?.and_then(|row| row.command_started_at);
-            leases.push((attempt, lease.job_id, started));
+        let own;
+        let (queue, usage) = match read {
+            Some(read) => read,
+            None => {
+                // Not kept if it had to be read: a pass takes the one it finds
+                // for proof that dependencies were resolved against it.
+                let queue = match self.current_queue(now) {
+                    Some(queue) => queue,
+                    None => Arc::new(self.load_queue(now)?),
+                };
+                let usage = self.read_usage(&queue);
+                own = (queue, usage);
+                (&*own.0, &own.1)
+            }
+        };
+        if let Some(adm) = self.admission.as_mut() {
+            adm.refresh_telemetry(queue.leased().map(|l| (l.row.id, l.row.job_id, l.row.command_started_at)), usage, now);
         }
-        adm.refresh_telemetry(&self.paths, &leases, now);
         Ok(())
     }
 
-    /// Attribute the latest VRAM reading to running attempts. Runs before
-    /// any early return of a pass, so history is learned while paused or
-    /// blocked too.
-    fn observe_vram(&mut self) -> Result<()> {
-        if self.admission.is_none() || self.config.admission.vram_probe.is_none() {
-            return Ok(());
-        }
-        let mut live = Vec::new();
-        for (attempt, _) in db::active_leases(&self.conn)? {
-            let started = db::attempt_row(&self.conn, attempt)?.and_then(|row| row.command_started_at);
-            let escaped = admission::usage(&self.paths, attempt)
-                .map(|usage| usage.escaped)
-                .unwrap_or_default();
-            live.push((attempt, started, escaped));
-        }
-        if let Some(adm) = self.admission.as_mut() {
-            adm.observe_vram(&live);
-        }
-        Ok(())
+    /// The runners' latest measurements of every leased attempt.
+    fn read_usage(&self, queue: &Queue) -> UsageByAttempt {
+        queue
+            .leases
+            .iter()
+            .filter_map(|(attempt, _)| Some((*attempt, admission::usage(&self.paths, *attempt)?)))
+            .collect()
     }
 
     /// Tell runners which attempts queued work waits on, so a stall kill
@@ -1703,11 +1898,11 @@ impl Coordinator {
     /// gate holds the queue: no kill would open it.
     fn contended_attempts(
         &self,
-        leases: &[(AttemptId, scheduler::ActiveLease)],
-        eligible: &[scheduler::Candidate],
+        queue: &Queue,
         outcome: &scheduler::PassOutcome,
         controlled: bool,
     ) -> Vec<AttemptId> {
+        let Queue { leases, eligible, .. } = queue;
         let started: HashSet<JobId> = outcome.starts.iter().map(|start| start.job_id).collect();
         if eligible.iter().all(|candidate| started.contains(&candidate.job_id)) {
             return Vec::new();
@@ -1715,7 +1910,7 @@ impl Coordinator {
         // A job waiting on its own child is idle because of the queue, not
         // stalled: killing it wastes the child's purpose (np-rank, 13G and
         // 6 CPUs, killed after 17 min while its GPU child queued).
-        let parents = self.waiting_parents(leases, eligible, controlled);
+        let parents = self.waiting_parents(queue, controlled);
         let leases: Vec<_> = leases
             .iter()
             .filter(|(_, lease)| !parents.contains(&lease.job_id))
@@ -1759,17 +1954,10 @@ impl Coordinator {
     /// leaves the lineage to the detector, which breaks the cycle.
     fn waiting_parents(
         &self,
-        leases: &[(AttemptId, scheduler::ActiveLease)],
-        eligible: &[scheduler::Candidate],
+        queue: &Queue,
         controlled: bool,
     ) -> HashSet<JobId> {
-        let children = match db::live_children(&self.conn) {
-            Ok(children) => children,
-            Err(err) => {
-                tracing::warn!("reading live children for the stall detector: {err:#}");
-                return HashSet::new();
-            }
-        };
+        let Queue { leases, eligible, children, .. } = queue;
         let parent_of: HashMap<JobId, JobId> = children.iter().map(|child| (child.job, child.parent)).collect();
         let limit_of: HashMap<JobId, u32> = leases.iter().map(|(_, lease)| (lease.job_id, lease.limit)).collect();
         let mut waiting: Vec<JobId> = children
@@ -1808,45 +1996,46 @@ impl Coordinator {
         waiting.into_iter().flat_map(|parent| lineage(parent, &parent_of)).collect()
     }
 
-    fn schedule(&mut self) -> Result<()> {
+    fn schedule(&mut self, started_at: i64) -> Result<()> {
         self.contended.clear();
-        self.observe_vram()?;
-        // Before any early return: paused or blocked is when readings matter.
-        self.refresh_telemetry(TELEMETRY_PASS_EVERY_MS)?;
+        let queue = self.queue(started_at)?;
+        let usage = match self.admission {
+            Some(_) => self.read_usage(&queue),
+            None => HashMap::new(),
+        };
+        // Before any early return: history is learned while paused or blocked
+        // too, and that is when readings matter.
+        if let Some(adm) = &mut self.admission {
+            adm.observe_vram(queue.leased().map(|l| (l.row.id, l.row.command_started_at)), &usage);
+        }
+        self.refresh_telemetry(TELEMETRY_PASS_EVERY_MS, Some((&queue, &usage)))?;
         if self.admission_blocked.is_some() {
             // Blocked admission heals once the offending reservation is gone
             // or interpretable again (the operator cancelled or held the
             // protected job — an explicit, audited resolution); requiring a
             // daemon restart on top of that would strand the queue.
-            let still_blocked = match db::active_reservation(&self.conn)? {
-                Some(res) => matches!(
-                    db::backfill_frontier(&self.conn, &res)?,
-                    db::BackfillFrontier::Unsupported(_)
-                ),
-                None => false,
-            };
-            if still_blocked {
+            if matches!(queue.reservation, Some((_, db::BackfillFrontier::Unsupported(_)))) {
                 return Ok(());
             }
             tracing::info!("admission unblocked: the unsupported reservation was resolved");
             self.admission_blocked = None;
         }
-        if db::is_paused(&self.conn)? {
+        if queue.paused {
             return Ok(());
         }
         let now = now_ms();
         let controlled = admission::controlled(&self.config);
-        let leases = db::active_leases_with(&self.conn, controlled)?;
-        let reservation = db::active_reservation(&self.conn)?;
+        let Queue { leases, eligible, .. } = &*queue;
+        let reservation = queue.reservation.as_ref().map(|(row, _)| row);
 
         // Interpret the persisted reservation under its recorded semantics
         // version. `pending_freeze` carries the cutoff to pin if the backfill
         // window closed this pass and the reservation survives it.
         let mut pending_freeze: Option<i64> = None;
-        let snapshot = match &reservation {
+        let snapshot = match &queue.reservation {
             None => None,
-            Some(res) => {
-                let cutoff_seq = match db::backfill_frontier(&self.conn, res)? {
+            Some((res, frontier)) => {
+                let cutoff_seq = match *frontier {
                     db::BackfillFrontier::OpenWindow => None,
                     db::BackfillFrontier::Frozen(cutoff) => Some(cutoff),
                     // The window just closed: this pass already plans against
@@ -1875,18 +2064,17 @@ impl Coordinator {
             }
         };
 
-        let eligible = db::eligible_candidates_with(&self.conn, now, controlled)?;
         let active: Vec<_> = leases.iter().map(|(_, lease)| lease.clone()).collect();
         let outcome = if controlled {
-            match self.controlled_pass(&leases, &active, &eligible, snapshot.as_ref(), now)? {
+            match self.controlled_pass(&queue, &usage, &active, snapshot.as_ref(), now)? {
                 Some(outcome) => outcome,
                 // A closed gate starts nothing and changes no reservation.
                 None => return Ok(()),
             }
         } else {
-            scheduler::plan_pass(&active, &eligible, snapshot.as_ref())
+            scheduler::plan_pass(&active, eligible, snapshot.as_ref())
         };
-        self.contended = self.contended_attempts(&leases, &eligible, &outcome, controlled);
+        self.contended = self.contended_attempts(&queue, &outcome, controlled);
         // A freeze is only persisted when the reservation outlives the pass;
         // a satisfied or invalidated reservation is resolved instead.
         let commit_freeze = pending_freeze.is_some()
@@ -2091,17 +2279,17 @@ impl Coordinator {
     /// one) or plan under the resource fit.
     fn controlled_pass(
         &mut self,
-        leases: &[(AttemptId, scheduler::ActiveLease)],
+        queue: &Queue,
+        usage: &UsageByAttempt,
         active: &[scheduler::ActiveLease],
-        eligible: &[scheduler::Candidate],
         snapshot: Option<&ReservationSnapshot>,
         now: i64,
     ) -> Result<Option<scheduler::PassOutcome>> {
+        let Queue { leases, eligible, .. } = queue;
         let Self {
             admission,
             conn,
             config,
-            paths,
             ..
         } = self;
         let adm = admission
@@ -2113,20 +2301,20 @@ impl Coordinator {
         let mut running = Vec::with_capacity(leases.len());
         let mut elastic = Vec::with_capacity(leases.len());
         let mut legacy = Vec::new();
-        for (attempt_id, _) in leases {
-            let row = db::attempt_row(conn, *attempt_id)?.context("leased attempt exists")?;
-            let Some(resources) = db::attempt_resources(conn, *attempt_id)? else {
+        for leased in queue.leased() {
+            let row = &leased.row;
+            let attempt_id = &row.id;
+            let Some(resources) = &leased.resources else {
                 // Started before scopes: unmeasured, and possibly a wrapper
                 // that allocates later against its own ledger. Its current
                 // use is no stand-in for what it may claim.
                 legacy.push(*attempt_id);
                 continue;
             };
-            let usage = admission::usage(paths, *attempt_id);
+            let usage = usage.get(attempt_id);
             let cpu_rate = usage
-                .as_ref()
                 .and_then(|usage| adm.cpu_rate(*attempt_id, usage, row.command_started_at, now));
-            if let Some(usage) = &usage {
+            if let Some(usage) = usage {
                 adm.note_ramp_peak(*attempt_id, row.command_started_at, usage, config.admission.ramp_ms, now);
             }
             // An attempt the probe could not have seen yet holds its whole
@@ -2138,13 +2326,13 @@ impl Coordinator {
             // A quarantined attempt has no runner to enforce its limit.
             let time_limit = match row.state {
                 AttemptState::Quarantined => None,
-                _ => db::job_time_limit(conn, row.job_id)?.and_then(|(limit, _)| limit),
+                _ => queue.time_limit(row.job_id),
             };
             running.push(admission::running(
                 *attempt_id,
                 resources.forecast,
                 row.command_started_at,
-                usage.as_ref(),
+                usage,
                 vram,
                 admission::bounded_wall(time_limit, config.cancel_grace_ms),
                 cpu_rate,
@@ -2152,9 +2340,9 @@ impl Coordinator {
                 now,
             ));
             let attempt = running.last().expect("just pushed");
-            if let Some(unit) = resources.scope_unit {
+            if let Some(unit) = &resources.scope_unit {
                 elastic.push(admission::ElasticScope {
-                    unit,
+                    unit: unit.clone(),
                     started_at: row.command_started_at.unwrap_or(now),
                     charge: attempt.memory_charge,
                     forecast: attempt.forecast.memory.max(attempt.resident),
@@ -2264,15 +2452,16 @@ impl Coordinator {
             // A time limit bounds the wall the forecast only estimates, so a
             // job limited to end before the protected job's start backfills
             // even with no history.
-            let limit = db::job_time_limit(conn, candidate.job_id)?.and_then(|(limit, _)| limit);
+            let limit = queue.time_limit(candidate.job_id);
             if let Some(bound) = admission::bounded_wall(limit, config.cancel_grace_ms) {
                 demand.wall_ms = Some(demand.wall_ms.map_or(bound, |wall| wall.min(bound)));
                 demand.wall_bounded = true;
             }
             demands.insert(candidate.job_id, demand);
         }
-        let parent_of: HashMap<JobId, JobId> = db::live_children(conn)?
-            .into_iter()
+        let parent_of: HashMap<JobId, JobId> = queue
+            .children
+            .iter()
             .map(|child| (child.job, child.parent))
             .collect();
         let attempt_of: HashMap<JobId, AttemptId> = leases.iter().map(|(attempt, lease)| (lease.job_id, *attempt)).collect();
@@ -2556,13 +2745,14 @@ impl Coordinator {
 // transaction without borrowing the whole coordinator)
 // ---------------------------------------------------------------------------
 
+/// Whether the runner can now see the limit.
 fn publish_time_limit(
     paths: &Paths,
     attempt_id: AttemptId,
     token: &str,
     time_limit_ms: Option<u64>,
     updated_at: i64,
-) {
+) -> bool {
     let dir = paths.attempt_dir(attempt_id);
     if let Err(err) = fs::DirBuilder::new()
         .recursive(true)
@@ -2571,7 +2761,7 @@ fn publish_time_limit(
     {
         tracing::warn!("creating {} for time limit: {err}", dir.display());
     }
-    if let Err(err) = artifacts::write_artifact(
+    let published = artifacts::write_artifact(
         &dir,
         LIMIT_FILE,
         &LimitFile {
@@ -2580,10 +2770,11 @@ fn publish_time_limit(
             updated_at: Some(updated_at),
         },
         false,
-    ) {
-        // Reconcile republishes the committed job limit on a later tick.
-        tracing::warn!("publishing time limit for attempt {attempt_id}: {err}");
-    }
+    );
+    // Reconcile republishes the committed job limit on a later tick.
+    published
+        .inspect_err(|err| tracing::warn!("publishing time limit for attempt {attempt_id}: {err}"))
+        .is_ok()
 }
 
 /// True when a live runner will already observe `desired`, either from an
@@ -2610,9 +2801,10 @@ fn published_time_limit_is_current(
     }
 }
 
-fn publish_yield(paths: &Paths, attempt_id: AttemptId, token: &str, requested_at: i64) {
+/// Whether the runner can now see the request.
+fn publish_yield(paths: &Paths, attempt_id: AttemptId, token: &str, requested_at: i64) -> bool {
     let dir = paths.attempt_dir(attempt_id);
-    if let Err(err) = artifacts::write_artifact(
+    let published = artifacts::write_artifact(
         &dir,
         YIELD_FILE,
         &YieldFile {
@@ -2620,10 +2812,11 @@ fn publish_yield(paths: &Paths, attempt_id: AttemptId, token: &str, requested_at
             requested_at,
         },
         false,
-    ) {
-        // Reconcile republishes the committed request on a later tick.
-        tracing::warn!("publishing yield for attempt {attempt_id}: {err}");
-    }
+    );
+    // Reconcile republishes the committed request on a later tick.
+    published
+        .inspect_err(|err| tracing::warn!("publishing yield for attempt {attempt_id}: {err}"))
+        .is_ok()
 }
 
 fn api_not_found(job: JobId) -> ApiError {
@@ -3674,7 +3867,7 @@ fn fit_jobs_in_frame(jobs: &mut Vec<protocol::JobView>, max_frame_bytes: usize) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
@@ -3698,7 +3891,7 @@ mod tests {
         }
     }
 
-    fn submission(cwd: &std::path::Path) -> SubmitParams {
+    pub(in crate::daemon) fn submission(cwd: &std::path::Path) -> SubmitParams {
         SubmitParams {
             exclusive: false,
             resources: Default::default(),
@@ -3777,9 +3970,11 @@ mod tests {
         let coordinator = Coordinator::new(conn, Config::default(), paths).unwrap();
         let lease = |job_id, limit| scheduler::ActiveLease { job_id, limit };
         let contended = |limit| {
-            let leases = [(parent_attempt, lease(parent, limit)), (other_attempt, lease(other, limit))];
-            let waiting = [scheduler::Candidate { job_id: child, ready_seq: 1, limit, priority: 0, urgent: true }];
-            coordinator.contended_attempts(&leases, &waiting, &scheduler::PassOutcome::default(), false)
+            let leases = vec![(parent_attempt, lease(parent, limit)), (other_attempt, lease(other, limit))];
+            let eligible = vec![scheduler::Candidate { job_id: child, ready_seq: 1, limit, priority: 0, urgent: true }];
+            let mut queue = Queue::load(&coordinator.conn, coordinator.version(), now, false).unwrap();
+            (queue.leases, queue.eligible) = (leases, eligible);
+            coordinator.contended_attempts(&queue, &scheduler::PassOutcome::default(), false)
         };
         assert_eq!(contended(u32::MAX), vec![other_attempt]);
         // A child that can never start beside its parent (one run at a
@@ -3836,11 +4031,13 @@ mod tests {
                 .into_iter()
                 .map(|(attempt, job_id)| (attempt, scheduler::ActiveLease { job_id, limit }))
                 .collect();
-            let waiting: Vec<_> = candidates
+            let eligible = candidates
                 .iter()
                 .map(|&(job_id, priority)| scheduler::Candidate { job_id, ready_seq: job_id, limit, priority, urgent: true })
                 .collect();
-            coordinator.contended_attempts(&leases, &waiting, &scheduler::PassOutcome::default(), false)
+            let mut queue = Queue::load(&coordinator.conn, coordinator.version(), now, false).unwrap();
+            (queue.leases, queue.eligible) = (leases, eligible);
+            coordinator.contended_attempts(&queue, &scheduler::PassOutcome::default(), false)
         };
         let all = [(c2, 1), (c1, 0), (worker, 0)];
         assert_eq!(contended(u32::MAX, &all), vec![a1, ad, asub, aleaf], "p2 ranks first; p3 waits on a leaf");
@@ -4324,6 +4521,7 @@ mod tests {
             actual <= expected && actual + Duration::from_millis(100) >= expected
         };
 
+        coordinator.plan_supervision();
         // Nothing queued or supervised: only the backstop wakes the pass.
         assert!(near(wait(&coordinator, false), IDLE_TICK_BACKSTOP));
         // A failed or state-changing pass is followed up promptly.
@@ -4341,13 +4539,13 @@ mod tests {
         // than the poll interval and never later than the backstop.
         let params = submission(dir.path());
         let job = db::insert_job(&coordinator.conn, &params, now_ms()).unwrap();
-        let retry_in = |delay: i64| {
+        let retry_in = |coordinator: &Coordinator, delay: i64| {
             db::set_job_retry_not_before(&coordinator.conn, job, Some(now_ms() + delay), now_ms())
                 .unwrap();
         };
-        retry_in(1_000);
+        retry_in(&coordinator, 1_000);
         assert!(near(wait(&coordinator, false), Duration::from_secs(1)));
-        retry_in(20);
+        retry_in(&coordinator, 20);
         assert!(near(wait(&coordinator, false), poll));
         // A deadline that came due while the pass ran is not skipped as past.
         let started_at = now_ms();
@@ -4356,15 +4554,48 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let next = coordinator.plan_next_tick(false, started_at);
         assert!(near(next.saturating_duration_since(Instant::now()), poll));
-        retry_in(i64::MAX / 2);
+        retry_in(&coordinator, i64::MAX / 2);
         assert!(near(wait(&coordinator, false), IDLE_TICK_BACKSTOP));
         db::set_job_retry_not_before(&coordinator.conn, job, Some(i64::MAX), now_ms()).unwrap();
         assert!(near(wait(&coordinator, false), IDLE_TICK_BACKSTOP));
 
-        // A live attempt is supervised at the poll interval.
+        // A live attempt nothing watches is polled.
         let row = db::job_row(&coordinator.conn, job).unwrap().unwrap();
         db::create_attempt_with_lease(&coordinator.conn, &row, "token", now_ms()).unwrap();
+        coordinator.plan_supervision();
         assert!(near(wait(&coordinator, false), poll));
+    }
+
+    #[test]
+    fn committed_state_is_read_again_only_once_it_can_have_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        let conn = db::open_in_memory().unwrap();
+        db::set_paused(&conn, true, 1).unwrap();
+        let mut coordinator = Coordinator::new(conn, Config::default(), paths).unwrap();
+        let pass = |coordinator: &mut Coordinator| {
+            coordinator.tick();
+            Arc::clone(coordinator.queue.as_ref().unwrap())
+        };
+        pass(&mut coordinator);
+        let empty = pass(&mut coordinator);
+        assert!(Arc::ptr_eq(&empty, &pass(&mut coordinator)));
+
+        // A write is seen, and the dependency graph resolved for it.
+        let job = db::insert_job(&coordinator.conn, &submission(dir.path()), now_ms()).unwrap();
+        assert_eq!(pass(&mut coordinator).eligible.len(), 1);
+        // So is time passing a retry delay.
+        db::set_job_retry_not_before(&coordinator.conn, job, Some(now_ms() + 50), now_ms()).unwrap();
+        pass(&mut coordinator);
+        let delayed = pass(&mut coordinator);
+        assert!(delayed.eligible.is_empty());
+        assert!(Arc::ptr_eq(&delayed, &pass(&mut coordinator)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(pass(&mut coordinator).eligible.len(), 1);
     }
 
     /// Per-pass cost of the coordinator's hot paths against a real database:

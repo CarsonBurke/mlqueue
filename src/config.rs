@@ -22,9 +22,11 @@ pub struct Config {
     /// How long the daemon waits for a spawned runner to publish its identity
     /// before declaring a never-authorized attempt dead.
     pub runner_identity_grace_ms: u64,
-    /// Runner supervision poll interval.
+    /// How often a runner looks for what nothing announces, such as a process
+    /// group draining. Requests, exits and deadlines wake it by themselves.
     pub runner_poll_ms: u64,
-    /// Daemon reconcile/schedule tick interval.
+    /// How soon a pass that changed something is followed by another, and how
+    /// often an attempt nothing announces (an orphan) is looked at.
     pub tick_interval_ms: u64,
     /// Maximum concurrent client connections.
     pub max_connections: usize,
