@@ -33,6 +33,8 @@ pub struct DirWatch {
 pub enum Change<'a> {
     /// `name` was renamed into the directory with this watch descriptor.
     Published(i32, &'a OsStr),
+    /// `name`, in a directory watched for writes, was written to.
+    Written(i32, &'a OsStr),
     /// The watch is gone: its directory was deleted or moved.
     Lost(i32),
     /// The kernel dropped events: anything may have happened.
@@ -45,9 +47,19 @@ impl DirWatch {
         Ok(Self { fd })
     }
 
+    /// Watch for names published into `dir`.
     pub fn add(&self, dir: &Path) -> io::Result<i32> {
+        self.watch(dir, libc::IN_MOVED_TO)
+    }
+
+    /// Watch for writes to the files in `dir`.
+    pub fn add_written(&self, dir: &Path) -> io::Result<i32> {
+        self.watch(dir, libc::IN_MODIFY)
+    }
+
+    fn watch(&self, dir: &Path, events: u32) -> io::Result<i32> {
         let path = CString::new(dir.as_os_str().as_bytes())?;
-        let mask = libc::IN_MOVED_TO | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
+        let mask = events | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
         let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), mask) };
         if wd < 0 {
             return Err(io::Error::last_os_error());
@@ -85,6 +97,8 @@ impl DirWatch {
                     each(Change::Overflow);
                 } else if event.mask & (libc::IN_IGNORED | libc::IN_MOVE_SELF | libc::IN_UNMOUNT) != 0 {
                     each(Change::Lost(event.wd));
+                } else if event.mask & libc::IN_MODIFY != 0 {
+                    each(Change::Written(event.wd, OsStr::from_bytes(name)));
                 } else {
                     each(Change::Published(event.wd, OsStr::from_bytes(name)));
                 }

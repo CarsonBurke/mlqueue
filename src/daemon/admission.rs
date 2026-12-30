@@ -6,13 +6,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::Connection;
 
 use super::nvml;
+use super::probe::{self, Probe};
 use crate::config::{AdmissionMode, Config};
 use crate::controller::{self, Blocker, Demand, Host, Running, ScopePressure, Window};
 use crate::db::{self, HistoryKey, JobRow};
@@ -26,7 +27,6 @@ use crate::resources::{self, Forecast};
 
 /// Samples of history consulted per forecast.
 const HISTORY: u32 = 5;
-const VRAM_PROBE_EVERY: Duration = Duration::from_secs(2);
 /// How long a protected job's "exceeds the host" verdict must hold, and
 /// how much newer than its first sighting a VRAM probe must be, before it
 /// drops the reservation. 23102 exited 139 ms before 23088's reservation
@@ -72,7 +72,7 @@ pub struct Admission {
     /// The slice's own files, and those of each scope in it.
     slice_files: Option<Files>,
     scope_files: HashMap<String, Files>,
-    vram: Option<Arc<Mutex<VramReading>>>,
+    pub vram: Option<Arc<Probe>>,
     /// Peak VRAM the probe attributed to each attempt.
     pub vram_peaks: HashMap<AttemptId, u64>,
     /// Attempts a fresh probe reading taken after their start has seen,
@@ -106,6 +106,8 @@ pub struct Admission {
     /// doesn't flip between counting the slice and ignoring it while
     /// `MemAvailable` hovers at the line.
     short: (bool, Option<Instant>),
+    /// When the host was last read: over a longer gap nothing was held.
+    read_at: Option<Instant>,
     /// The last reading of each scope in the slice.
     pub scopes: Vec<ScopePressure>,
     /// Queued children the last pass found could start beside their
@@ -150,15 +152,7 @@ impl Admission {
         let slice = manager
             .as_deref()
             .map(|manager| cgroup::absolute(&format!("{manager}{}", slice_path(&config.isolation.slice))));
-        let vram = config.admission.vram_probe.clone().map(|probe| {
-            let shared = Arc::new(Mutex::new(VramReading::default()));
-            let writer = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name("mlqd-vram-probe".into())
-                .spawn(move || vram_probe_loop(&probe, &writer))
-                .expect("spawning the VRAM probe thread");
-            shared
-        });
+        let vram = config.admission.vram_probe.clone().map(|probe| Probe::spawn(Gpu::new(probe)));
         Self {
             window: Window::new(config.admission.initial_window, config.admission.max_window),
             gate: None,
@@ -188,6 +182,7 @@ impl Admission {
             ramp_peaks: HashMap::new(),
             jobs_memory_full: config.admission.limits().jobs_memory_full,
             short: (false, None),
+            read_at: None,
         }
     }
 
@@ -341,6 +336,10 @@ impl Admission {
 
     /// Whether the host counts as short, given whether it reads short now.
     fn short_held(&mut self, short_now: bool, now: Instant) -> bool {
+        let last = self.read_at.replace(now);
+        if last.is_some_and(|at| now.saturating_duration_since(at) >= controller::EPISODE_CALM) {
+            self.short = (false, None);
+        }
         let (short, clear_since) = &mut self.short;
         if short_now {
             *short = true;
@@ -455,7 +454,7 @@ impl Admission {
     }
 
     fn vram_reading(&self) -> Option<VramReading> {
-        let reading = self.vram.as_ref()?.lock().ok()?.clone();
+        let reading = self.vram.as_ref()?.reading()?;
         reading
             .at
             .filter(|at| at.elapsed() <= VRAM_STALE)
@@ -571,6 +570,12 @@ impl Admission {
             *last = CpuNow { rate: Some(u32::try_from(rate).unwrap_or(u32::MAX)), ..reading };
         }
         last.rate
+    }
+
+    /// Whether a job that needs VRAM should wait for the reading being taken
+    /// rather than be judged without one.
+    pub fn awaits_vram(&self) -> bool {
+        self.vram_reading().is_none() && self.vram.as_ref().is_some_and(|probe| probe.awaits_first())
     }
 
     pub fn vram_by_attempt(&self) -> (i64, HashMap<AttemptId, u64>) {
@@ -1002,31 +1007,49 @@ pub fn configure_slice(config: &Config) {
     }
 }
 
-fn vram_probe_loop(probe: &str, shared: &Mutex<VramReading>) {
-    let mut rich = RichQuery::default();
-    // A path names a particular program, perhaps a stand-in: that is run.
-    let mut driver = (probe == NVIDIA_SMI).then(Driver::default);
-    loop {
-        if let Some(reading) = driver.as_mut().and_then(|driver| driver.read(Instant::now())) {
-            if let Ok(mut slot) = shared.lock() {
-                *slot = reading;
-            }
-            std::thread::sleep(VRAM_PROBE_EVERY);
-            continue;
+/// The configured probe.
+struct Gpu {
+    probe: String,
+    rich: RichQuery,
+    /// A path names a particular program, perhaps a stand-in: that is run.
+    driver: Option<Driver>,
+}
+
+impl Gpu {
+    fn new(probe: String) -> Self {
+        let driver = (probe == NVIDIA_SMI).then(Driver::default);
+        Self { probe, rich: RichQuery::default(), driver }
+    }
+}
+
+impl probe::Source for Gpu {
+    fn read(&mut self) -> Option<VramReading> {
+        if let Some(reading) = self.driver.as_mut().and_then(|driver| driver.read(Instant::now())) {
+            return Some(reading);
         }
-        let try_rich = rich.due(Instant::now());
-        match probe_once(probe, try_rich) {
+        let try_rich = self.rich.due(Instant::now());
+        match probe_once(&self.probe, try_rich) {
             Ok((reading, was_rich)) => {
                 if try_rich {
-                    rich.answered(was_rich, Instant::now());
+                    self.rich.answered(was_rich, Instant::now());
                 }
-                if let Ok(mut slot) = shared.lock() {
-                    *slot = reading;
-                }
+                Some(reading)
             }
-            Err(err) => tracing::debug!("VRAM probe: {err}"),
+            Err(err) => {
+                tracing::debug!("VRAM probe: {err}");
+                None
+            }
         }
-        std::thread::sleep(VRAM_PROBE_EVERY);
+    }
+
+    fn holds(&self) -> bool {
+        self.driver.as_ref().is_some_and(|driver| driver.helper.is_some())
+    }
+
+    fn release(&mut self) {
+        if let Some(driver) = &mut self.driver {
+            driver.helper = None;
+        }
     }
 }
 
@@ -1148,7 +1171,7 @@ fn probe_once(probe: &str, rich: bool) -> std::io::Result<(VramReading, bool)> {
 
 /// Free and total VRAM, and per-process use as `(pid, bytes)`.
 #[cfg(test)]
-pub type Probe = (u64, u64, Vec<(i32, u64)>);
+pub type Parsed = (u64, u64, Vec<(i32, u64)>);
 
 /// `free, total` MiB per GPU (summed over GPUs: placement across cards is
 /// not modelled), optional `utilization.gpu` (%) and `power.draw` (W),
@@ -1207,7 +1230,7 @@ pub fn parse_probe_reading(gpu: &str, apps: &str) -> Option<VramReading> {
 /// `free, total` MiB per GPU (summed over GPUs: placement across cards is
 /// not modelled) and `pid, MiB` lines, to bytes.
 #[cfg(test)]
-pub fn parse_probe(gpu: &str, apps: &str) -> Option<Probe> {
+pub fn parse_probe(gpu: &str, apps: &str) -> Option<Parsed> {
     let reading = parse_probe_reading(gpu, apps)?;
     Some((reading.free, reading.total, reading.processes))
 }
@@ -1415,6 +1438,17 @@ mod tests {
         let ceiling = cgroup::memory_high(8 * gib);
         assert_eq!((high(old), high(new)), (ceiling, ceiling));
         assert!(!adm.elastic.lowered(new, Some(8 * gib)));
+    }
+
+    /// The hold spans passes, not the time an empty queue ran none.
+    #[test]
+    fn a_short_host_is_held_short_only_while_it_is_watched() {
+        let mut adm = Admission::new(&Config::default());
+        let t0 = Instant::now();
+        assert!(adm.short_held(true, t0));
+        let later = t0 + controller::EPISODE_CALM;
+        assert!(!adm.short_held(false, later), "calm was not seen beginning");
+        assert!(adm.short_held(true, later + controller::EPISODE_CALM));
     }
 
     /// The ramp-end peak is noted only by a pass that sees the attempt

@@ -4,6 +4,7 @@
 mod admission;
 mod coordinator;
 pub mod nvml;
+mod probe;
 mod queue;
 mod views;
 mod watcher;
@@ -81,8 +82,9 @@ pub fn run(paths: Paths) -> Result<()> {
         Err(err) => return Err(err).context("removing stale socket"),
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    // One thread: it only frames requests for the coordinator, and more would
+    // wake each other for every one.
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(serve(paths, config, conn))?;

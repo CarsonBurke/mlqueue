@@ -239,6 +239,8 @@ pub struct Window {
     pub in_episode: bool,
     /// Since when the episode's back-off has been continuously absent.
     calm_since: Option<Instant>,
+    /// The last pass.
+    observed_at: Option<Instant>,
     /// Ramping attempts last pass, with whether a back-off hit them.
     ramping: BTreeMap<AttemptId, bool>,
 }
@@ -257,6 +259,7 @@ impl Window {
             max: max.max(1),
             in_episode: false,
             calm_since: None,
+            observed_at: None,
             ramping: BTreeMap::new(),
         }
     }
@@ -268,6 +271,11 @@ impl Window {
     /// however many passes it spans, and lasts until [`EPISODE_CALM`] has
     /// passed without a back-off.
     pub fn observe(&mut self, ramping: &[AttemptId], running: bool, backoff: bool, now: Instant) {
+        // No pass for that long: nothing ran, and the episode is over.
+        let last = self.observed_at.replace(now);
+        if last.is_some_and(|at| now.saturating_duration_since(at) >= EPISODE_CALM) {
+            (self.in_episode, self.calm_since) = (false, None);
+        }
         let hit_now = backoff && running;
         if hit_now {
             if !self.in_episode {
@@ -1490,6 +1498,9 @@ mod tests {
         assert!(!w.in_episode);
         w.observe(&[], true, true, calm + EPISODE_CALM);
         assert_eq!(w.size, 2, "the next crossing is a new episode");
+        // Nor does one outlast an idle spell, when no pass sees it end.
+        w.observe(&[], true, true, calm + EPISODE_CALM * 2);
+        assert_eq!(w.size, 1);
     }
 
     /// A ramp that a later crossing of the same episode lands in is hit:

@@ -665,6 +665,39 @@ fn nothing_wakes_while_a_running_job_and_the_queue_stay_the_same() {
     assert!(asked.elapsed() < Duration::from_millis(2_500), "took {:?}", asked.elapsed());
 }
 
+/// With nothing to run, every thread of the daemon sleeps, before the first
+/// job and after the last; what can still make work wakes it.
+#[test]
+fn an_idle_daemon_does_nothing_until_there_is_work() {
+    let q = TestQueue::new();
+    let pid = q.daemon.as_ref().unwrap().id();
+    let switches = || -> u64 {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .map(|task| context_switches(task.unwrap().file_name().to_str().unwrap().parse().unwrap()))
+            .sum()
+    };
+    // Each half is longer than the 5 s backstop: a write is followed up once,
+    // that much later.
+    let sleeps = || {
+        std::thread::sleep(Duration::from_secs(6));
+        let before = switches();
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(switches() - before, 0, "wakeups while idle");
+    };
+    sleeps();
+    let job = q.submit(&[], &["true"]);
+    let held = q.submit(&["--hold"], &["true"]);
+    q.wait_state(job, "succeeded", Duration::from_secs(10));
+    sleeps();
+
+    // Released behind the daemon's back.
+    let db = rusqlite::Connection::open(q.state_dir().join("mlqueue.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute("UPDATE jobs SET state = 'queued' WHERE id = ?1", [held]).unwrap();
+    q.wait_state(held, "succeeded", Duration::from_secs(10));
+}
+
 #[test]
 fn an_expired_time_limit_wins_over_a_later_cancellation() {
     // Ignoring SIGTERM keeps the command alive past its deadline, so the
@@ -3312,6 +3345,69 @@ fn a_scoped_attempt_sees_its_cpuset_thread_env_and_is_measured() {
     assert_eq!(detail["attempts"][0]["resources"]["cpus"], cpus);
     let status = q.cli(&["status"]);
     assert!(status.contains("host:  RAM "), "{status}");
+}
+
+/// The probe runs only while a job is there to use it, and the first job
+/// after an idle spell is judged by a reading taken for it.
+#[test]
+fn the_card_is_read_only_while_it_matters_and_afresh_after_idling() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("vram");
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe");
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    // Slower than a pass: a pass that did not wait for it would show.
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n--query-gpu=*) echo x >> {}; sleep 0.2; echo \"$(cat {}), 32000\";;\nesac\n",
+            at("calls"),
+            at("free")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(at("free"), "30000").unwrap();
+    let q = scoped_queue(
+        &slice,
+        &format!(
+            "stall_timeout_ms = 0\n[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n\
+             vram_probe = \"{}\"\n[admission.pressure]\ndesktop_cgroups = []\n",
+            probe.display()
+        ),
+    );
+    let calls = || std::fs::read_to_string(at("calls")).unwrap_or_default().lines().count();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(calls(), 0, "read with nothing queued");
+
+    let gpu = ["--memory", "256M", "--vram", "8G"];
+    let first = q.submit(&gpu, &["true"]);
+    q.wait_state(first, "succeeded", Duration::from_secs(20));
+    assert!(calls() > 0);
+    // With room for it, it was not planned for as waiting on a full card.
+    let db = rusqlite::Connection::open(q.state_dir().join("mlqueue.db")).unwrap();
+    let reservations: i64 = db.query_row("SELECT COUNT(*) FROM scheduler_reservation", [], |row| row.get(0)).unwrap();
+    assert_eq!(reservations, 0, "protected before the card was read");
+    let status: serde_json::Value = serde_json::from_str(&q.cli(&["status", "--json"])).unwrap();
+    assert!(status["telemetry"]["memTotal"].is_u64(), "{status}");
+    assert!(status["telemetry"]["vramFree"].is_null(), "an old reading: {status}");
+    // One may be under way as the job ends.
+    std::thread::sleep(Duration::from_secs(1));
+    let before = calls();
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(calls(), before, "read with nothing left to run");
+
+    // Something else took the card meanwhile.
+    std::fs::write(at("free"), "2000").unwrap();
+    let second = q.submit(&gpu, &["true"]);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(q.job_state(second), "queued", "started on what the card held before");
+    std::fs::write(at("free"), "30000").unwrap();
+    q.wait_state(second, "succeeded", Duration::from_secs(20));
+
 }
 
 /// A tiny job, known small and GPU-free, starts while the ramp window is
