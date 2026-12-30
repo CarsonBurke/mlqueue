@@ -36,9 +36,10 @@ use crate::protocol::{
 use crate::scheduler::{self, Fit, ReservationSnapshot};
 
 use super::admission::{self, Admission};
+use super::probe::Use;
 use super::queue::Queue;
 use super::views;
-use super::watcher::{Coverage, Watcher};
+use super::watcher::{Changed, Coverage, Watcher};
 use crate::controller::{self, Blocker, ResourceFit};
 use crate::process::cgroup;
 
@@ -51,9 +52,11 @@ pub enum Msg {
 }
 
 /// Longest sleep between passes, and between looks at every supervised
-/// attempt. Retry delays are wall-clock deadlines that a monotonic sleep can
-/// overshoot across suspend or clock steps, and a wakeup that never came
-/// must not strand an attempt; this bounds both.
+/// attempt, while there is an attempt or a retry delay. Retry delays are
+/// wall-clock deadlines that a monotonic sleep can overshoot across suspend or
+/// clock steps, and a wakeup that never came must not strand an attempt; this
+/// bounds both. With neither, only a request or a write to the database can
+/// make work, and both wake the thread.
 const IDLE_TICK_BACKSTOP: Duration = Duration::from_secs(5);
 
 /// How often a pass re-reads the host while measured state decides something:
@@ -66,8 +69,9 @@ const TELEMETRY_PASS_EVERY_MS: i64 = 1_000;
 /// A `status` refreshes telemetry older than this: a quiet queue may not
 /// have run a pass for [`IDLE_TICK_BACKSTOP`].
 const TELEMETRY_STATUS_MAX_AGE_MS: i64 = 2_000;
-/// How often the contention file is rewritten while unchanged; runners
-/// treat one older than two minutes as stale.
+/// How often the contention file is rewritten while it lists the same
+/// attempts; runners treat one older than two minutes as stale, which means
+/// the same as an empty one.
 const CONTENTION_REFRESH: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -137,8 +141,11 @@ enum Publish {
 enum Next {
     /// A request, or `None` once every sender is gone.
     Message(Option<Msg>),
-    /// A supervised attempt may have changed.
-    Changed(std::io::Result<()>),
+    /// A supervised attempt or the database may have changed.
+    Changed(std::io::Result<Changed>),
+    /// The first VRAM reading of a busy period, or one nothing else will
+    /// look at.
+    VramRead,
     Deadline,
 }
 
@@ -168,10 +175,13 @@ pub struct Coordinator {
     /// Only this process writes `limit.json`, so a pair that matches the job's
     /// committed limit needs no artifact reads on later passes.
     time_limits_published: HashMap<AttemptId, (Option<u64>, Option<i64>)>,
-    /// When the next pass is due.
-    next_tick: Instant,
+    /// When the next pass is due, unless something wakes the thread first.
+    next_tick: Option<Instant>,
     /// When supervised attempts are looked at even if nothing changed.
-    reconcile_at: Instant,
+    reconcile_at: Option<Instant>,
+    /// When to look at the database once more: a write announces itself
+    /// before the commit it belongs to can be read.
+    recheck_at: Option<Instant>,
     /// The database as of the last pass, and at the start of the last
     /// reconcile.
     version: db::Version,
@@ -234,8 +244,9 @@ impl Coordinator {
             contended_since: HashMap::new(),
             contention_published: None,
             time_limits_published: HashMap::new(),
-            next_tick: Instant::now(),
-            reconcile_at: Instant::now(),
+            next_tick: Some(Instant::now()),
+            reconcile_at: Some(Instant::now()),
+            recheck_at: None,
             version,
             reconciled: None,
             published_version: None,
@@ -267,17 +278,18 @@ impl Coordinator {
         // reservation before ordinary admission.
         {
             let _context = runtime.enter();
-            self.watch = Watcher::new()
+            self.watch = Watcher::new(&self.paths.db())
                 .inspect_err(|err| tracing::warn!("watching attempts: {err}; polling them instead"))
                 .ok();
         }
+        let probe = self.admission.as_ref().and_then(|adm| adm.vram.clone());
         self.tick();
         self.publish_revision();
         loop {
             // The deadline is checked before every message, so a steady
             // stream of requests cannot postpone supervision.
-            let msg = if Instant::now() < self.next_tick {
-                let deadline = tokio::time::Instant::from_std(self.next_tick);
+            let msg = if self.next_tick.is_none_or(|at| Instant::now() < at) {
+                let deadline = self.next_tick.map(tokio::time::Instant::from_std);
                 let watch = &mut self.watch;
                 // The timer must be created inside the runtime's context.
                 let next = runtime.block_on(async {
@@ -287,15 +299,44 @@ impl Coordinator {
                             None => std::future::pending().await,
                         }
                     };
+                    let vram_read = async {
+                        match &probe {
+                            Some(probe) => probe.landed().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let due = async {
+                        match deadline {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     tokio::select! {
                         msg = rx.recv() => Next::Message(msg),
                         changed = changed => Next::Changed(changed),
-                        () = tokio::time::sleep_until(deadline) => Next::Deadline,
+                        () = vram_read => Next::VramRead,
+                        () = due => Next::Deadline,
                     }
                 });
                 match next {
                     Next::Message(Some(msg)) => Some(msg),
                     Next::Message(None) => break,
+                    Next::Changed(Ok(Changed::Database)) => {
+                        // A write is announced before its commit can be read,
+                        // so the last one may not show yet. Any later pass
+                        // sees it: supervision's, if one is due.
+                        if self.reconcile_at.is_none() {
+                            let recheck = Instant::now() + IDLE_TICK_BACKSTOP;
+                            self.recheck_at = Some(recheck);
+                            self.next_tick = Some(self.next_tick.map_or(recheck, |at| at.min(recheck)));
+                        }
+                        // The daemon's own commit is planned for already.
+                        if db::Version::now(&self.conn).is_ok_and(|now| now == self.version()) {
+                            continue;
+                        }
+                        self.woken = true;
+                        None
+                    }
                     Next::Changed(changed) => {
                         if let Err(err) = changed {
                             tracing::error!("watching attempts: {err}; polling them instead");
@@ -304,7 +345,7 @@ impl Coordinator {
                         self.woken = true;
                         None
                     }
-                    Next::Deadline => None,
+                    Next::VramRead | Next::Deadline => None,
                 }
             } else {
                 None
@@ -382,7 +423,7 @@ impl Coordinator {
         }
         let version = self.version;
         let woken = std::mem::take(&mut self.woken);
-        let look = woken || self.reconciled != Some(version) || Instant::now() >= self.reconcile_at;
+        let look = woken || self.reconciled != Some(version) || self.reconcile_at.is_some_and(|at| Instant::now() >= at);
         if look {
             self.unsettled = false;
             match self.reconcile_all() {
@@ -435,27 +476,29 @@ impl Coordinator {
     /// one failed or changed state, or while an attempt can change without
     /// waking the thread. Otherwise it is due when something time alone
     /// moves needs a look: the measured host, a retry delay, a launch's grace
-    /// period, and at the latest [`IDLE_TICK_BACKSTOP`]. Deadlines are counted
-    /// from `pass_started_at`, so one that came due while the pass ran is
-    /// still awaited.
-    fn plan_next_tick(&self, poll_again: bool, pass_started_at: i64) -> Instant {
+    /// period, and at the latest [`IDLE_TICK_BACKSTOP`]; with none of these,
+    /// not before something wakes the thread. Deadlines are counted from
+    /// `pass_started_at`, so one that came due while the pass ran is still
+    /// awaited.
+    fn plan_next_tick(&self, poll_again: bool, pass_started_at: i64) -> Option<Instant> {
         let now = Instant::now();
         let poll = now + self.poll_interval();
         if poll_again {
-            return poll;
+            return Some(poll);
         }
-        let mut next = self.reconcile_at.min(now + IDLE_TICK_BACKSTOP);
+        let recheck_at = self.recheck_at.filter(|&at| at > now);
+        let mut due: Vec<Instant> = self.reconcile_at.into_iter().chain(recheck_at).collect();
         // Contention is published to the stall detectors once it has lasted.
         let settle = i64::try_from(self.config.isolation.stall_contention_ms).unwrap_or(i64::MAX);
         let wall = now_ms();
         for since in self.contended_since.values() {
             let left = since.saturating_add(settle).saturating_sub(wall);
             if left > 0 {
-                next = next.min(now + Duration::from_millis(left as u64).min(IDLE_TICK_BACKSTOP));
+                due.push(now + Duration::from_millis(left as u64).min(IDLE_TICK_BACKSTOP));
             }
         }
         if self.sampling() {
-            next = next.min(now + CONTROLLER_POLL);
+            due.push(now + CONTROLLER_POLL);
         }
         let retry_at = match self.current_queue(pass_started_at) {
             Some(queue) => Ok(queue.until),
@@ -464,27 +507,28 @@ impl Coordinator {
         match retry_at {
             Ok(Some(at)) => {
                 let wait = Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64);
-                next = next.min(now + wait.min(IDLE_TICK_BACKSTOP));
+                due.push(now + wait.min(IDLE_TICK_BACKSTOP));
             }
             Ok(None) => {}
             Err(err) => {
                 tracing::error!("planning the next pass: {err:#}");
-                return poll;
+                return Some(poll);
             }
         }
-        next.max(poll)
+        due.into_iter().min().map(|at| at.max(poll))
     }
 
     /// Whether measurements that nothing announces decide something now: they
     /// hold queued work back, or running attempts are charged, limited and
-    /// learned from by them.
+    /// learned from by them. A pass that may start nothing does none of this.
     fn sampling(&self) -> bool {
-        self.admission.as_ref().is_some_and(|adm| {
-            let measured = admission::controlled(&self.config) || self.config.admission.vram_probe.is_some();
-            adm.gate.is_some()
-                || !adm.waits.is_empty()
-                || (measured && self.queue.as_ref().is_none_or(|queue| !queue.leases.is_empty()))
-        })
+        admission::controlled(&self.config)
+            && self.admission.is_some()
+            && self.admission_blocked.is_none()
+            && self
+                .queue
+                .as_ref()
+                .is_none_or(|queue| !queue.paused && !(queue.leases.is_empty() && queue.eligible.is_empty()))
     }
 
     fn poll_interval(&self) -> Duration {
@@ -499,7 +543,7 @@ impl Coordinator {
             Ok(attempts) => attempts,
             Err(err) => {
                 tracing::error!("planning supervision: {err:#}");
-                self.reconcile_at = poll;
+                self.reconcile_at = Some(poll);
                 return;
             }
         };
@@ -509,16 +553,21 @@ impl Coordinator {
             None => Coverage::Partial,
         };
         if coverage != Coverage::Complete {
-            self.reconcile_at = poll;
+            self.reconcile_at = Some(poll);
+            return;
+        }
+        if attempts.is_empty() && self.watch.is_some() {
+            self.reconcile_at = None;
             return;
         }
         // A runner that dies before it is known is noticed by its absence.
         let grace = Duration::from_millis(self.config.runner_identity_grace_ms + 1);
-        self.reconcile_at = attempts
+        let next = attempts
             .iter()
             .filter(|attempt| attempt.state == AttemptState::Prepared)
             .map(|attempt| self.spawned.get(&attempt.id).map_or(poll, |&at| (at + grace).max(poll)))
             .fold(now + IDLE_TICK_BACKSTOP, Instant::min);
+        self.reconcile_at = Some(next);
     }
 
     /// The last read of committed state, if it still holds at `now`.
@@ -598,6 +647,13 @@ impl Coordinator {
             // reply built here, so streaming never queries the database from a
             // connection task.
             Op::Status | Op::Subscribe => {
+                // No pass has kept an idle queue's view of the host current.
+                if self.next_tick.is_none()
+                    && let Some(view) = self.admission.as_ref().and_then(|adm| adm.view.as_ref())
+                    && !(0..TELEMETRY_STATUS_MAX_AGE_MS).contains(&now_ms().saturating_sub(view.at))
+                {
+                    self.tick();
+                }
                 self.refresh_telemetry(TELEMETRY_STATUS_MAX_AGE_MS, None)?;
                 Ok(Reply::Status(views::status_view(
                 &self.conn,
@@ -1876,7 +1932,7 @@ impl Coordinator {
         settled.sort_unstable();
         self.contended = settled;
         let fresh = self.contention_published.as_ref().is_some_and(|(at, attempts)| {
-            *attempts == self.contended && at.elapsed() < CONTENTION_REFRESH
+            *attempts == self.contended && (attempts.is_empty() || at.elapsed() < CONTENTION_REFRESH)
         });
         if fresh {
             return;
@@ -2003,18 +2059,34 @@ impl Coordinator {
             Some(_) => self.read_usage(&queue),
             None => HashMap::new(),
         };
+        let controlled = admission::controlled(&self.config);
+        let unsupported = matches!(queue.reservation, Some((_, db::BackfillFrontier::Unsupported(_))));
         // Before any early return: history is learned while paused or blocked
         // too, and that is when readings matter.
+        let mut telemetry_max_age = TELEMETRY_PASS_EVERY_MS;
         if let Some(adm) = &mut self.admission {
+            if let Some(probe) = &adm.vram {
+                let plans = controlled && !queue.paused && !unsupported;
+                let used_for = match (plans, queue.leases.is_empty()) {
+                    (true, idle) if !idle || !queue.eligible.is_empty() => Use::Passes,
+                    (false, false) => Use::EachReading,
+                    _ => Use::Nothing,
+                };
+                probe.use_for(used_for);
+                // Nothing would replace the last reading there.
+                if used_for == Use::Nothing && adm.telemetry.as_ref().is_some_and(|t| t.vram_free.is_some()) {
+                    telemetry_max_age = 0;
+                }
+            }
             adm.observe_vram(queue.leased().map(|l| (l.row.id, l.row.command_started_at)), &usage);
         }
-        self.refresh_telemetry(TELEMETRY_PASS_EVERY_MS, Some((&queue, &usage)))?;
+        self.refresh_telemetry(telemetry_max_age, Some((&queue, &usage)))?;
         if self.admission_blocked.is_some() {
             // Blocked admission heals once the offending reservation is gone
             // or interpretable again (the operator cancelled or held the
             // protected job — an explicit, audited resolution); requiring a
             // daemon restart on top of that would strand the queue.
-            if matches!(queue.reservation, Some((_, db::BackfillFrontier::Unsupported(_)))) {
+            if unsupported {
                 return Ok(());
             }
             tracing::info!("admission unblocked: the unsupported reservation was resolved");
@@ -2024,7 +2096,6 @@ impl Coordinator {
             return Ok(());
         }
         let now = now_ms();
-        let controlled = admission::controlled(&self.config);
         let Queue { leases, eligible, .. } = &*queue;
         let reservation = queue.reservation.as_ref().map(|(row, _)| row);
 
@@ -2296,6 +2367,9 @@ impl Coordinator {
             .as_mut()
             .context("controlled admission requires scopes")?;
         let limits = config.admission.limits();
+        // Asked before the host is read, or a reading that lands in between is
+        // neither waited for nor used.
+        let awaits_vram = adm.awaits_vram();
         let mut host = adm.host();
         let (probe_at, vram_used) = adm.vram_by_attempt();
         let mut running = Vec::with_capacity(leases.len());
@@ -2382,7 +2456,10 @@ impl Coordinator {
             adm.gate = Some((Blocker::LegacyDrain, reason));
             return Ok(None);
         }
-        let trip = controller::pressure_trip(&host, &limits);
+        // With nothing running or waiting there is nothing to hold back, and no
+        // later pass to say when the pressure is gone.
+        let trip = controller::pressure_trip(&host, &limits)
+            .filter(|_| !(leases.is_empty() && eligible.is_empty()));
         let backoff = trip.is_some() || std::mem::take(&mut adm.oom_backoff);
         adm.window.observe(&ramping, !running.is_empty(), backoff, Instant::now());
 
@@ -2458,6 +2535,16 @@ impl Coordinator {
                 demand.wall_bounded = true;
             }
             demands.insert(candidate.job_id, demand);
+        }
+        // The first job after an idle spell. Its reading lands in a moment;
+        // planned without one it would wait as if the card were full, and be
+        // protected from the jobs behind it.
+        let needs_vram = |job: &JobId| demands.get(job).is_some_and(|demand| demand.vram > 0);
+        if awaits_vram && host.vram_free.is_none() && demands.keys().any(needs_vram) {
+            adm.gate = None;
+            adm.waits =
+                demands.keys().copied().filter(needs_vram).map(|job| (job, Blocker::WaitingForVram)).collect();
+            return Ok(None);
         }
         let parent_of: HashMap<JobId, JobId> = queue
             .children
@@ -4500,6 +4587,45 @@ pub(super) mod tests {
         assert_eq!(missing.code, error_codes::NOT_FOUND);
     }
 
+    /// With every wakeup in place only an attempt or a retry delay keeps the
+    /// backstop: both have deadlines or events a sleep can miss.
+    #[tokio::test]
+    async fn the_backstop_guards_attempts_and_retries_but_not_an_empty_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime_dir: dir.path().join("runtime"),
+            state_dir: dir.path().join("state"),
+            config_file: dir.path().join("config.toml"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let conn = db::open(&paths.db()).unwrap();
+        let mut coordinator = Coordinator::new(conn, Config::default(), paths.clone()).unwrap();
+        db::set_paused(&coordinator.conn, true, 1).unwrap();
+        let settled = |coordinator: &mut Coordinator| {
+            coordinator.tick();
+            coordinator.tick();
+            coordinator.next_tick.map(|at| at.saturating_duration_since(Instant::now()))
+        };
+        let backstop = |wait: Option<Duration>| wait.is_some_and(|wait| wait <= IDLE_TICK_BACKSTOP);
+        assert!(backstop(settled(&mut coordinator)), "nothing announces a write");
+        coordinator.watch = Some(Watcher::new(&paths.db()).unwrap());
+        coordinator.woken = true;
+        assert_eq!(settled(&mut coordinator), None);
+
+        let job = db::insert_job(&coordinator.conn, &submission(dir.path()), now_ms()).unwrap();
+        assert_eq!(settled(&mut coordinator), None, "paused: only a request changes that");
+        db::set_job_retry_not_before(&coordinator.conn, job, Some(now_ms() + 3_600_000), now_ms()).unwrap();
+        assert!(backstop(settled(&mut coordinator)), "the clock may step");
+        db::set_job_retry_not_before(&coordinator.conn, job, None, now_ms()).unwrap();
+        assert_eq!(settled(&mut coordinator), None);
+
+        let row = db::job_row(&coordinator.conn, job).unwrap().unwrap();
+        let attempt = db::create_attempt_with_lease(&coordinator.conn, &row, "token", now_ms()).unwrap().id;
+        fs::create_dir_all(paths.attempt_dir(attempt)).unwrap();
+        coordinator.spawned.insert(attempt, Instant::now());
+        assert!(backstop(settled(&mut coordinator)));
+    }
+
     #[test]
     fn passes_are_paced_by_supervision_and_retry_deadlines() {
         let dir = tempfile::tempdir().unwrap();
@@ -4515,6 +4641,7 @@ pub(super) mod tests {
         let wait = |coordinator: &Coordinator, poll_again: bool| {
             coordinator
                 .plan_next_tick(poll_again, now_ms())
+                .expect("nothing watches the database here")
                 .saturating_duration_since(Instant::now())
         };
         let near = |actual: Duration, expected: Duration| {
@@ -4522,7 +4649,8 @@ pub(super) mod tests {
         };
 
         coordinator.plan_supervision();
-        // Nothing queued or supervised: only the backstop wakes the pass.
+        // Nothing queued or supervised, but nothing would announce a write to
+        // the database either: the backstop runs a pass.
         assert!(near(wait(&coordinator, false), IDLE_TICK_BACKSTOP));
         // A failed or state-changing pass is followed up promptly.
         assert!(near(wait(&coordinator, true), poll));
@@ -4531,6 +4659,7 @@ pub(super) mod tests {
         assert!(near(
             coordinator
                 .next_tick
+                .unwrap()
                 .saturating_duration_since(Instant::now()),
             IDLE_TICK_BACKSTOP
         ));
@@ -4552,7 +4681,7 @@ pub(super) mod tests {
         db::set_job_retry_not_before(&coordinator.conn, job, Some(started_at + 1), started_at)
             .unwrap();
         std::thread::sleep(Duration::from_millis(5));
-        let next = coordinator.plan_next_tick(false, started_at);
+        let next = coordinator.plan_next_tick(false, started_at).unwrap();
         assert!(near(next.saturating_duration_since(Instant::now()), poll));
         retry_in(&coordinator, i64::MAX / 2);
         assert!(near(wait(&coordinator, false), IDLE_TICK_BACKSTOP));

@@ -673,13 +673,28 @@ happens, and a pass skips what cannot have changed:
   reused until the database changes or a retry delay elapses. A pass that
   failed or changed something is followed by another one `tick_interval_ms`
   later.
-- **Measurements** announce nothing: memory, PSI, VRAM and the runners' usage
-  are read once a second while attempts run under controlled admission or a
-  VRAM probe, or while a gate or a lack of room holds work back. This is what
-  a busy queue costs when nothing happens, under a millisecond of CPU a pass.
-- **A backstop** looks at every attempt at least every 5 s, so a wakeup that
-  never came, or a suspend or clock step that makes a sleep overshoot a
-  wall-clock deadline, delays work but never strands it.
+- **The database** wakes it when written to by anyone (inotify on the
+  write-ahead log). A write shows before its commit can be read, so each is
+  followed by another look within 5 s.
+- **Measurements** announce nothing: under controlled admission memory, PSI and
+  the runners' usage are read once a second while an attempt runs or a job
+  waits to start, since elastic limits, the ramp window, CPU rates and ramp
+  peaks all come from them. This is what a busy queue costs when nothing
+  happens, under a millisecond of CPU a pass.
+- **VRAM** is read every 2 s, on its own thread, under the same condition, and
+  outside controlled admission while attempts run, to learn their peaks: there
+  each reading wakes the coordinator. Otherwise nothing is read, readings
+  already taken no longer count, and the process that holds the driver open
+  ends 30 s later. The first job after that is not planned for until a new
+  reading lands, or for at most 2 s.
+- **A backstop** looks at every attempt and retry delay at least every 5 s, so
+  a wakeup that never came, or a suspend or clock step that makes a sleep
+  overshoot a wall-clock deadline, delays work but never strands it. If the
+  kernel's notifications cannot be used, it runs with an empty queue too.
+
+With no attempt, no retry delay and nothing to start, none of these applies and
+the daemon does not wake at all. `mlq status` then runs a pass itself to show
+the host as it is, without VRAM.
 
 Runners work the same way. One sleeps until the daemon publishes a request in
 its directory, the command's leader exits, a deadline passes, or its next

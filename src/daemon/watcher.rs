@@ -1,9 +1,12 @@
-//! What wakes the coordinator for supervised attempts: their artifacts and
-//! the death of their runners. An attempt it cannot watch is polled instead.
+//! What wakes the coordinator without a request: a supervised attempt's
+//! artifacts, the death of its runner, and writes to the database. An attempt
+//! it cannot watch is polled instead.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 
 use tokio::io::unix::AsyncFd;
 
@@ -32,6 +35,14 @@ pub enum Coverage {
     Partial,
 }
 
+/// What may have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Changed {
+    /// Only the database, perhaps by the daemon's own writes.
+    Database,
+    Attempt,
+}
+
 struct Watched {
     wd: i32,
     /// Its runner's PID, and the pidfd once it has one.
@@ -42,12 +53,15 @@ pub struct Watcher {
     /// Holds `dirs` and every runner's pidfd.
     epoll: AsyncFd<OwnedFd>,
     dirs: DirWatch,
+    /// Watches the database's directory.
+    database: i32,
+    wal: OsString,
     attempts: HashMap<AttemptId, Watched>,
 }
 
 impl Watcher {
     /// Must be called within the runtime's context.
-    pub fn new() -> io::Result<Self> {
+    pub fn new(database: &Path) -> io::Result<Self> {
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -55,8 +69,16 @@ impl Watcher {
         let epoll = unsafe { OwnedFd::from_raw_fd(fd) };
         let dirs = DirWatch::new()?;
         register(epoll.as_raw_fd(), dirs.as_raw_fd(), libc::EPOLLIN, DIRS)?;
+        // Every commit is written to the write-ahead log first, which lies
+        // beside the file itself, not beside a link to it.
+        let database = database.canonicalize()?;
+        let dir = database.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut wal = database.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+        wal.push("-wal");
         Ok(Self {
             epoll: AsyncFd::new(epoll)?,
+            database: dirs.add_written(dir)?,
+            wal,
             dirs,
             attempts: HashMap::new(),
         })
@@ -132,12 +154,12 @@ impl Watcher {
         Ok(fresh)
     }
 
-    /// Wait until an attempt may have changed. Cancel safe: nothing is
+    /// Wait until something may have changed. Cancel safe: nothing is
     /// consumed before the final poll.
-    pub async fn changed(&mut self) -> io::Result<()> {
+    pub async fn changed(&mut self) -> io::Result<Changed> {
         loop {
             let mut ready = self.epoll.readable().await?;
-            let (mut awaited, mut lost) = (false, Vec::new());
+            let (mut awaited, mut written, mut lost) = (false, false, Vec::new());
             loop {
                 let mut event = libc::epoll_event { events: 0, u64: 0 };
                 let n = unsafe { libc::epoll_wait(ready.get_inner().as_raw_fd(), &mut event, 1, 0) };
@@ -159,6 +181,7 @@ impl Watcher {
                     Change::Published(_, name) => {
                         awaited |= AWAITED.iter().any(|awaited| name == *awaited);
                     }
+                    Change::Written(_, name) => written |= name == self.wal,
                     Change::Lost(wd) => lost.push(wd),
                     Change::Overflow => awaited = true,
                 })?;
@@ -166,12 +189,18 @@ impl Watcher {
             // Everything pending was consumed, so the next event is an edge.
             ready.clear_ready();
             drop(ready);
+            if lost.contains(&self.database) {
+                return Err(io::Error::other("the state directory is gone"));
+            }
             // A watch removed by `sync` also reports its loss; its attempt is
             // no longer listed.
             let watched = self.attempts.len();
             self.attempts.retain(|_, attempt| !lost.contains(&attempt.wd));
             if awaited || self.attempts.len() != watched {
-                return Ok(());
+                return Ok(Changed::Attempt);
+            }
+            if written {
+                return Ok(Changed::Database);
             }
         }
     }
@@ -196,7 +225,7 @@ mod tests {
 
     async fn wakes(watcher: &mut Watcher) -> bool {
         let wait = tokio::time::timeout(Duration::from_millis(200), watcher.changed()).await;
-        matches!(wait, Ok(Ok(())))
+        matches!(wait, Ok(Ok(Changed::Attempt)))
     }
 
     #[tokio::test]
@@ -212,7 +241,12 @@ mod tests {
         let job = db::job_row(&conn, job).unwrap().unwrap();
         let attempt = db::create_attempt_with_lease(&conn, &job, "token", 1).unwrap().id;
         let row = || [db::attempt_row(&conn, attempt).unwrap().unwrap()];
-        let mut watcher = Watcher::new().unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        // The database may be a link: its log lies beside the file.
+        let elsewhere = dir.path().join("elsewhere.db");
+        db::open(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, paths.db()).unwrap();
+        let mut watcher = Watcher::new(&paths.db()).unwrap();
         assert_eq!(watcher.sync(&paths, &row()), Coverage::Partial, "no directory to watch yet");
 
         let attempt_dir = paths.attempt_dir(attempt);
@@ -244,5 +278,13 @@ mod tests {
         assert_eq!(watcher.sync(&paths, &[]), Coverage::Complete);
         artifacts::write_artifact(&attempt_dir, RESULT_FILE, &1, true).unwrap();
         assert!(!wakes(&mut watcher).await, "no longer supervised");
+
+        // Any process's commit is announced; what else changes there is not.
+        std::fs::write(dir.path().join("other"), "1").unwrap();
+        assert!(!wakes(&mut watcher).await);
+        let writer = db::open(&paths.db()).unwrap();
+        while tokio::time::timeout(Duration::from_millis(100), watcher.changed()).await.is_ok() {}
+        db::set_paused(&writer, true, 1).unwrap();
+        assert_eq!(watcher.changed().await.unwrap(), Changed::Database);
     }
 }
