@@ -106,8 +106,9 @@ pub struct Admission {
     pub max_job_cpus: f64,
     /// Forecast for a command with no history.
     pub default_memory: Size,
-    /// `nvidia-smi` to probe free VRAM and per-process use; unset disables
-    /// VRAM admission.
+    /// `nvidia-smi` to probe free VRAM and per-process use, asking the
+    /// driver's library directly where it can be loaded; a path runs that
+    /// program. Unset disables VRAM admission.
     pub vram_probe: Option<String>,
     pub vram_reserve: Size,
     /// VRAM charged to a command never measured by the probe, so a cold GPU
