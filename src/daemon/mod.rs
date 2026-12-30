@@ -3,6 +3,7 @@
 
 mod admission;
 mod coordinator;
+mod nvml;
 mod queue;
 mod views;
 mod watcher;

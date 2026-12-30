@@ -42,8 +42,8 @@ now reads those counters instead of trusting declarations.
 The daemon does **not**:
 
 - Parse ROCm telemetry, or place jobs on particular GPUs of a multi-GPU host.
-  VRAM is read from an opt-in probe (`nvidia-smi`) and summed over the
-  cards.
+  VRAM is read from an opt-in probe (`nvidia-smi`, or the driver library
+  under it when that loads) and summed over the cards.
 - Promise start times. EASY backfill uses forecast wall times only to let a
   job run ahead of the protected head when it is forecast to end first; an
   overrun delays the head, never starves it, since the head stays protected.

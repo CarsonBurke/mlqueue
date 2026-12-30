@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rusqlite::Connection;
 
+use super::nvml::{self, Nvml};
 use crate::config::{AdmissionMode, Config};
 use crate::controller::{self, Blocker, Demand, Host, Running, ScopePressure, Window};
 use crate::db::{self, HistoryKey, JobRow};
@@ -1003,7 +1004,16 @@ pub fn configure_slice(config: &Config) {
 
 fn vram_probe_loop(probe: &str, shared: &Mutex<VramReading>) {
     let mut rich = RichQuery::default();
+    // A path names a particular program, perhaps a stand-in: that is run.
+    let mut driver = (probe == NVIDIA_SMI).then(Driver::default);
     loop {
+        if let Some(reading) = driver.as_mut().and_then(|driver| driver.read(Instant::now())) {
+            if let Ok(mut slot) = shared.lock() {
+                *slot = reading;
+            }
+            std::thread::sleep(VRAM_PROBE_EVERY);
+            continue;
+        }
         let try_rich = rich.due(Instant::now());
         match probe_once(probe, try_rich) {
             Ok((reading, was_rich)) => {
@@ -1018,6 +1028,63 @@ fn vram_probe_loop(probe: &str, shared: &Mutex<VramReading>) {
         }
         std::thread::sleep(VRAM_PROBE_EVERY);
     }
+}
+
+const NVIDIA_SMI: &str = "nvidia-smi";
+/// How long `nvidia-smi` stands in for a library that could not be loaded or
+/// failed before it is tried again.
+const DRIVER_RETRY: Duration = Duration::from_secs(60);
+
+/// The driver's library in place of `nvidia-smi`, while it answers.
+#[derive(Default)]
+struct Driver {
+    nvml: Option<Nvml>,
+    retry_at: Option<Instant>,
+}
+
+impl Driver {
+    fn read(&mut self, now: Instant) -> Option<VramReading> {
+        if self.nvml.is_none() && self.retry_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        let cards = match self.nvml.take() {
+            Some(nvml) => Ok(nvml),
+            None => Nvml::load(),
+        }
+        .and_then(|nvml| {
+            let cards = nvml.cards()?;
+            self.nvml = Some(nvml);
+            Ok(cards)
+        });
+        match cards {
+            Ok(cards) => reading_of(&cards),
+            Err(err) => {
+                if self.retry_at.is_none() {
+                    tracing::info!("running nvidia-smi for VRAM readings: {err}");
+                }
+                self.retry_at = Some(now + DRIVER_RETRY);
+                None
+            }
+        }
+    }
+}
+
+/// Summed over the cards: placement across them is not modelled.
+fn reading_of(cards: &[nvml::Card]) -> Option<VramReading> {
+    if cards.is_empty() {
+        return None;
+    }
+    let utils: Vec<u32> = cards.iter().filter_map(|card| card.util_pct).collect();
+    let powers: Vec<u32> = cards.iter().filter_map(|card| card.power_mw).collect();
+    Some(VramReading {
+        at: Some(Instant::now()),
+        at_ms: now_ms(),
+        free: cards.iter().map(|card| card.free).sum(),
+        total: cards.iter().map(|card| card.total).sum(),
+        gpu_util_pct: (!utils.is_empty()).then(|| utils.iter().sum::<u32>() / utils.len() as u32),
+        gpu_power_w: (!powers.is_empty()).then(|| (powers.iter().sum::<u32>() + 500) / 1000),
+        processes: cards.iter().flat_map(|card| card.processes.iter().copied()).collect(),
+    })
 }
 
 /// How long a probe that refused the utilization/power query is spared it.
@@ -1171,6 +1238,18 @@ mod tests {
             .unwrap();
             fs::write(scope.join("memory.pressure"), psi(full)).unwrap();
         }
+    }
+
+    #[test]
+    fn cards_are_summed_and_their_utilization_averaged() {
+        let gib = 1u64 << 30;
+        let card = nvml::Card { free: 4 * gib, total: 32 * gib, util_pct: Some(90), power_mw: Some(300_400), processes: vec![(7, gib)] };
+        let quiet = nvml::Card { util_pct: None, power_mw: Some(20_200), processes: vec![(7, 2 * gib), (8, gib)], ..card.clone() };
+        let reading = reading_of(&[card, quiet]).unwrap();
+        assert_eq!((reading.free, reading.total), (8 * gib, 64 * gib));
+        assert_eq!((reading.gpu_util_pct, reading.gpu_power_w), (Some(90), Some(321)));
+        assert_eq!(reading.processes, [(7, gib), (7, 2 * gib), (8, gib)]);
+        assert!(reading_of(&[]).is_none());
     }
 
     fn fake_admission(slice: &std::path::Path) -> Admission {
