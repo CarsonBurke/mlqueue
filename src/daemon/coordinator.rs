@@ -321,18 +321,21 @@ impl Coordinator {
                 match next {
                     Next::Message(Some(msg)) => Some(msg),
                     Next::Message(None) => break,
-                    // The daemon's own commit, planned for already, or one
-                    // that cannot be read yet.
-                    Next::Changed(Ok(Changed::Database))
-                        if db::Version::now(&self.conn).is_ok_and(|now| now == self.version()) =>
-                    {
-                        // Any later pass sees it: supervision's, if one is due.
+                    Next::Changed(Ok(Changed::Database)) => {
+                        // A write is announced before its commit can be read,
+                        // so the last one may not show yet. Any later pass
+                        // sees it: supervision's, if one is due.
                         if self.reconcile_at.is_none() {
                             let recheck = Instant::now() + IDLE_TICK_BACKSTOP;
                             self.recheck_at = Some(recheck);
                             self.next_tick = Some(self.next_tick.map_or(recheck, |at| at.min(recheck)));
                         }
-                        continue;
+                        // The daemon's own commit is planned for already.
+                        if db::Version::now(&self.conn).is_ok_and(|now| now == self.version()) {
+                            continue;
+                        }
+                        self.woken = true;
+                        None
                     }
                     Next::Changed(changed) => {
                         if let Err(err) = changed {

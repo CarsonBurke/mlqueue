@@ -674,8 +674,8 @@ happens, and a pass skips what cannot have changed:
   failed or changed something is followed by another one `tick_interval_ms`
   later.
 - **The database** wakes it when written to by anyone (inotify on the
-  write-ahead log). A write shows before its commit can be read, so one that
-  changed nothing is followed by a look within 5 s.
+  write-ahead log). A write shows before its commit can be read, so each is
+  followed by another look within 5 s.
 - **Measurements** announce nothing: under controlled admission memory, PSI and
   the runners' usage are read once a second while an attempt runs or a job
   waits to start, since elastic limits, the ramp window, CPU rates and ramp
