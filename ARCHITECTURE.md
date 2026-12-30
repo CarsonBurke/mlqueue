@@ -548,9 +548,10 @@ escaped scopes the runner persisted as the job's own.
 ### Nested scopes
 
 A job that calls `systemd-run --scope`, as wrappers like cpujob do, moves
-part of itself out of the attempt's cgroup. Every 2 s the meter walks
-`/proc` from the scope's members and from the leader, which may have moved
-itself. Each descendant found in another cgroup is charged to the attempt:
+part of itself out of the attempt's cgroup. Every 2 s the meter walks the
+process tree from the scope's members and from the leader, which may have
+moved itself. It reads the whole of `/proc` only once a descendant is outside
+the scope. Each descendant found in another cgroup is charged to the attempt:
 - the whole cgroup's counters, if the job has it to itself;
 - otherwise the resident memory of its own processes only.
 
