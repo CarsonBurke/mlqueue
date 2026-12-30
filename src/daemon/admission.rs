@@ -18,7 +18,8 @@ use crate::db::{self, HistoryKey, JobRow};
 use crate::domain::{AttemptId, AttemptState, JobId, now_ms};
 use crate::paths::Paths;
 use crate::process::artifacts::{self, USAGE_FILE, Usage};
-use crate::process::cgroup::{self, Pressure, ScopeSpec};
+use crate::process::cgroup::{self, Files, Pressure, ScopeSpec};
+use crate::process::identity;
 use crate::protocol::{ControllerView, LiveJobMetrics, TelemetryView};
 use crate::resources::{self, Forecast};
 
@@ -65,8 +66,11 @@ pub struct Admission {
     /// apart over the last [`RATE_WINDOW_MS`]: its recent CPU rate.
     cpu_samples: HashMap<AttemptId, VecDeque<(i64, u64)>>,
     topology: Vec<Vec<u32>>,
-    desktop: Vec<PathBuf>,
+    desktop: Vec<Files>,
     slice: Option<PathBuf>,
+    /// The slice's own files, and those of each scope in it.
+    slice_files: Option<Files>,
+    scope_files: HashMap<String, Files>,
     vram: Option<Arc<Mutex<VramReading>>>,
     /// Peak VRAM the probe attributed to each attempt.
     pub vram_peaks: HashMap<AttemptId, u64>,
@@ -138,7 +142,7 @@ impl Admission {
                     .pressure
                     .desktop_cgroups
                     .iter()
-                    .map(|name| cgroup::absolute(&format!("{manager}/{name}")))
+                    .map(|name| Files::new(cgroup::absolute(&format!("{manager}/{name}"))))
                     .collect()
             })
             .unwrap_or_default();
@@ -162,7 +166,9 @@ impl Admission {
             forecasts: HashMap::new(),
             topology: allowed_topology(),
             desktop,
+            slice_files: slice.clone().map(Files::new),
             slice,
+            scope_files: HashMap::new(),
             vram,
             vram_peaks: HashMap::new(),
             vram_covered: HashSet::new(),
@@ -284,8 +290,11 @@ impl Admission {
         let now = Instant::now();
         let mut plan: Vec<(ElasticScope, u64)> = Vec::new();
         for scope in scopes {
-            let dir = slice.join(&scope.unit);
-            let Some(max) = fs::read_to_string(dir.join("memory.max")).ok().and_then(|text| text.trim().parse::<u64>().ok()) else {
+            let files = self
+                .scope_files
+                .entry(scope.unit.clone())
+                .or_insert_with(|| Files::new(slice.join(&scope.unit)));
+            let Some(max) = files.number("memory.max") else {
                 continue;
             };
             plan.push((scope.clone(), cgroup::memory_high(max)));
@@ -359,38 +368,24 @@ impl Admission {
         let (mem_total, mem_available) = cgroup::meminfo().unwrap_or((0, 0));
         let desktop = self
             .desktop
-            .iter()
-            .map(|dir| cgroup::pressure(dir, false))
+            .iter_mut()
+            .map(cgroup::pressure)
             .fold(Pressure::default(), Pressure::max);
-        let mut jobs = self
-            .slice
-            .as_deref()
-            .map(|dir| cgroup::pressure(dir, false))
+        let (mut jobs, slice) = self
+            .slice_files
+            .as_mut()
+            .map(|files| (cgroup::pressure(files), cgroup::limit_reading(files)))
             .unwrap_or_default();
-        let slice_at_cap = self
-            .slice
-            .as_deref()
-            .and_then(cgroup::limit_reading)
-            .is_some_and(|slice| at_limit(&slice));
+        let slice_at_cap = slice.as_ref().is_some_and(at_limit);
         self.scopes = self.read_scopes(Instant::now());
         let short = self.short_held(host_short(mem_available, self.memory_reserve), Instant::now());
         let squeezed = slice_at_cap || short;
         jobs.memory_full =
             controller::jobs_memory_full(jobs.memory_full, squeezed, &self.scopes, self.jobs_memory_full);
-        let slice_room = self.slice.as_deref().and_then(|dir| {
-            let max: u64 = fs::read_to_string(dir.join("memory.max"))
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
-            let current: u64 = fs::read_to_string(dir.join("memory.current"))
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
-            let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-            Some(cgroup::slice_room(max, current, &stat))
-        });
+        // Page cache counts toward memory.current but is reclaimed when a job
+        // needs the memory: counting it would read a slice that streamed a
+        // dataset as full forever.
+        let slice_room = slice.and_then(|slice| slice.room());
         let vram = self.vram_reading();
         Host {
             mem_available,
@@ -416,12 +411,16 @@ impl Admission {
         };
         let mut scopes = Vec::new();
         let mut seen = HashMap::new();
+        let mut open = std::mem::take(&mut self.scope_files);
         for entry in fs::read_dir(slice).into_iter().flatten().flatten() {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(mut reading) = cgroup::limit_reading(&entry.path()) else {
+            let mut files = open.remove(&name).unwrap_or_else(|| Files::new(entry.path()));
+            let reading = cgroup::limit_reading(&mut files);
+            self.scope_files.insert(name.clone(), files);
+            let Some(mut reading) = reading else {
                 continue;
             };
             // Below a memory.high the daemon lowered, the job reclaims for
@@ -465,9 +464,13 @@ impl Admission {
     /// VRAM the latest probe attributes to each attempt, by scope name.
     /// Fold a new probe reading into per-attempt VRAM, in any admission
     /// mode and while paused: history is learned from it either way. `live`
-    /// lists each leased attempt with its command start and the cgroups its
-    /// descendants escaped into.
-    pub fn observe_vram(&mut self, live: &[(AttemptId, Option<i64>, Vec<String>)]) {
+    /// lists each leased attempt with its command start; `usage` names the
+    /// cgroups its descendants escaped into.
+    pub fn observe_vram(
+        &mut self,
+        live: impl Iterator<Item = (AttemptId, Option<i64>)>,
+        usage: &HashMap<AttemptId, Usage>,
+    ) {
         let Some(reading) = self.vram_reading() else {
             // Stale: nothing is covered by this pass.
             self.vram_used.clear();
@@ -477,14 +480,15 @@ impl Admission {
             return;
         }
         self.vram_probe_at = reading.at_ms;
+        let live: Vec<(AttemptId, Option<i64>)> = live.collect();
         let escaped: HashMap<&str, AttemptId> = live
             .iter()
-            .flat_map(|(attempt, _, cgroups)| cgroups.iter().map(move |c| (c.as_str(), *attempt)))
+            .filter_map(|(attempt, _)| Some((*attempt, usage.get(attempt)?)))
+            .flat_map(|(attempt, usage)| usage.escaped.iter().map(move |c| (c.as_str(), attempt)))
             .collect();
-        let mut table: Option<HashMap<i32, (i32, String)>> = None;
         let mut used: HashMap<AttemptId, u64> = HashMap::new();
         for &(pid, bytes) in &reading.processes {
-            if let Some(attempt) = attribute_pid(pid, &escaped, &mut table) {
+            if let Some(attempt) = attribute_pid(pid, &escaped) {
                 *used.entry(attempt).or_default() += bytes;
             }
         }
@@ -492,9 +496,9 @@ impl Admission {
             let peak = self.vram_peaks.entry(attempt).or_default();
             *peak = (*peak).max(bytes);
         }
-        for (attempt, started, _) in live {
+        for (attempt, started) in live {
             if started.is_some_and(|at| at < reading.at_ms) {
-                self.vram_covered.insert(*attempt);
+                self.vram_covered.insert(attempt);
             }
         }
         self.vram_used = used;
@@ -505,20 +509,26 @@ impl Admission {
     /// admission state (pressure hysteresis, CPU-rate windows) and may run
     /// in any mode, paused or not. `leases` lists each leased attempt with
     /// its job and command start.
-    pub fn refresh_telemetry(&mut self, paths: &Paths, leases: &[(AttemptId, JobId, Option<i64>)], now: i64) {
+    pub fn refresh_telemetry(
+        &mut self,
+        leases: impl Iterator<Item = (AttemptId, JobId, Option<i64>)>,
+        usage: &HashMap<AttemptId, Usage>,
+        now: i64,
+    ) {
         let (mem_total, mem_available) = cgroup::meminfo().unwrap_or((0, 0));
         let vram = self.vram_reading();
         let (probe_at, vram_used) = self.vram_by_attempt();
+        let mut leased = HashSet::new();
         let jobs = leases
-            .iter()
-            .map(|&(attempt, job, started)| {
-                let usage = usage(paths, attempt);
-                let cpu_used_millis = usage.as_ref().and_then(|usage| self.cpu_now(attempt, usage, now));
+            .map(|(attempt, job, started)| {
+                leased.insert(attempt);
+                let usage = usage.get(&attempt);
+                let cpu_used_millis = usage.and_then(|usage| self.cpu_now(attempt, usage, now));
                 LiveJobMetrics {
                     job,
-                    resident: usage.as_ref().map_or(0, |usage| usage.resident),
+                    resident: usage.map_or(0, |usage| usage.resident),
                     cpu_used_millis,
-                    cpu_granted_millis: usage.as_ref().map_or(0, |usage| usage.cpu_granted_millis),
+                    cpu_granted_millis: usage.map_or(0, |usage| usage.cpu_granted_millis),
                     // As the fit sees it: only a reading taken after the
                     // command started says anything about its use.
                     vram_used: started
@@ -527,7 +537,6 @@ impl Admission {
                 }
             })
             .collect();
-        let leased: HashSet<AttemptId> = leases.iter().map(|&(attempt, ..)| attempt).collect();
         self.cpu_now.retain(|attempt, _| leased.contains(attempt));
         self.telemetry = Some(TelemetryView {
             at: now,
@@ -596,35 +605,19 @@ impl Admission {
 
 /// The attempt a GPU process belongs to: its own cgroup is an attempt
 /// scope, or one an attempt's descendants escaped into, or one of its
-/// ancestors is in either. The process table is read at most once a pass,
-/// and only for processes the cheap checks did not place.
-fn attribute_pid(
-    pid: i32,
-    escaped: &HashMap<&str, AttemptId>,
-    table: &mut Option<HashMap<i32, (i32, String)>>,
-) -> Option<AttemptId> {
-    let place = |cgroup: &str| {
-        attempt_of_cgroup(cgroup).or_else(|| escaped.get(cgroup).copied())
-    };
-    if let Some(attempt) = cgroup::process_cgroup(pid).as_deref().and_then(place) {
-        return Some(attempt);
-    }
-    let table = table.get_or_insert_with(|| {
-        cgroup::process_table()
-            .into_iter()
-            .map(|entry| (entry.pid, (entry.ppid, entry.cgroup)))
-            .collect()
-    });
+/// ancestors is in either. Reads only that line of ancestors: most GPU
+/// processes are the desktop's, and are looked up at every probe.
+fn attribute_pid(pid: i32, escaped: &HashMap<&str, AttemptId>) -> Option<AttemptId> {
     let mut current = pid;
     for _ in 0..64 {
-        let (ppid, cgroup) = table.get(&current)?;
-        if let Some(attempt) = place(cgroup) {
+        let cgroup = cgroup::process_cgroup(current)?;
+        if let Some(attempt) = attempt_of_cgroup(&cgroup).or_else(|| escaped.get(cgroup.as_str()).copied()) {
             return Some(attempt);
         }
-        if *ppid <= 1 {
+        current = identity::proc_stat(current)?.ppid;
+        if current <= 1 {
             return None;
         }
-        current = *ppid;
     }
     None
 }
@@ -712,13 +705,20 @@ pub fn scope_spec(
 
 /// The runner's latest reading of an attempt: the live file's, or the
 /// attempt directory's if that is newer (a runner that predates the live
-/// file, or cannot write it). Compared by the runner's monotonic clock.
+/// file, or cannot write it). Compared by the runner's monotonic clock. A
+/// live file its runner keeps refreshing needs no comparison.
 pub fn usage(paths: &Paths, attempt: AttemptId) -> Option<Usage> {
-    [paths.live_usage(attempt), paths.attempt_dir(attempt).join(USAGE_FILE)]
-        .iter()
-        .filter_map(|path| artifacts::read_artifact::<Usage>(path).ok().flatten())
-        .max_by_key(|usage| usage.wall_ms)
+    let read = |path: PathBuf| artifacts::read_artifact::<Usage>(&path).ok().flatten();
+    let live = read(paths.live_usage(attempt));
+    if live.as_ref().is_some_and(|usage| (0..LIVE_USAGE_FRESH_MS).contains(&(now_ms() - usage.sampled_at))) {
+        return live;
+    }
+    let durable = read(paths.attempt_dir(attempt).join(USAGE_FILE));
+    [live, durable].into_iter().flatten().max_by_key(|usage| usage.wall_ms)
 }
+
+/// Runners write usage every second; one this recent is being refreshed.
+const LIVE_USAGE_FRESH_MS: i64 = 5_000;
 
 /// How an attempt ended, as far as learning from it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1179,6 +1179,7 @@ mod tests {
         // The real host's MemAvailable must not decide a test.
         adm.memory_reserve = 0;
         adm.slice = Some(slice.to_path_buf());
+        adm.slice_files = Some(Files::new(slice.to_path_buf()));
         adm
     }
 

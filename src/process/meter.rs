@@ -11,7 +11,7 @@ use crate::domain::{AttemptId, now_ms};
 use crate::process::artifacts::{
     self, Contention, OomKind, STDERR_LOG_FILE, STDOUT_LOG_FILE, StallSpec, USAGE_FILE, Usage,
 };
-use crate::process::cgroup::{self, Reading};
+use crate::process::cgroup::{self, Files, Reading};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(1000);
 /// Nested scopes live for seconds at least.
@@ -43,6 +43,9 @@ const IO_WINDOW: Duration = Duration::from_secs(30);
 
 pub struct Meter {
     cgroup: String,
+    /// Of the attempt's scope, and of each cgroup it escaped into.
+    files: Files,
+    escaped_files: BTreeMap<String, Files>,
     started: Instant,
     granted_millis: u32,
     ramp: Duration,
@@ -87,6 +90,8 @@ impl Meter {
     pub fn new(cgroup: String, granted_millis: u32, ramp_ms: u64, settled_oom_score_adj: i32) -> Self {
         let now = Instant::now();
         Self {
+            files: Files::new(cgroup::absolute(&cgroup)),
+            escaped_files: BTreeMap::new(),
             cgroup,
             started: now,
             granted_millis,
@@ -138,6 +143,11 @@ impl Meter {
 
     pub fn cgroup(&self) -> &str {
         &self.cgroup
+    }
+
+    /// When [`Self::tick`] next has something to do.
+    pub fn next_sample(&self) -> Instant {
+        self.next_sample
     }
 
     /// Sample if one is due, and lower the OOM priority once past the ramp.
@@ -255,7 +265,7 @@ impl Meter {
         // The attempt's own scope may be gone already: emptied because the
         // command moved itself into a scope of its own, and collected. What
         // escaped is still measured.
-        let Some(mut reading) = cgroup::read(&self.cgroup).or_else(|| {
+        let Some(mut reading) = cgroup::read(&mut self.files).or_else(|| {
             (!self.escaped.is_empty() || !self.escaped_readings.is_empty())
                 .then(Reading::default)
         }) else {
@@ -265,7 +275,11 @@ impl Meter {
             if self.escaped_shared.contains(path) {
                 continue;
             }
-            if let Some(escaped) = cgroup::read(path) {
+            let files = self
+                .escaped_files
+                .entry(path.clone())
+                .or_insert_with(|| Files::new(cgroup::absolute(path)));
+            if let Some(escaped) = cgroup::read(files) {
                 self.escaped_readings.insert(path.clone(), escaped);
             }
         }
@@ -291,26 +305,20 @@ impl Meter {
             }
         }
         self.last_cpu = Some((now, reading.cpu_usage_usec));
-        if self.stall.is_some() {
-            let io = reading.io_bytes
-                + self.pids().into_iter().filter_map(process_io).sum::<u64>();
-            match self.io_seen {
-                // Judged several times within the stall window, however short.
-                Some((since, seen))
-                    if now.duration_since(since)
-                        >= IO_WINDOW.min(Duration::from_millis(
-                            self.stall.as_ref().map_or(u64::MAX, |spec| spec.after_ms / 4),
-                        )) =>
-                {
-                    let window = now.duration_since(since).as_secs().max(1);
+        if let Some(spec) = &self.stall {
+            // Judged several times within the stall window, however short.
+            let window = IO_WINDOW.min(Duration::from_millis(spec.after_ms / 4));
+            let since = self.io_seen.map(|(since, _)| now.duration_since(since));
+            if since.is_none_or(|since| since >= window) {
+                let io = reading.io_bytes
+                    + self.pids().into_iter().filter_map(process_io).sum::<u64>();
+                if let (Some(since), Some((_, seen))) = (since, self.io_seen) {
                     // A process exiting lowers the sum: that is activity too.
-                    if io < seen || io - seen >= IO_ACTIVE_BYTES_PER_SEC * window {
+                    if io < seen || io - seen >= IO_ACTIVE_BYTES_PER_SEC * since.as_secs().max(1) {
                         self.last_active = now;
                     }
-                    self.io_seen = Some((now, io));
                 }
-                Some(_) => {}
-                None => self.io_seen = Some((now, io)),
+                self.io_seen = Some((now, io));
             }
         }
         let u = &mut self.usage;

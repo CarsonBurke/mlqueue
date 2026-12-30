@@ -616,14 +616,63 @@ fn detached_runner_keeps_the_time_limit_across_daemon_restart() {
     );
 }
 
+/// Context switches of a process's main thread, voluntary or not.
+fn context_switches(pid: i64) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("ctxt_switches"))
+        .map(|line| line.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+        .sum()
+}
+
+/// Supervising an attempt that does nothing must cost next to nothing: 0.4.2
+/// ran 75 passes and 150 runner polls in this window at these intervals.
+#[test]
+fn nothing_wakes_while_a_running_job_and_the_queue_stay_the_same() {
+    let q = TestQueue::new();
+    let job = q.submit(&["--max-parallel-runs", "1"], &["sleep", "60"]);
+    let waiting = q.submit(&["--max-parallel-runs", "1"], &["true"]);
+    q.wait_state(job, "running", Duration::from_secs(10));
+    let passes = || {
+        let status: serde_json::Value =
+            serde_json::from_str(&q.cli(&["daemon", "status", "--json"])).unwrap();
+        status["passes"].as_u64().unwrap()
+    };
+    let runner = {
+        let dir = q.job(job)["attempts"][0]["logDir"].as_str().unwrap().to_string();
+        let identity: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(PathBuf::from(dir).join("identity.json")).unwrap())
+                .unwrap();
+        identity["runner_pid"].as_i64().unwrap()
+    };
+    // Let the passes that follow the start run out.
+    std::thread::sleep(Duration::from_millis(500));
+    let (passes_before, switches_before) = (passes(), context_switches(runner));
+    for _ in 0..30 {
+        q.job(waiting);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The 5 s backstop falls into the window once at most.
+    let (passes, switches) = (passes() - passes_before, context_switches(runner) - switches_before);
+    assert!(passes <= 1, "{passes} passes while nothing changed");
+    assert!(switches <= 5, "{switches} runner wakeups while nothing changed");
+
+    // The backstop is not what notices a change.
+    let asked = std::time::Instant::now();
+    q.cli(&["cancel", &job.to_string()]);
+    q.wait_state(waiting, "succeeded", Duration::from_secs(10));
+    assert!(asked.elapsed() < Duration::from_millis(2_500), "took {:?}", asked.elapsed());
+}
+
 #[test]
 fn an_expired_time_limit_wins_over_a_later_cancellation() {
-    // A long runner poll makes the ordering deterministic: the deadline and
-    // cancellation are both first observed by the same supervision pass.
-    let q = TestQueue::with_runner_poll_ms(500);
+    // Ignoring SIGTERM keeps the command alive past its deadline, so the
+    // cancellation arrives within the timeout's kill grace.
+    let q = TestQueue::new();
     let job = q.submit(
         &["--name", "timeout-race", "--time-limit", "200ms"],
-        &["sleep", "30"],
+        &["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"],
     );
     q.wait_state(job, "running", Duration::from_secs(10));
     std::thread::sleep(Duration::from_millis(300));

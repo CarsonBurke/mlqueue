@@ -236,7 +236,7 @@ running.
 |---|---|---|
 | `set-max-parallel-runs` | queued, held, starting, running, needs_attention | Live path updates job + attempt + lease atomically; lowering may leave the set temporarily oversubscribed until excess leases drain |
 | `set-priority` | queued, held only | No preemption; invalidates reservation if the protected job’s priority changes |
-| `set-time-limit` | queued, held, starting, running, needs_attention | Replaces the per-attempt wall-clock limit (`--clear` removes it). A live runner adopts the new deadline, still measured from command spawn, on its next poll. A limit already in the past begins termination; the runner records that commitment, and a later extension does not revive the attempt even if the runner then dies. An earlier cancellation stays a cancellation. On an orphan, a limit just moved into the past still gets the full SIGTERM grace; a limit that was already in force is enforced from its original deadline. Later attempts use the updated limit |
+| `set-time-limit` | queued, held, starting, running, needs_attention | Replaces the per-attempt wall-clock limit (`--clear` removes it). A live runner adopts the new deadline, still measured from command spawn, as soon as it is published. A limit already in the past begins termination; the runner records that commitment, and a later extension does not revive the attempt even if the runner then dies. An earlier cancellation stays a cancellation. On an orphan, a limit just moved into the past still gets the full SIGTERM grace; a limit that was already in force is enforced from its original deadline. Later attempts use the updated limit |
 | `yield` | running, opted in | Asks the command to checkpoint and exit; see [Cooperative yield](#cooperative-yield) |
 | `hold` | queued | Invalidates reservation if protected |
 | `cancel` | most states | Before start → terminal; after start → signal process group |
@@ -660,14 +660,31 @@ On each pass the coordinator:
 Unknown reservation semantics versions block ordinary admission until an
 operator migrates or invalidates the reservation (`admission_blocked`).
 
-Every mutation runs a pass. Otherwise passes are paced by what can change
-without a request. While any attempt is non-terminal, the coordinator polls
-its runner, artifacts, and process group every `tick_interval_ms`; a pass
-that failed or committed an event is also followed up at that interval. Once
-a pass changes nothing with nothing supervised, a later pass can only find
-work after a retry delay elapses, so the coordinator sleeps until the earliest
-one. It still wakes at least every 5 s, in case a suspend or clock step makes
-the monotonic sleep overshoot that wall-clock deadline.
+Every mutation runs a pass. Otherwise the coordinator sleeps until something
+happens, and a pass skips what cannot have changed:
+
+- **Attempts** wake it. It watches each live attempt's directory (inotify) for
+  the artifacts it acts on (`identity`, `exec`, `yield_sent`, `result`), and each
+  runner's death (pidfd). A wakeup only says when to look: the artifacts and
+  `/proc` still decide. An orphan has no runner to announce anything, so it is
+  polled every `tick_interval_ms`, as is any attempt that cannot be watched.
+- **Committed state** (queue, leases, limits, reservation) is read once and
+  reused until the database changes or a retry delay elapses. A pass that
+  failed or changed something is followed by another one `tick_interval_ms`
+  later.
+- **Measurements** announce nothing: memory, PSI, VRAM and the runners' usage
+  are read once a second while attempts run under controlled admission or a
+  VRAM probe, or while a gate or a lack of room holds work back. This is what
+  a busy queue costs when nothing happens, under a millisecond of CPU a pass.
+- **A backstop** looks at every attempt at least every 5 s, so a wakeup that
+  never came, or a suspend or clock step that makes a sleep overshoot a
+  wall-clock deadline, delays work but never strands it.
+
+Runners work the same way. One sleeps until the daemon publishes a request in
+its directory, the command's leader exits, a deadline passes, or its next
+measurement is due (one a second in a scope, none otherwise). It polls every
+`runner_poll_ms` only for what announces nothing, such as the rest of the
+process group draining after the leader's exit.
 
 
 ## Protocol
@@ -966,7 +983,7 @@ exited, so the PID cannot name another process. A request that arrives after
 cancellation or timeout termination has started is not delivered.
 
 Before signalling, the runner writes `yield_sent.json` exclusively, and it
-does not signal until that write succeeds (it retries each poll). It then
+does not signal until that write succeeds (it retries at its poll interval). It then
 checks once more that the leader has not exited. The attempt is `yielded`
 only if the signal was sent, the exit code is the declared one, and neither
 cancellation nor timeout classified the run. A leader that exits on its own

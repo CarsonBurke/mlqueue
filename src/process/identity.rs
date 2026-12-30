@@ -22,6 +22,7 @@ pub fn boot_id() -> io::Result<&'static str> {
 #[derive(Debug, Clone, Copy)]
 pub struct ProcStat {
     pub pid: i32,
+    pub ppid: i32,
     pub pgrp: i32,
     /// Kernel `starttime` in clock ticks since boot (field 22).
     pub start_time: i64,
@@ -44,6 +45,7 @@ fn parse_stat(pid: i32, raw: &str) -> Option<ProcStat> {
     Some(ProcStat {
         pid,
         zombie: matches!(*fields.first()?, "Z" | "X"),
+        ppid: fields.get(1)?.parse().ok()?,
         pgrp: fields.get(2)?.parse().ok()?,
         start_time: fields.get(19)?.parse().ok()?,
     })
