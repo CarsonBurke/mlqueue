@@ -69,7 +69,9 @@ impl Watcher {
         let epoll = unsafe { OwnedFd::from_raw_fd(fd) };
         let dirs = DirWatch::new()?;
         register(epoll.as_raw_fd(), dirs.as_raw_fd(), libc::EPOLLIN, DIRS)?;
-        // Every commit is written to the write-ahead log first.
+        // Every commit is written to the write-ahead log first, which lies
+        // beside the file itself, not beside a link to it.
+        let database = database.canonicalize()?;
         let dir = database.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let mut wal = database.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
         wal.push("-wal");
@@ -240,6 +242,10 @@ mod tests {
         let attempt = db::create_attempt_with_lease(&conn, &job, "token", 1).unwrap().id;
         let row = || [db::attempt_row(&conn, attempt).unwrap().unwrap()];
         std::fs::create_dir_all(&paths.state_dir).unwrap();
+        // The database may be a link: its log lies beside the file.
+        let elsewhere = dir.path().join("elsewhere.db");
+        db::open(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, paths.db()).unwrap();
         let mut watcher = Watcher::new(&paths.db()).unwrap();
         assert_eq!(watcher.sync(&paths, &row()), Coverage::Partial, "no directory to watch yet");
 
@@ -274,7 +280,7 @@ mod tests {
         assert!(!wakes(&mut watcher).await, "no longer supervised");
 
         // Any process's commit is announced; what else changes there is not.
-        std::fs::write(paths.daemon_lock(), "1").unwrap();
+        std::fs::write(dir.path().join("other"), "1").unwrap();
         assert!(!wakes(&mut watcher).await);
         let writer = db::open(&paths.db()).unwrap();
         while tokio::time::timeout(Duration::from_millis(100), watcher.changed()).await.is_ok() {}

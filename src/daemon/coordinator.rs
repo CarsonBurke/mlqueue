@@ -326,9 +326,12 @@ impl Coordinator {
                     Next::Changed(Ok(Changed::Database))
                         if db::Version::now(&self.conn).is_ok_and(|now| now == self.version()) =>
                     {
-                        let recheck = Instant::now() + IDLE_TICK_BACKSTOP;
-                        self.recheck_at = Some(recheck);
-                        self.next_tick = Some(self.next_tick.map_or(recheck, |at| at.min(recheck)));
+                        // Any later pass sees it: supervision's, if one is due.
+                        if self.reconcile_at.is_none() {
+                            let recheck = Instant::now() + IDLE_TICK_BACKSTOP;
+                            self.recheck_at = Some(recheck);
+                            self.next_tick = Some(self.next_tick.map_or(recheck, |at| at.min(recheck)));
+                        }
                         continue;
                     }
                     Next::Changed(changed) => {
@@ -2057,18 +2060,24 @@ impl Coordinator {
         let unsupported = matches!(queue.reservation, Some((_, db::BackfillFrontier::Unsupported(_))));
         // Before any early return: history is learned while paused or blocked
         // too, and that is when readings matter.
+        let mut telemetry_max_age = TELEMETRY_PASS_EVERY_MS;
         if let Some(adm) = &mut self.admission {
             if let Some(probe) = &adm.vram {
                 let plans = controlled && !queue.paused && !unsupported;
-                probe.use_for(match (plans, queue.leases.is_empty()) {
+                let used_for = match (plans, queue.leases.is_empty()) {
                     (true, idle) if !idle || !queue.eligible.is_empty() => Use::Passes,
                     (false, false) => Use::EachReading,
                     _ => Use::Nothing,
-                });
+                };
+                probe.use_for(used_for);
+                // Nothing would replace the last reading there.
+                if used_for == Use::Nothing && adm.telemetry.as_ref().is_some_and(|t| t.vram_free.is_some()) {
+                    telemetry_max_age = 0;
+                }
             }
             adm.observe_vram(queue.leased().map(|l| (l.row.id, l.row.command_started_at)), &usage);
         }
-        self.refresh_telemetry(TELEMETRY_PASS_EVERY_MS, Some((&queue, &usage)))?;
+        self.refresh_telemetry(telemetry_max_age, Some((&queue, &usage)))?;
         if self.admission_blocked.is_some() {
             // Blocked admission heals once the offending reservation is gone
             // or interpretable again (the operator cancelled or held the
@@ -2355,6 +2364,9 @@ impl Coordinator {
             .as_mut()
             .context("controlled admission requires scopes")?;
         let limits = config.admission.limits();
+        // Asked before the host is read, or a reading that lands in between is
+        // neither waited for nor used.
+        let awaits_vram = adm.awaits_vram();
         let mut host = adm.host();
         let (probe_at, vram_used) = adm.vram_by_attempt();
         let mut running = Vec::with_capacity(leases.len());
@@ -2441,7 +2453,10 @@ impl Coordinator {
             adm.gate = Some((Blocker::LegacyDrain, reason));
             return Ok(None);
         }
-        let trip = controller::pressure_trip(&host, &limits);
+        // With nothing running or waiting there is nothing to hold back, and no
+        // later pass to say when the pressure is gone.
+        let trip = controller::pressure_trip(&host, &limits)
+            .filter(|_| !(leases.is_empty() && eligible.is_empty()));
         let backoff = trip.is_some() || std::mem::take(&mut adm.oom_backoff);
         adm.window.observe(&ramping, !running.is_empty(), backoff, Instant::now());
 
@@ -2522,7 +2537,7 @@ impl Coordinator {
         // planned without one it would wait as if the card were full, and be
         // protected from the jobs behind it.
         let needs_vram = |job: &JobId| demands.get(job).is_some_and(|demand| demand.vram > 0);
-        if adm.awaits_vram() && demands.keys().any(needs_vram) {
+        if awaits_vram && host.vram_free.is_none() && demands.keys().any(needs_vram) {
             adm.gate = None;
             adm.waits =
                 demands.keys().copied().filter(needs_vram).map(|job| (job, Blocker::WaitingForVram)).collect();

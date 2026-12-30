@@ -675,7 +675,7 @@ happens, and a pass skips what cannot have changed:
   later.
 - **The database** wakes it when written to by anyone (inotify on the
   write-ahead log). A write shows before its commit can be read, so one that
-  changed nothing is followed by a single look 5 s later.
+  changed nothing is followed by a look within 5 s.
 - **Measurements** announce nothing: under controlled admission memory, PSI and
   the runners' usage are read once a second while an attempt runs or a job
   waits to start, since elastic limits, the ramp window, CPU rates and ramp

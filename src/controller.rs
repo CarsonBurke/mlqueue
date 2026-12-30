@@ -239,8 +239,8 @@ pub struct Window {
     pub in_episode: bool,
     /// Since when the episode's back-off has been continuously absent.
     calm_since: Option<Instant>,
-    /// The last pass.
-    observed_at: Option<Instant>,
+    /// The last pass, if nothing ran then.
+    idle_since: Option<Instant>,
     /// Ramping attempts last pass, with whether a back-off hit them.
     ramping: BTreeMap<AttemptId, bool>,
 }
@@ -259,7 +259,7 @@ impl Window {
             max: max.max(1),
             in_episode: false,
             calm_since: None,
-            observed_at: None,
+            idle_since: None,
             ramping: BTreeMap::new(),
         }
     }
@@ -271,9 +271,11 @@ impl Window {
     /// however many passes it spans, and lasts until [`EPISODE_CALM`] has
     /// passed without a back-off.
     pub fn observe(&mut self, ramping: &[AttemptId], running: bool, backoff: bool, now: Instant) {
-        // No pass for that long: nothing ran, and the episode is over.
-        let last = self.observed_at.replace(now);
-        if last.is_some_and(|at| now.saturating_duration_since(at) >= EPISODE_CALM) {
+        // Passes stop while nothing runs or waits: after that long without
+        // one, the episode is over. A pause stops them too, but ends nothing
+        // while attempts run on.
+        let idle_since = std::mem::replace(&mut self.idle_since, (!running).then_some(now));
+        if idle_since.is_some_and(|at| now.saturating_duration_since(at) >= EPISODE_CALM) {
             (self.in_episode, self.calm_since) = (false, None);
         }
         let hit_now = backoff && running;
@@ -1498,8 +1500,12 @@ mod tests {
         assert!(!w.in_episode);
         w.observe(&[], true, true, calm + EPISODE_CALM);
         assert_eq!(w.size, 2, "the next crossing is a new episode");
-        // Nor does one outlast an idle spell, when no pass sees it end.
+        // A pause stops the passes too, but attempts ran on under pressure.
         w.observe(&[], true, true, calm + EPISODE_CALM * 2);
+        assert_eq!(w.size, 2);
+        // An episode doesn't outlast an idle spell, when no pass sees it end.
+        w.observe(&[], false, false, calm + EPISODE_CALM * 2);
+        w.observe(&[], true, true, calm + EPISODE_CALM * 3);
         assert_eq!(w.size, 1);
     }
 

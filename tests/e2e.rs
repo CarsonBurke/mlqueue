@@ -3384,7 +3384,8 @@ fn the_card_is_read_only_while_it_matters_and_afresh_after_idling() {
     assert_eq!(calls(), 0, "read with nothing queued");
 
     let gpu = ["--memory", "256M", "--vram", "8G"];
-    let first = q.submit(&gpu, &["true"]);
+    // Long enough for the telemetry to have shown a reading.
+    let first = q.submit(&gpu, &["sleep", "3"]);
     q.wait_state(first, "succeeded", Duration::from_secs(20));
     assert!(calls() > 0);
     // With room for it, it was not planned for as waiting on a full card.
@@ -3407,7 +3408,32 @@ fn the_card_is_read_only_while_it_matters_and_afresh_after_idling() {
     assert_eq!(q.job_state(second), "queued", "started on what the card held before");
     std::fs::write(at("free"), "30000").unwrap();
     q.wait_state(second, "succeeded", Duration::from_secs(20));
+}
 
+/// Pressure holds starts back only while there are any to hold: nothing would
+/// notice it end once the queue is empty.
+#[test]
+fn an_empty_queue_is_not_held_back_by_pressure() {
+    if !user_bus() {
+        eprintln!("skipped: no systemd user bus");
+        return;
+    }
+    let slice = TestSlice::new("gate");
+    let q = scoped_queue(
+        &slice,
+        "[admission]\nmode = \"controlled\"\nmemory_reserve = \"1G\"\n\
+         [admission.pressure]\ndesktop_cgroups = []\njobs_memory_full = 0.0\n",
+    );
+    let gate = || {
+        let status: serde_json::Value = serde_json::from_str(&q.cli(&["status", "--json"])).unwrap();
+        assert!(status["controller"].is_object(), "{status}");
+        status["controller"]["gate"].clone()
+    };
+    let job = q.submit(&["--memory", "256M"], &["true"]);
+    assert!(gate().is_string());
+    assert_eq!(q.job_state(job), "queued");
+    q.cli(&["cancel", &job.to_string()]);
+    assert!(gate().is_null());
 }
 
 /// A tiny job, known small and GPU-free, starts while the ramp window is
